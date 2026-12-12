@@ -1,20 +1,24 @@
 """Check compiled calls at the subprocess boundary without running the engine."""
 from __future__ import annotations
 
+import json
 import subprocess
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from axiom_rules_engine import (
     AxiomRulesEngine,
+    CompiledExecutionRequest,
     Dataset,
     ExecutionMetadata,
     ExecutionResponse,
 )
 
 
-def _run_compiled(engine: AxiomRulesEngine) -> ExecutionResponse:
+def _run_compiled(tmp_path: Path, timeout: float | None = 2.5) -> ExecutionResponse:
+    engine = AxiomRulesEngine(binary_path=tmp_path / "missing-engine", timeout=timeout)
     return engine.run_compiled(
         artifact_path="artifact.json", mode="explain", dataset=Dataset(), queries=[]
     )
@@ -28,28 +32,38 @@ def _response() -> ExecutionResponse:
 
 
 @pytest.mark.parametrize("timeout", [2.5, None])
-def test_run_compiled_forwards_timeout(timeout: float | None) -> None:
-    engine = AxiomRulesEngine(timeout=timeout)
+def test_run_compiled_forwards_timeout(tmp_path: Path, timeout: float | None) -> None:
     response = _response()
     process = subprocess.CompletedProcess(
         [], 0, stdout=response.model_dump_json(), stderr=""
     )
 
     with patch("axiom_rules_engine.client.subprocess.run", return_value=process) as run:
-        assert _run_compiled(engine) == response
+        assert _run_compiled(tmp_path, timeout) == response
 
     run.assert_called_once()
-    assert run.call_args.args[0][1] == "run-compiled"
-    assert run.call_args.kwargs["timeout"] == timeout
+    assert run.call_args.args[0] == [
+        str(tmp_path / "missing-engine"),
+        "run-compiled",
+        "--artifact",
+        "artifact.json",
+    ]
+    kwargs = run.call_args.kwargs
+    assert kwargs["timeout"] == timeout
+    assert kwargs["text"] is True
+    assert kwargs["capture_output"] is True
+    expected = CompiledExecutionRequest(mode="explain", dataset=Dataset(), queries=[])
+    assert json.loads(kwargs["input"]) == expected.model_dump(
+        mode="json", exclude_none=True
+    )
 
 
-def test_run_compiled_propagates_timeout_expired() -> None:
-    engine = AxiomRulesEngine(timeout=2.5)
+def test_run_compiled_propagates_timeout_expired(tmp_path: Path) -> None:
     expired = subprocess.TimeoutExpired(cmd="run-compiled", timeout=2.5)
 
     with patch("axiom_rules_engine.client.subprocess.run", side_effect=expired):
         with pytest.raises(subprocess.TimeoutExpired) as caught:
-            _run_compiled(engine)
+            _run_compiled(tmp_path)
 
     assert caught.value is expired
 
@@ -69,13 +83,13 @@ def test_run_compiled_propagates_timeout_expired() -> None:
     ],
 )
 def test_run_compiled_reports_nonzero_exit(
-    stderr: str, stdout: str, expected: str
+    tmp_path: Path, stderr: str, stdout: str, expected: str
 ) -> None:
     process = subprocess.CompletedProcess([], 2, stdout=stdout, stderr=stderr)
 
     with patch("axiom_rules_engine.client.subprocess.run", return_value=process) as run:
         with pytest.raises(RuntimeError) as caught:
-            _run_compiled(AxiomRulesEngine())
+            _run_compiled(tmp_path)
 
     assert not run.call_args.kwargs.get("check", False)
     assert str(caught.value) == expected
