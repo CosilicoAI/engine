@@ -77,6 +77,16 @@ def concepts_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _nonnegative_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a nonnegative integer") from None
+    if number < 0:
+        raise argparse.ArgumentTypeError("expected a nonnegative integer")
+    return number
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m axiom_rules_engine.cli")
     subcommands = parser.add_subparsers(dest="command", required=True)
@@ -113,7 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
     search.add_argument("query", help="Search text.")
     search.add_argument(
         "--limit",
-        type=int,
+        type=_nonnegative_int,
         default=20,
         help="Maximum number of concepts to return.",
     )
@@ -146,7 +156,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     concept_list.add_argument(
         "--limit",
-        type=int,
+        type=_nonnegative_int,
         default=None,
         help="Maximum number of concepts to return.",
     )
