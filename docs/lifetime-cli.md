@@ -143,12 +143,13 @@ diagnostic on standard error: `schema` is
 `axiom-rules-engine/lifetime-error/v1`, `category` is `invalid_request`,
 `unsupported`, `artifact`, or `evaluation`, `field` is a string or null, and
 `message` is bounded. The Rust error retains the underlying typed error as its
-source. These are execution diagnostics, not legal validation verdicts. The
-existing numeric executor can panic on arithmetic overflow even when each
-input is representable. Such an unexpected process failure can have non-JSON
-standard error. Hosts must treat every nonzero exit or invalid response as
-failure; no partial result or substitute arithmetic is returned. This change
-does not alter those numeric kernels.
+source. These are execution diagnostics, not legal validation verdicts.
+
+If a Decimal sum overflows in `sum_over_periods` or `sum_top_n_over_periods`,
+`run-lifetime` reports an `evaluation` error with a null `field`. The message
+identifies arithmetic overflow during addition. Other process failures may
+leave no JSON diagnostic. Hosts must treat every nonzero exit or invalid
+response as failure and never use a partial result or substitute arithmetic.
 
 The transport limits a request to 16 MiB, an artifact to 64 MiB, a history to
 512 periods, a batch to 100,000 rows and 256 input columns, requested outputs to
