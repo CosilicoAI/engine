@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import pickle
+from enum import Enum
 from pathlib import Path
 
 import pytest
@@ -15,6 +17,11 @@ from axiom_rules_engine.models import (
 )
 
 ROOTS = ("rulespec-us",)
+
+
+class Engine(str, Enum):
+    LOCAL = "./engine"
+    ON_PATH = "engine"
 
 
 def _execute(engine: AxiomRulesEngine) -> None:
@@ -74,6 +81,10 @@ def engines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         (Path("sub/engine"), "subfolder"),
         ("engine", "PATH"),
         (Path("engine"), "PATH"),
+        ("engine/", "PATH"),
+        ("engine/.", "PATH"),
+        (Engine.LOCAL, "working directory"),
+        (Engine.ON_PATH, "PATH"),
     ],
 )
 def test_runs_the_engine_the_path_names(
@@ -94,7 +105,19 @@ def test_binary_path_can_be_reused_and_reassigned() -> None:
         _execute(engine)
 
 
+def test_subclasses_and_pickled_clients_still_work() -> None:
+    class Pinned(AxiomRulesEngine):
+        binary_path = property(lambda self: Path("sub/engine"), lambda self, value: None)
+
+    with pytest.raises(RuntimeError, match="ran: subfolder"):
+        _execute(Pinned())
+
+    engine = pickle.loads(pickle.dumps(AxiomRulesEngine(binary_path="./engine")))
+    with pytest.raises(RuntimeError, match="ran: working directory"):
+        _execute(engine)
+
+
 def test_other_paths_are_kept_as_given() -> None:
     assert AxiomRulesEngine().binary_path == Path("target/debug/axiom-rules-engine")
-    for path in ("engine", "sub/engine", "/opt/engine"):
+    for path in ("engine", "sub/engine", "./sub/engine", "/opt/engine"):
         assert AxiomRulesEngine(binary_path=path).binary_path == Path(path)

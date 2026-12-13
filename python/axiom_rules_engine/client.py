@@ -29,7 +29,7 @@ def engine_path(binary_path: str | Path) -> Path:
     the working directory.
     """
     path = Path(binary_path)
-    if os.path.dirname(binary_path) and not os.path.dirname(path):
+    if len(path.parts) == 1 and os.fspath(binary_path).startswith(("./", f".{os.sep}")):
         return path.absolute()
     return path
 
