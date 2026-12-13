@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from axiom_rules_engine.client import AxiomRulesEngine
+from axiom_rules_engine.loader import load_composed_program, load_program
 from axiom_rules_engine.models import (
     CompiledExecutionRequest,
     Dataset,
@@ -68,6 +69,32 @@ def test_binary_path_preserves_executable(
 
     assert engine.binary_path == Path(expected)
     assert _executable(engine, compiled) == expected
+
+
+@pytest.mark.parametrize("load", [load_program, load_composed_program])
+@pytest.mark.parametrize(
+    "binary_path",
+    ["./missing-engine", "bin/./missing-engine", "missing-engine", Path("bin/engine")],
+)
+def test_loaders_preserve_executable(load, binary_path: str | Path) -> None:
+    process = subprocess.CompletedProcess([], 1, stdout="", stderr="stopped")
+    with patch("axiom_rules_engine.loader.subprocess.run", return_value=process) as run:
+        with pytest.raises(RuntimeError, match="stopped"):
+            load("program.yaml", rulespec_roots=("rulespec-us",), binary_path=binary_path)
+    assert run.call_args.args[0][0] == str(binary_path)
+
+
+def test_compile_preserves_executable() -> None:
+    process = subprocess.CompletedProcess([], 1, stdout="", stderr="stopped")
+    engine = AxiomRulesEngine(binary_path="./missing-engine")
+    with patch("axiom_rules_engine.client.subprocess.run", return_value=process) as run:
+        with pytest.raises(RuntimeError, match="stopped"):
+            engine.compile(
+                program_path="program.yaml",
+                rulespec_roots=("rulespec-us",),
+                output_path="program.json",
+            )
+    assert run.call_args.args[0][0] == "./missing-engine"
 
 
 @pytest.mark.parametrize("compiled", [False, True])

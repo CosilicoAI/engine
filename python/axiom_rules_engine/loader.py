@@ -20,8 +20,10 @@ def _compile_program(
     binary_path: str | Path | None = None,
     timeout: float | None = DEFAULT_TIMEOUT_SECONDS,
 ) -> Program:
+    # Keep the path as given: Path strips the leading "./" that tells
+    # subprocess to skip PATH lookup.
     binary = (
-        Path(binary_path)
+        binary_path
         if binary_path is not None
         else ROOT / "target" / "debug" / "axiom-rules-engine"
     )
