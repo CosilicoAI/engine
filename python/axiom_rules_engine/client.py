@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from typing import Literal
@@ -34,12 +35,21 @@ class AxiomRulesEngine:
         bound. On expiry the engine process is killed and
         ``subprocess.TimeoutExpired`` is raised.
         """
-        self.binary_path = Path(binary_path)
+        self.binary_path = binary_path
         self.timeout = timeout
+
+    @property
+    def binary_path(self) -> Path:
+        return Path(self._executable)
+
+    @binary_path.setter
+    def binary_path(self, value: str | Path) -> None:
+        # Path strips the leading "./" that tells subprocess to skip PATH lookup.
+        self._executable = os.fspath(value)
 
     def execute(self, request: ExecutionRequest) -> ExecutionResponse:
         process = subprocess.run(
-            [str(self.binary_path)],
+            [self._executable],
             input=request.model_dump_json(exclude_none=True),
             text=True,
             capture_output=True,
@@ -65,7 +75,7 @@ class AxiomRulesEngine:
         compatibility loader; the engine notes that on stderr.
         """
         argv = [
-            str(self.binary_path),
+            self._executable,
             "run-compiled",
             "--artifact",
             str(Path(artifact_path)),
@@ -129,7 +139,7 @@ class AxiomRulesEngine:
         if not rulespec_roots:
             raise ValueError("at least one explicit rulespec-<country> root is required")
         argv = [
-            str(self.binary_path),
+            self._executable,
             command,
             "--program",
             str(Path(program_path)),
