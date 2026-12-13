@@ -61,6 +61,22 @@ fn block_replacement_keeps_the_blank_lines_before_the_next_rule() {
 }
 
 #[test]
+fn block_replacement_removes_a_last_line_that_holds_a_tab() {
+    for ending in ["\n", "\r\n"] {
+        let block = format!("{BLOCK}\n\n          \t");
+        let source = format!(
+            "{}\n\n  - name: later\n",
+            SOURCE.trim_end().replace(BLOCK, &block)
+        )
+        .replace('\n', ending);
+        let block = block.replace('\n', ending);
+        let expected = source.replacen(&block, "formula: exactly_one(a, b)", 1);
+        let actual = replace_version_formula(&source, "gate", 0, "exactly_one(a, b)").unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
 fn mixed_block_keeps_its_last_terminator_before_the_next_version() {
     let block = "formula: |\n          (a and not b)\r\n          or label == '§ 2'";
     let first = SOURCE.trim_end().replace(BLOCK, block);

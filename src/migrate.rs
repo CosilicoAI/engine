@@ -443,8 +443,9 @@ pub fn replace_version_formula(
     // before the terminator we want to keep, or at EOF.
     let mut line_offsets = vec![0];
     line_offsets.extend(source.match_indices('\n').map(|(offset, _)| offset + 1));
-    // Blank lines after a block formula separate it from what follows.
-    let last = (formula_line..block_end).rfind(|&i| !lines[i].trim().is_empty())?;
+    // Blank lines after a block formula separate it from what follows. A line with a
+    // tab is part of the formula: PyYAML rejects one between two keys.
+    let last = (formula_line..block_end).rfind(|&i| !lines[i].trim_matches(' ').is_empty())?;
     let prefix = &source[..line_offsets[formula_line] + key_indent];
     let suffix = &source[line_offsets[last] + lines[last].len()..];
     Some(format!("{prefix}formula: {replacement}{suffix}"))
