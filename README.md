@@ -404,7 +404,9 @@ program = CompiledDenseProgram.from_artifact_file(
 ```
 
 `load_program` and `load_composed_program` take the same `binary_path`
-argument.
+argument. A bare name such as `"engine"` is looked up on `PATH`. For a file in
+the working directory, pass the string `"./engine"`, because
+`Path("./engine")` drops the `./`.
 
 ## Tests
 

@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from .client import engine_path
 from .models import Program
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,10 +21,8 @@ def _compile_program(
     binary_path: str | Path | None = None,
     timeout: float | None = DEFAULT_TIMEOUT_SECONDS,
 ) -> Program:
-    # Keep the path as given: Path strips the leading "./" that tells
-    # subprocess to skip PATH lookup.
     binary = (
-        binary_path
+        engine_path(binary_path)
         if binary_path is not None
         else ROOT / "target" / "debug" / "axiom-rules-engine"
     )

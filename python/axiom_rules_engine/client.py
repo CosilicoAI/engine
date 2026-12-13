@@ -21,6 +21,19 @@ from .models import (
 DEFAULT_TIMEOUT_SECONDS = 600.0
 
 
+def engine_path(binary_path: str | Path) -> Path:
+    """Return ``binary_path`` as a ``Path`` that runs the same file.
+
+    ``Path("./engine")`` is ``Path("engine")``, which ``subprocess`` looks up on
+    ``PATH``. A string like that becomes absolute, so it still names the file in
+    the working directory.
+    """
+    path = Path(binary_path)
+    if os.path.dirname(binary_path) and not os.path.dirname(path):
+        return path.absolute()
+    return path
+
+
 class AxiomRulesEngine:
     def __init__(
         self,
@@ -30,26 +43,20 @@ class AxiomRulesEngine:
     ) -> None:
         """Wrap the Rust engine binary.
 
+        A bare ``binary_path`` such as ``"engine"`` is looked up on ``PATH``.
+        ``"./engine"`` is the file in the current working directory.
+
         ``timeout`` bounds every engine subprocess in seconds so a
         pathological program cannot hang the caller; ``None`` disables the
         bound. On expiry the engine process is killed and
         ``subprocess.TimeoutExpired`` is raised.
         """
-        self.binary_path = binary_path
+        self.binary_path = engine_path(binary_path)
         self.timeout = timeout
-
-    @property
-    def binary_path(self) -> Path:
-        return Path(self._executable)
-
-    @binary_path.setter
-    def binary_path(self, value: str | Path) -> None:
-        # Path strips the leading "./" that tells subprocess to skip PATH lookup.
-        self._executable = os.fspath(value)
 
     def execute(self, request: ExecutionRequest) -> ExecutionResponse:
         process = subprocess.run(
-            [self._executable],
+            [str(self.binary_path)],
             input=request.model_dump_json(exclude_none=True),
             text=True,
             capture_output=True,
@@ -75,7 +82,7 @@ class AxiomRulesEngine:
         compatibility loader; the engine notes that on stderr.
         """
         argv = [
-            self._executable,
+            str(self.binary_path),
             "run-compiled",
             "--artifact",
             str(Path(artifact_path)),
@@ -139,7 +146,7 @@ class AxiomRulesEngine:
         if not rulespec_roots:
             raise ValueError("at least one explicit rulespec-<country> root is required")
         argv = [
-            self._executable,
+            str(self.binary_path),
             command,
             "--program",
             str(Path(program_path)),

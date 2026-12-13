@@ -1,107 +1,100 @@
-"""Check executable selection without starting an engine process."""
+"""Check which executable each entry point runs, using stand-in scripts."""
 from __future__ import annotations
 
-import subprocess
+import os
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
-from axiom_rules_engine.client import AxiomRulesEngine
-from axiom_rules_engine.loader import load_composed_program, load_program
+from axiom_rules_engine import AxiomRulesEngine, load_composed_program, load_program
 from axiom_rules_engine.models import (
     CompiledExecutionRequest,
     Dataset,
-    ExecutionMetadata,
     ExecutionRequest,
-    ExecutionResponse,
     Program,
 )
 
+ROOTS = ("rulespec-us",)
 
-def _executable(engine: AxiomRulesEngine, compiled: bool) -> str:
-    response = ExecutionResponse(
-        metadata=ExecutionMetadata(requested_mode="explain", actual_mode="explain"),
-        results=[],
+
+def _execute(engine: AxiomRulesEngine) -> None:
+    engine.execute(
+        ExecutionRequest(mode="explain", program=Program(), dataset=Dataset(), queries=[])
     )
-    process = subprocess.CompletedProcess(
-        [], 0, stdout=response.model_dump_json(), stderr=""
+
+
+def _execute_compiled(engine: AxiomRulesEngine) -> None:
+    engine.execute_compiled(
+        artifact_path="program.json",
+        request=CompiledExecutionRequest(mode="explain", dataset=Dataset(), queries=[]),
     )
-    with patch("axiom_rules_engine.client.subprocess.run", return_value=process) as run:
-        if compiled:
-            engine.execute_compiled(
-                artifact_path="nonexistent-artifact.json",
-                request=CompiledExecutionRequest(
-                    mode="explain", dataset=Dataset(), queries=[]
-                ),
-            )
-        else:
-            engine.execute(
-                ExecutionRequest(
-                    mode="explain", program=Program(), dataset=Dataset(), queries=[]
-                )
-            )
-    run.assert_called_once()
-    return run.call_args.args[0][0]
 
 
-@pytest.mark.parametrize("compiled", [False, True])
+def _compile(engine: AxiomRulesEngine) -> None:
+    engine.compile(
+        program_path="program.yaml", rulespec_roots=ROOTS, output_path="program.json"
+    )
+
+
+ENTRY_POINTS = {
+    "execute": lambda path: _execute(AxiomRulesEngine(binary_path=path)),
+    "execute_compiled": lambda path: _execute_compiled(AxiomRulesEngine(binary_path=path)),
+    "compile": lambda path: _compile(AxiomRulesEngine(binary_path=path)),
+    "load_program": lambda path: load_program(
+        "program.yaml", rulespec_roots=ROOTS, binary_path=path
+    ),
+    "load_composed_program": lambda path: load_composed_program(
+        "program.yaml", rulespec_roots=ROOTS, binary_path=path
+    ),
+}
+
+
+@pytest.fixture(autouse=True)
+def engines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Put one ``engine`` in the working directory, one below it and one on PATH."""
+    scripts = {"work": "working directory", "work/sub": "subfolder", "bin": "PATH"}
+    for folder, name in scripts.items():
+        script = tmp_path / folder / "engine"
+        script.parent.mkdir(exist_ok=True)
+        script.write_text(f"#!/bin/sh\necho 'ran: {name}' >&2\nexit 1\n")
+        script.chmod(0o755)
+    monkeypatch.chdir(tmp_path / "work")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"), prepend=os.pathsep)
+
+
+@pytest.mark.parametrize("entry_point", ENTRY_POINTS)
 @pytest.mark.parametrize(
-    "binary_path",
+    ("binary_path", "ran"),
     [
-        "./missing-engine",
-        "/bin/missing-engine",
-        "bin/missing-engine",
-        "missing-engine",
-        Path("bin/missing-engine"),
-        None,
+        ("./engine", "working directory"),
+        (".//engine", "working directory"),
+        ("../work/engine", "working directory"),
+        ("sub/engine", "subfolder"),
+        ("./sub/engine", "subfolder"),
+        (Path("sub/engine"), "subfolder"),
+        ("engine", "PATH"),
+        (Path("engine"), "PATH"),
     ],
 )
-def test_binary_path_preserves_executable(
-    binary_path: str | Path | None, compiled: bool
+def test_runs_the_engine_the_path_names(
+    entry_point: str, binary_path: str | Path, ran: str
 ) -> None:
-    if binary_path is None:
-        engine = AxiomRulesEngine()
-        expected = "target/debug/axiom-rules-engine"
-    else:
-        engine = AxiomRulesEngine(binary_path=binary_path)
-        expected = str(binary_path)
-
-    assert engine.binary_path == Path(expected)
-    assert _executable(engine, compiled) == expected
+    with pytest.raises(RuntimeError, match=f"ran: {ran}"):
+        ENTRY_POINTS[entry_point](binary_path)
 
 
-@pytest.mark.parametrize("load", [load_program, load_composed_program])
-@pytest.mark.parametrize(
-    "binary_path",
-    ["./missing-engine", "bin/./missing-engine", "missing-engine", Path("bin/engine")],
-)
-def test_loaders_preserve_executable(load, binary_path: str | Path) -> None:
-    process = subprocess.CompletedProcess([], 1, stdout="", stderr="stopped")
-    with patch("axiom_rules_engine.loader.subprocess.run", return_value=process) as run:
-        with pytest.raises(RuntimeError, match="stopped"):
-            load("program.yaml", rulespec_roots=("rulespec-us",), binary_path=binary_path)
-    assert run.call_args.args[0][0] == str(binary_path)
+def test_binary_path_can_be_reused_and_reassigned() -> None:
+    engine = AxiomRulesEngine(binary_path="./engine")
+    assert isinstance(engine.binary_path, Path)
+    with pytest.raises(RuntimeError, match="ran: working directory"):
+        load_program("program.yaml", rulespec_roots=ROOTS, binary_path=engine.binary_path)
+
+    engine.binary_path = Path("engine")
+    with pytest.raises(RuntimeError, match="ran: PATH"):
+        _execute(engine)
 
 
-def test_compile_preserves_executable() -> None:
-    process = subprocess.CompletedProcess([], 1, stdout="", stderr="stopped")
-    engine = AxiomRulesEngine(binary_path="./missing-engine")
-    with patch("axiom_rules_engine.client.subprocess.run", return_value=process) as run:
-        with pytest.raises(RuntimeError, match="stopped"):
-            engine.compile(
-                program_path="program.yaml",
-                rulespec_roots=("rulespec-us",),
-                output_path="program.json",
-            )
-    assert run.call_args.args[0][0] == "./missing-engine"
-
-
-@pytest.mark.parametrize("compiled", [False, True])
-def test_binary_path_can_be_reassigned(compiled: bool) -> None:
-    engine = AxiomRulesEngine(binary_path="./missing-engine")
-    engine.binary_path = Path("missing-engine")
-    assert _executable(engine, compiled) == "missing-engine"
-
-    engine.binary_path = "./other-engine"
-    assert _executable(engine, compiled) == "./other-engine"
+def test_other_paths_are_kept_as_given() -> None:
+    assert AxiomRulesEngine().binary_path == Path("target/debug/axiom-rules-engine")
+    for path in ("engine", "sub/engine", "/opt/engine"):
+        assert AxiomRulesEngine(binary_path=path).binary_path == Path(path)
