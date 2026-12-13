@@ -439,15 +439,16 @@ pub fn replace_version_formula(
         formula_line + 1
     };
 
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
-    out.extend(lines[..formula_line].iter().map(|s| s.to_string()));
-    out.push(format!("{}formula: {replacement}", " ".repeat(key_indent)));
-    out.extend(lines[block_end..].iter().map(|s| s.to_string()));
-    let mut joined = out.join("\n");
-    if source.ends_with('\n') {
-        joined.push('\n');
-    }
-    Some(joined)
+    // lines() omits LF and CRLF, so the last line's content ends just
+    // before the terminator we want to keep, or at EOF.
+    let mut line_offsets = vec![0];
+    line_offsets.extend(source.match_indices('\n').map(|(offset, _)| offset + 1));
+    // Blank lines after a block formula separate it from what follows. A line with a
+    // tab is part of the formula: PyYAML rejects one between two keys.
+    let last = (formula_line..block_end).rfind(|&i| !lines[i].trim_matches(' ').is_empty())?;
+    let prefix = &source[..line_offsets[formula_line] + key_indent];
+    let suffix = &source[line_offsets[last] + lines[last].len()..];
+    Some(format!("{prefix}formula: {replacement}{suffix}"))
 }
 
 fn indent_of(line: &str) -> usize {
