@@ -36,7 +36,7 @@ checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
 
 [[package]]
 name = "axiom-rules-engine"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "rust_decimal",
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "axiom-rules-engine-dense"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "axiom-rules-engine",
  "chrono",

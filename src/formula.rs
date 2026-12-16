@@ -33,7 +33,8 @@ pub enum FormulaError {
     /// The lexer or parser rejected the source. `line` and `col` point into
     /// the source text given to the [`Lexer`]. RuleSpec lowering parses each
     /// rule's formula on its own, trimmed, before it parses the module it
-    /// generates, so a syntax error in a formula points into that formula
+    /// generates, then moves the position back by the whitespace it trimmed,
+    /// so a syntax error in a formula points into that formula as written
     /// (`docs/rulespec-format.md`, "Formula parse errors").
     #[error("formula parse error at line {line}, col {col}: {message}")]
     Parse {
@@ -587,13 +588,11 @@ const METADATA_FIELDS: &[&str] = &[
 /// The bound equals the depth at which the evaluators defer a rule reference
 /// in a release build ([`crate::depth`]). A chain of rules defers there, but
 /// a formula cannot defer inside itself, so the bound caps what one formula
-/// adds to a stack. Stack use is linear in depth. Measured in a release build
-/// over the ways of nesting in `tests/formula_depth.rs`, a formula at the
-/// bound took at most 0.4 MiB to parse, lower, compile and evaluate in
-/// explain and fast, and 0.6 MiB in dense, so every mode fits a 1 MiB thread.
-/// A debug build took up to 5.8 MiB.
+/// adds to a stack. In release builds, `tests/formula_depth.rs` checks that
+/// formulas at the bound compile, reload and evaluate in explain, fast and
+/// dense on a 1 MiB thread.
 ///
-/// The deepest formula in the RuleSpec corpora on 2026-10-10 needs 76 levels:
+/// The deepest formula in the RuleSpec corpora on 2026-12-16 needs 76 levels:
 /// a generated tariff rule whose `elif` chain branches on the country of
 /// origin. A formula that needs more than the bound splits into named rules:
 /// a reference to a rule is one level, however deep that rule is, and a chain
@@ -1355,6 +1354,9 @@ pub fn lower_module(module: &Module) -> Result<ProgramSpec, FormulaError> {
         // New Israeli Shekel: ISO 4217 exponent 2 (100 agorot = 1
         // shekel); Israeli statutes state amounts in shekels.
         ("ILS", UnitKindSpec::Currency { minor_units: 2 }),
+        // New Taiwan Dollar: ISO 4217 exponent 2 (100 cents = 1 dollar);
+        // Taiwan statutes state amounts in whole 新臺幣 (NT$) dollars.
+        ("TWD", UnitKindSpec::Currency { minor_units: 2 }),
         ("count", UnitKindSpec::Count),
         ("person", UnitKindSpec::Count),
         ("ratio", UnitKindSpec::Ratio),
@@ -1610,11 +1612,12 @@ fn term_named(name: &str) -> Option<TermSpec> {
 
 /// Function names cannot also be used for relation atoms. `builtin_tests`
 /// keeps this list equal to the scalar and judgment call lowering below.
-const BUILTIN_FUNCTIONS: [&str; 23] = [
+const BUILTIN_FUNCTIONS: [&str; 24] = [
     "max",
     "min",
     "ceil",
     "floor",
+    "calendar_years_to_months",
     "days_between",
     "date_add_days",
     "date_add_months",
@@ -2124,6 +2127,16 @@ fn lower_to_scalar(e: &Expr, ctx: &LowerCtx) -> Result<ScalarExprSpec, FormulaEr
                     value: Box::new(lower_to_scalar(&args[0], ctx)?),
                 }
             }
+            "calendar_years_to_months" => {
+                if args.len() != 1 {
+                    return Err(FormulaError::lower(
+                        "calendar_years_to_months takes 1 arg".to_string(),
+                    ));
+                }
+                ScalarExprSpec::CalendarYearsToMonths {
+                    years: Box::new(lower_to_scalar(&args[0], ctx)?),
+                }
+            }
             "days_between" => {
                 if args.len() != 2 {
                     return Err(FormulaError::lower("days_between takes 2 args".to_string()));
@@ -2604,6 +2617,7 @@ fn promote_ints_to_decimal(expr: &mut ScalarExprSpec) {
         // Don't descend into:
         //   * Comparisons (operands compare by their own type)
         //   * ParameterLookup index (always Integer)
+        //   * CalendarYearsToMonths years (exact whole-year units)
         //   * CountRelated / SumRelated / ExtremeRelated / SingleRelated
         //     (aggregators)
         //   * Input / Derived / PeriodStart/End / DateAddDays / DaysBetween
@@ -3174,8 +3188,8 @@ mod depth_tests {
 
     use super::*;
 
-    /// Room for a debug build to parse to the bound; release needs far less
-    /// (`tests/formula_depth.rs` measures the release stack).
+    /// Room for a debug build to parse to the bound. The release stack
+    /// checks live in `tests/formula_depth.rs`.
     const STACK: usize = 16 * 1024 * 1024;
 
     fn on_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {

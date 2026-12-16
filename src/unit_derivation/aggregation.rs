@@ -848,7 +848,7 @@ fn compile_aggregation_plan_value(
     source_artifact: &crate::compile::CompiledProgramArtifact,
     loading: EmbeddedArtifactLoading,
 ) -> Result<CompiledAggregationArtifact, UnitDerivationError> {
-    let source_artifact = load_embedded_artifact(source_artifact.clone(), "source", loading)?;
+    let source_artifact = load_embedded_artifact(source_artifact, "source", loading)?;
     validate_aggregation_plan(&plan, &source_artifact)?;
     let source_artifact_digest = source_artifact_digest(&source_artifact)?;
     let phase_two_artifact = compile_phase_two_artifact(&plan)?;
@@ -882,8 +882,11 @@ fn validate_compiled_artifact(
             artifact.semantics_version
         )));
     }
-    // The digest is over the loaded source artifact's serialization.
-    artifact.source_artifact = load_embedded_artifact(artifact.source_artifact, "source", loading)?;
+    // Check both programs before reloading the source, computing digests
+    // or serializing the phase-two program for comparison.
+    check_embedded_depth(&artifact.phase_two_artifact, "phase-two")?;
+    artifact.source_artifact =
+        load_embedded_artifact(&artifact.source_artifact, "source", loading)?;
     let actual_source_digest = source_artifact_digest(&artifact.source_artifact)?;
     if artifact.source_artifact_digest != actual_source_digest {
         return Err(UnitDerivationError::InvalidAggregationArtifact(
@@ -929,19 +932,31 @@ fn validate_compiled_artifact(
     }
     // Run the production artifact loader as the final registry boundary: the
     // stored artifact must pass its own loader, the one run-compiled uses.
-    load_embedded_artifact(artifact.phase_two_artifact.clone(), "phase-two", loading)?;
+    load_embedded_artifact(&artifact.phase_two_artifact, "phase-two", loading)?;
     Ok(artifact)
+}
+
+fn check_embedded_depth(
+    artifact: &crate::compile::CompiledProgramArtifact,
+    role: &str,
+) -> Result<(), UnitDerivationError> {
+    artifact.program.check_expression_depth().map_err(|error| {
+        UnitDerivationError::InvalidAggregationArtifact(format!(
+            "embedded {role} artifact: {error}"
+        ))
+    })
 }
 
 /// Reload an embedded artifact through the production loader: the default
 /// loader, or the format-2 compatibility loader for a format-2 artifact when
 /// the caller opted in.
 fn load_embedded_artifact(
-    artifact: crate::compile::CompiledProgramArtifact,
+    artifact: &crate::compile::CompiledProgramArtifact,
     role: &str,
     loading: EmbeddedArtifactLoading,
 ) -> Result<crate::compile::CompiledProgramArtifact, UnitDerivationError> {
-    let source = serde_json::to_string(&artifact).map_err(|error| {
+    check_embedded_depth(artifact, role)?;
+    let source = serde_json::to_string(artifact).map_err(|error| {
         UnitDerivationError::InvalidAggregationArtifact(format!(
             "could not serialize embedded {role} artifact: {error}"
         ))

@@ -249,8 +249,8 @@ pub struct CompiledProgramArtifact {
     pub source_closure: Option<SourceClosure>,
     pub program: ProgramSpec,
     /// The program's entity roster, input slots and relations
-    /// ([`crate::interface`]), derived by every compile. Execution never
-    /// reads it.
+    /// ([`crate::interface`]), derived by every compile. Lifetime request
+    /// admission uses its input scopes; evaluators do not read it.
     pub interface: Option<ProgramInterface>,
     pub metadata: CompiledProgramMetadata,
     /// Compile-time warnings are intentionally not part of the executable
@@ -496,8 +496,8 @@ struct ArtifactProgramWire {
     /// two serialize in the same order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     input_declarations: Vec<crate::spec::InputDeclarationSpec>,
-    /// The program's entity roster, input slots and relations. Execution
-    /// never reads it.
+    /// The program's entity roster, input slots and relations. Lifetime request
+    /// admission reads its input scopes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     interface: Option<ProgramInterface>,
 }
@@ -2227,6 +2227,12 @@ fn collect_fast_blockers_from_scalar_expr(
         ScalarExprSpec::Ceil { value } | ScalarExprSpec::Floor { value } => {
             collect_fast_blockers_from_scalar_expr(derived_name, rules, value, blockers);
         }
+        ScalarExprSpec::CalendarYearsToMonths { years } => {
+            blockers.push(format!(
+                "{derived_name}: bulk fast mode does not yet support calendar_years_to_months; explain mode and the generic dense path do"
+            ));
+            collect_fast_blockers_from_scalar_expr(derived_name, rules, years, blockers);
+        }
         ScalarExprSpec::PeriodStart | ScalarExprSpec::PeriodEnd => {
             blockers.push(format!(
                 "{derived_name}: bulk fast mode does not yet support period_start / period_end; explain mode and the generic dense path do"
@@ -2526,7 +2532,9 @@ fn collect_scalar_dependencies(
             collect_scalar_dependencies(left, dependencies, aggregated_relations);
             collect_scalar_dependencies(right, dependencies, aggregated_relations);
         }
-        ScalarExprSpec::Ceil { value } | ScalarExprSpec::Floor { value } => {
+        ScalarExprSpec::Ceil { value }
+        | ScalarExprSpec::Floor { value }
+        | ScalarExprSpec::CalendarYearsToMonths { years: value } => {
             collect_scalar_dependencies(value, dependencies, aggregated_relations);
         }
         ScalarExprSpec::PeriodStart | ScalarExprSpec::PeriodEnd => {}
@@ -2649,7 +2657,8 @@ fn collect_relation_members_from_scalar(
         | ScalarExprSpec::PeriodEnd => {}
         ScalarExprSpec::ParameterLookup { index, .. }
         | ScalarExprSpec::Ceil { value: index }
-        | ScalarExprSpec::Floor { value: index } => {
+        | ScalarExprSpec::Floor { value: index }
+        | ScalarExprSpec::CalendarYearsToMonths { years: index } => {
             has_atom |= collect_relation_members_from_scalar(index, relations);
         }
         ScalarExprSpec::Add { items }

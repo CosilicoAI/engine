@@ -1371,6 +1371,10 @@ pub enum ScalarExprSpec {
     Floor {
         value: Box<ScalarExprSpec>,
     },
+    /// Exact whole Gregorian calendar-year units to month units.
+    CalendarYearsToMonths {
+        years: Box<ScalarExprSpec>,
+    },
     PeriodStart,
     PeriodEnd,
     DateAddDays {
@@ -1606,6 +1610,7 @@ impl ScalarExprSpec {
                 left.deeper_than(below) || right.deeper_than(below)
             }
             Self::Ceil { value } | Self::Floor { value } => value.deeper_than(below),
+            Self::CalendarYearsToMonths { years } => years.deeper_than(below),
             Self::DateAddDays { date, days: by }
             | Self::DateAddMonths { date, months: by }
             | Self::DateAddYears { date, years: by } => {
@@ -1676,6 +1681,9 @@ impl ScalarExprSpec {
             Self::Min { items } => Ok(ScalarExpr::Min(extremum_operands("min", items)?)),
             Self::Ceil { value } => Ok(ScalarExpr::Ceil(Box::new(value.to_model()?))),
             Self::Floor { value } => Ok(ScalarExpr::Floor(Box::new(value.to_model()?))),
+            Self::CalendarYearsToMonths { years } => Ok(ScalarExpr::CalendarYearsToMonths {
+                years: Box::new(years.to_model()?),
+            }),
             Self::PeriodStart => Ok(ScalarExpr::PeriodStart),
             Self::PeriodEnd => Ok(ScalarExpr::PeriodEnd),
             Self::DateAddDays { date, days } => Ok(ScalarExpr::DateAddDays {
@@ -2370,7 +2378,7 @@ mod expression_depth_tests {
             vec![*first, *second]
         };
         let clause = |rng: &mut Rng| (rng.below(3) > 0).then(|| Box::new(judgment(rng, size - 1)));
-        match rng.below(21) {
+        match rng.below(22) {
             0 => ScalarExprSpec::ParameterLookup {
                 parameter: "p".into(),
                 index: deep(rng),
@@ -2453,6 +2461,7 @@ mod expression_depth_tests {
                 value: RelatedValueRefSpec::Derived { name: "d".into() },
                 where_clause: clause(rng),
             },
+            20 => ScalarExprSpec::CalendarYearsToMonths { years: deep(rng) },
             _ => scalar(rng, 0),
         }
     }
@@ -2543,6 +2552,7 @@ mod expression_depth_tests {
             | ScalarExprSpec::Mul { left, right }
             | ScalarExprSpec::Div { left, right } => deepest(&[left, right]),
             ScalarExprSpec::Ceil { value } | ScalarExprSpec::Floor { value } => scalar_depth(value),
+            ScalarExprSpec::CalendarYearsToMonths { years } => scalar_depth(years),
             ScalarExprSpec::DateAddDays { date, days } => deepest(&[date, days]),
             ScalarExprSpec::DateAddMonths { date, months } => deepest(&[date, months]),
             ScalarExprSpec::DateAddYears { date, years } => deepest(&[date, years]),

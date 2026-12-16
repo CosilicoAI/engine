@@ -66,6 +66,28 @@ class DenseRelationBatch:
     related_row_count: int | None = None
 
 
+LifetimeBatch = (
+    dict[str, np.ndarray]
+    | tuple[dict[str, np.ndarray]]
+    | tuple[dict[str, np.ndarray], dict[str, DenseRelationBatch] | None]
+    | tuple[dict[str, np.ndarray], dict[str, DenseRelationBatch] | None, int | None]
+)
+"""One period's batch for :meth:`CompiledDenseProgram.execute_lifetime_f64`:
+a bare inputs dict, or an ``(inputs[, relations[, row_count]])`` tuple."""
+
+
+def _requested_outputs(outputs: Iterable[str] | None) -> list[str] | None:
+    """The rule names a compile entry point passes the extension."""
+    if outputs is None:
+        return None
+    if isinstance(outputs, str):
+        raise TypeError(
+            "outputs takes an iterable of rule names, not a single string; "
+            f"pass [{outputs!r}]"
+        )
+    return list(outputs)
+
+
 def _prepare_relations(
     relations: dict[str, DenseRelationBatch],
 ) -> dict[str, dict[str, Any]]:
@@ -93,14 +115,43 @@ class CompiledDenseProgram:
         *,
         rulespec_roots: Iterable[str | Path],
         entity: str | None = None,
+        outputs: Iterable[str] | None = None,
     ) -> "CompiledDenseProgram":
+        """Compile a RuleSpec module for dense execution.
+
+        Without ``outputs``, this compiles every rule of the root entity that
+        the module's import closure holds, so any one of them that dense
+        cannot compile refuses the program, even one no output you want
+        reaches.
+
+        With ``outputs``, it compiles only those rules and the rules they
+        reach. A rule none of them reaches is not dense-compiled, so dense
+        does not refuse the program for it; a rule they do reach refuses it as
+        before. The RuleSpec compile that runs first, relation typing
+        included, still checks every rule of the import closure. Name outputs
+        by rule name, as :meth:`execute` takes them. Each must be a rule of
+        the root entity or an entity-free ``Scalar`` rule. With no
+        ``entity``, the outputs' entity is the root entity, and for
+        ``Scalar`` outputs alone, the module's one entity, as without
+        ``outputs``. :attr:`output_names`,
+        :attr:`root_inputs` and :attr:`relations` then list only what those
+        rules read, so a batch needs nothing else. :meth:`execute` infers the
+        row count from those columns and relations alone, so pass
+        ``row_count`` when the batch supplies none of them. For every output
+        both compile, given the same row count, the values and errors are the
+        same either way.
+        """
         if NativeCompiledDenseProgram is None:
             raise RuntimeError(
                 "axiom_rules_engine_dense is not installed. Build it with "
                 "`maturin develop --release --manifest-path python-ext/Cargo.toml`."
             )
         roots = [str(Path(root)) for root in rulespec_roots]
-        return cls(NativeCompiledDenseProgram.from_file(str(Path(path)), roots, entity))
+        return cls(
+            NativeCompiledDenseProgram.from_file(
+                str(Path(path)), roots, entity, _requested_outputs(outputs)
+            )
+        )
 
     @classmethod
     def from_composed_file(
@@ -109,8 +160,12 @@ class CompiledDenseProgram:
         *,
         rulespec_roots: Iterable[str | Path],
         entity: str | None = None,
+        outputs: Iterable[str] | None = None,
     ) -> "CompiledDenseProgram":
-        """Compile an originless composition emitted by axiom-compose."""
+        """Compile an originless composition emitted by axiom-compose.
+
+        ``entity`` and ``outputs`` are as for :meth:`from_file`.
+        """
         if NativeCompiledDenseProgram is None:
             raise RuntimeError(
                 "axiom_rules_engine_dense is not installed. Build it with "
@@ -119,7 +174,7 @@ class CompiledDenseProgram:
         roots = [str(Path(root)) for root in rulespec_roots]
         return cls(
             NativeCompiledDenseProgram.from_composed_file(
-                str(Path(path)), roots, entity
+                str(Path(path)), roots, entity, _requested_outputs(outputs)
             )
         )
 
@@ -130,12 +185,14 @@ class CompiledDenseProgram:
         *,
         entity: str | None = None,
         accept_artifact_format: Literal[2] | None = None,
+        outputs: Iterable[str] | None = None,
     ) -> "CompiledDenseProgram":
         """Load a compiled artifact (``compile``'s output) for dense execution.
 
         The artifact must be format 3. ``accept_artifact_format=2`` also loads
         a format-2 artifact, unchanged, through the engine's format-2
-        compatibility loader, with a warning.
+        compatibility loader, with a warning. ``entity`` and ``outputs`` are
+        as for :meth:`from_file`.
         """
         if NativeCompiledDenseProgram is None:
             raise RuntimeError(
@@ -148,7 +205,7 @@ class CompiledDenseProgram:
                 "reads through its compatibility loader"
             )
         native = NativeCompiledDenseProgram.from_artifact_file(
-            str(Path(path)), entity, accept_artifact_format
+            str(Path(path)), entity, accept_artifact_format, _requested_outputs(outputs)
         )
         if native.artifact_format_version == 2:
             warnings.warn(
@@ -173,6 +230,11 @@ class CompiledDenseProgram:
 
     @property
     def output_names(self) -> list[str]:
+        """The rules this program compiled, which :meth:`execute` computes.
+
+        Every rule of the root entity and the ``Scalar`` rules they reach, or,
+        when compiled with ``outputs``, those rules and the rules they reach.
+        """
         return list(self._native.output_names())
 
     @property
@@ -226,9 +288,28 @@ class CompiledDenseProgram:
         inputs: dict[str, np.ndarray],
         relations: dict[str, DenseRelationBatch] | None = None,
         outputs: list[str] | None = None,
+        row_count: int | None = None,
     ) -> dict[str, Any]:
+        """Execute one period's batch in exact Decimal arithmetic.
+
+        ``row_count`` states how many root rows the batch has. It must agree
+        with every supplied root column and with each relation's offsets, and
+        must be given when nothing else gives the count: when the program
+        reads no relation and no root input column is supplied (an input-free
+        program, or one called without its root inputs). Without it, the first
+        supplied root input column gives the count, else the first relation's
+        offsets; when neither does, this raises ``ValueError`` naming the
+        program's root inputs. It never defaults to zero rows.
+        """
         return self._run(
-            self._native.execute, period_kind, start, end, inputs, relations, outputs
+            self._native.execute,
+            period_kind,
+            start,
+            end,
+            inputs,
+            relations,
+            outputs,
+            row_count,
         )
 
     def execute_f64(
@@ -240,11 +321,13 @@ class CompiledDenseProgram:
         inputs: dict[str, np.ndarray],
         relations: dict[str, DenseRelationBatch] | None = None,
         outputs: list[str] | None = None,
+        row_count: int | None = None,
     ) -> dict[str, Any]:
         """Execute in f64 arithmetic (faster; floating-point rounding).
 
         Intended for microsimulation-style batch workloads; exact legal
-        determinations should use :meth:`execute`.
+        determinations should use :meth:`execute`. ``row_count`` is as for
+        :meth:`execute`.
         """
         return self._run(
             self._native.execute_f64,
@@ -254,14 +337,14 @@ class CompiledDenseProgram:
             inputs,
             relations,
             outputs,
+            row_count,
         )
 
     def execute_lifetime_f64(
         self,
         *,
         periods: list[tuple[str, str, str]],
-        batches: list[dict[str, np.ndarray]]
-        | list[tuple[dict[str, np.ndarray], dict[str, DenseRelationBatch] | None]],
+        batches: list[LifetimeBatch],
         outputs: list[str] | None = None,
     ) -> dict[str, Any]:
         """Execute over an entity's lifetime in f64 arithmetic.
@@ -272,9 +355,10 @@ class CompiledDenseProgram:
 
         ``periods`` is a list of ``(period_kind, start, end)`` triples;
         ``batches`` is a same-length list where each entry is either a bare
-        ``inputs`` dict (no relations) or an ``(inputs, relations)`` tuple, using
-        the same column and relation shapes :meth:`execute` accepts. Row ``i``
-        must be the same entity in every batch (identical row order and count).
+        ``inputs`` dict (no relations) or an ``(inputs[, relations[,
+        row_count]])`` tuple, using the same column and relation shapes and
+        the same stated ``row_count`` :meth:`execute` accepts. Row ``i`` must
+        be the same entity in every batch (identical row order and count).
         Every requested output's formula must contain an over-periods reduction;
         period-specific outputs should use :meth:`execute_f64`.
         """
@@ -294,19 +378,23 @@ class CompiledDenseProgram:
         )
 
     @staticmethod
-    def _prepare_lifetime_batch(
-        batch: dict[str, np.ndarray]
-        | tuple[dict[str, np.ndarray], dict[str, DenseRelationBatch] | None],
-    ) -> Any:
+    def _prepare_lifetime_batch(batch: LifetimeBatch) -> Any:
+        """The ``(inputs, relations, row_count)`` tuple the extension reads."""
         if isinstance(batch, dict):
-            inputs: dict[str, np.ndarray] = batch
-            relations: dict[str, DenseRelationBatch] | None = None
-        else:
-            inputs, relations = batch
+            batch = (batch,)
+        if not 1 <= len(batch) <= 3:
+            raise ValueError(
+                "each lifetime batch must be an inputs dict or an "
+                "(inputs[, relations[, row_count]]) tuple"
+            )
+        inputs = batch[0]
+        relations = batch[1] if len(batch) > 1 else None
+        row_count = batch[2] if len(batch) > 2 else None
         prepared_inputs = {name: np.asarray(values) for name, values in inputs.items()}
-        if relations is None:
-            return (prepared_inputs, None)
-        return (prepared_inputs, _prepare_relations(relations))
+        prepared_relations = None
+        if relations is not None:
+            prepared_relations = _prepare_relations(relations)
+        return (prepared_inputs, prepared_relations, row_count)
 
     def _run(
         self,
@@ -317,6 +405,7 @@ class CompiledDenseProgram:
         inputs: dict[str, np.ndarray],
         relations: dict[str, DenseRelationBatch] | None,
         outputs: list[str] | None,
+        row_count: int | None,
     ) -> dict[str, Any]:
         prepared_inputs = {name: np.asarray(values) for name, values in inputs.items()}
         prepared_relations = None
@@ -329,4 +418,5 @@ class CompiledDenseProgram:
             prepared_inputs,
             prepared_relations,
             outputs,
+            row_count=row_count,
         )
