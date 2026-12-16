@@ -227,9 +227,11 @@ The block describes the program under the reference (explain) evaluator, for
 queries and datasets that are well-kinded: each rule queried on an id of its
 own entity's kind, and tuples bound to the relation's slot kinds (the strict
 binding default). Fast mode evaluates the same ids. The dense compiler
-refuses a program in which a rule depends directly on a rule of another named
-entity (`DenseCompileError::CrossEntityDependency`), so it never reads a slot
-somewhere this block does not list.
+refuses to compile a rule it evaluates on root rows that depends directly on
+a rule of another named entity (`DenseCompileError::CrossEntityDependency`),
+whether it compiles every rule of the root entity or only the rules
+requested outputs reach, so it never reads a slot somewhere this block does
+not list.
 
 ### Entities
 
@@ -506,6 +508,13 @@ in Rust test builds: it has no spec or schema variant, and conversion to a
 serialized term refuses it (`variable_artifact_form_keeps_legacy_terms_and_round_trips`
 and `literal_ids_have_no_spec_or_artifact_representation`).
 
+`calendar_years_to_months(years)` adds the scalar form
+`{kind: calendar_years_to_months, years: ...}` to format 3 without a version
+bump, as the forms above do: older engines refuse the unknown expression kind.
+The archived format-2 schema does not list it. Programs that do not use it
+serialize as before. An engine that reads it lists `lifetime_calculation` in
+`capabilities`.
+
 ## In Rust
 
 `ProgramSpec` carries `input_declarations` last and omits it when empty.
@@ -542,10 +551,15 @@ in the emitted schema.
   `program.extends` is refused outright; and `interface` must equal what this
   engine derives from the embedded program. Metadata must equal this
   engine's current analysis; relation typing is checked as at compile.
-  Program conversion refuses a malformed parameter (`parameter_key_shape`)
-  and a parameter and derived rule that share a name or public id
-  (`parameter_derived_collision`), as it does for a raw request and the
-  format-2 loader.
+
+Both artifact loaders check parameters after merging compatible duplicate
+declarations. The same checks apply to compilation and raw execution.
+`parameter_key_shape` identifies a parameter with no versions, an empty
+version, or keys other than 0 without `indexed_by`. A table needs an index
+declaration even when it holds just one nonzero key.
+`parameter_derived_collision` identifies a name or public id shared by a
+parameter and a derived rule, including a name matching the other
+declaration's id.
 
 The format-2 dialect tolerances are confined to
 `from_legacy_format_2_json_str` / `_file`. That loader accepts format 2 only

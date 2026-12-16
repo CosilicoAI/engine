@@ -75,8 +75,7 @@ fn request(program: ProgramSpec, outputs: &[&str]) -> ExecutionRequest {
     }
 }
 
-/// Every place raw IR enters the engine: compiling it, executing it in a
-/// request, and loading it as a format-3 artifact. `twin` is a program that
+/// Exercise compilation, raw execution and format-3 loading. `twin` is a program that
 /// compiles and has `raw`'s derived rules; the artifact test compiles it and
 /// swaps in `raw`'s parameters, which the artifact's derived metadata does
 /// not depend on.
@@ -226,6 +225,44 @@ fn a_reference_shared_by_a_parameter_and_a_derived_rule_is_refused_on_load() {
         error.contains("[parameter_derived_collision] `us:policies/example#amount`"),
         "{error}"
     );
+}
+
+/// Raw IR can use a name as the other declaration's id, in either direction.
+/// Conversion compares all four pairs even if a public id hides a bare name.
+#[test]
+fn parameter_and_derived_references_must_be_disjoint() {
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+
+    let declaration = (0_u8..4, prop::option::of(0_u8..4));
+    let mut runner = TestRunner::new_with_rng(
+        Config {
+            cases: 128,
+            failure_persistence: None,
+            ..Config::default()
+        },
+        TestRng::from_seed(RngAlgorithm::ChaCha, &[63; 32]),
+    );
+    runner
+        .run(&(declaration.clone(), declaration), |((p, pid), (d, did))| {
+            let name = |n: u8| format!("rule_{n}");
+            let mut spec = program(json!({
+                "parameters": [parameter(&name(p), None, json!([version("2026-01-01", &[(0, 1)])]))],
+                "derived": [scalar_rule(&name(d), literal(2))],
+            }));
+            spec.parameters[0].id = pid.map(name);
+            spec.derived[0].id = did.map(name);
+            let overlap = p == d || pid == Some(d) || did == Some(p) || (pid.is_some() && pid == did);
+            match spec.to_program() {
+                Ok(_) => prop_assert!(!overlap),
+                Err(error) => {
+                    prop_assert!(overlap);
+                    prop_assert!(error.to_string().contains("[parameter_derived_collision]"));
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|failure| panic!("{failure}"));
 }
 
 const TRACED: &str = r#"

@@ -413,7 +413,7 @@
               "type": "null"
             }
           ],
-          "description": "The program's entity roster, input slots and relations. Execution\nnever reads it."
+          "description": "The program's entity roster, input slots and relations. Lifetime request\nadmission reads its input scopes."
         },
         "module": {
           "anyOf": [
@@ -2862,6 +2862,23 @@
           "required": [
             "kind",
             "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Exact whole Gregorian calendar-year units to month units.",
+          "properties": {
+            "kind": {
+              "const": "calendar_years_to_months",
+              "type": "string"
+            },
+            "years": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "years"
           ],
           "type": "object"
         },

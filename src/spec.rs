@@ -59,9 +59,9 @@ pub enum SpecError {
     /// skipped the compiler can.
     #[error("[parameter_key_shape] parameter `{parameter}` {problem}")]
     ParameterKeyShape { parameter: String, problem: String },
-    /// One query reference names a parameter and a derived rule.
+    /// A parameter and a derived rule share a name or public id.
     #[error(
-        "[parameter_derived_collision] `{reference}` names parameter `{parameter}` and derived rule `{derived}`; a query output naming it resolves to the derived rule, so the parameter could not be queried. Rename one"
+        "[parameter_derived_collision] `{reference}` names parameter `{parameter}` and derived rule `{derived}`. Give them distinct names and public ids"
     )]
     ParameterDerivedCollision {
         reference: String,
@@ -427,12 +427,10 @@ fn reject_duplicate_public_ids<'a>(
     }
 }
 
-/// Refuse a query reference that names both a parameter and a derived rule:
-/// one's name or public id equal to the other's. Explain and fast resolve an
-/// output to a derived rule before a parameter, so the parameter could never
-/// be queried, and dense, which answers derived rules only, would agree with
-/// them only by accident. RuleSpec refuses such declarations before lowering
-/// (`declaration_name_clash`); raw IR and artifacts are checked here.
+/// Keep the two sets of names and public ids disjoint. A query reference
+/// that resolves to both would select the derived rule first. Check names
+/// even when a public id hides the bare name from queries, as RuleSpec
+/// checks declaration names before lowering (`declaration_name_clash`).
 fn reject_parameter_derived_collisions(
     parameters: &[IndexedParameterSpec],
     derived: &[DerivedSpec],
@@ -1396,6 +1394,10 @@ pub enum ScalarExprSpec {
     Floor {
         value: Box<ScalarExprSpec>,
     },
+    /// Exact whole Gregorian calendar-year units to month units.
+    CalendarYearsToMonths {
+        years: Box<ScalarExprSpec>,
+    },
     PeriodStart,
     PeriodEnd,
     DateAddDays {
@@ -1645,6 +1647,9 @@ impl ScalarExprSpec {
             Self::Min { items } => Ok(ScalarExpr::Min(extremum_operands("min", items)?)),
             Self::Ceil { value } => Ok(ScalarExpr::Ceil(Box::new(value.to_model()?))),
             Self::Floor { value } => Ok(ScalarExpr::Floor(Box::new(value.to_model()?))),
+            Self::CalendarYearsToMonths { years } => Ok(ScalarExpr::CalendarYearsToMonths {
+                years: Box::new(years.to_model()?),
+            }),
             Self::PeriodStart => Ok(ScalarExpr::PeriodStart),
             Self::PeriodEnd => Ok(ScalarExpr::PeriodEnd),
             Self::DateAddDays { date, days } => Ok(ScalarExpr::DateAddDays {
@@ -2206,7 +2211,10 @@ mod namespace_tests {
         let parameter = json!({
             "name": "certification_months",
             "unit": null,
-            "versions": []
+            "versions": [{
+                "effective_from": "2026-01-01",
+                "values": {"0": {"kind": "integer", "value": 6}}
+            }]
         });
         let spec = program_with("parameters", json!([parameter.clone(), parameter]));
 
