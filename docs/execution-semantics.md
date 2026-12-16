@@ -16,10 +16,32 @@ path unless this document names it as a representation limit.
 
 ## Reference semantics
 
-A request is a list of queries; each query names an entity, a period and a list
-of outputs. For each query in order, and each requested output in order, the
-output's formula is evaluated for that entity and period as follows.
+Each query names an entity id, a period and a list of outputs. Explain
+processes queries and their outputs in request order.
 
+- **A parameter output reads key 0** in the version covering the period's
+  start. Query an indexed parameter through a derived rule that supplies its
+  key. Program conversion requires a version and at least one value in each
+  version. Without `indexed_by`, each version must contain exactly key 0
+  (`parameter_key_shape`). A parameter's name and public id must each be
+  distinct from every derived rule's name and public id
+  (`parameter_derived_collision`).
+- **Member outputs are evaluated per instance.** When input records give the
+  query id a single kind and a requested rule belongs to another entity kind,
+  Explain tries each id the dataset identifies with the rule's kind.
+  Entity-free rules are exempt. Answers go in `instance_trace` under the
+  rule's public key and member id. A missing input omits that member.
+  Other errors fail the request.
+  If no member answers, Explain evaluates the rule at the query id as an
+  ordinary output.
+- **Each Explain result matches the query run alone.** Queries share a cache.
+  The roots of `trace` are the completed rules at the query id reached by
+  this query's evaluations. This includes a household rule a member reads,
+  even if the member later lacks an input. The trace follows those roots'
+  recorded dependencies across ids. Each such node at another id also
+  appears in `instance_trace`, alongside the member answers. A member answer
+  alone does not add its entire dependency tree to either map. A query for
+  parameters only has empty traces.
 - **Conditionals are lazy.** `if c then a else b` evaluates `c` first. When `c`
   holds, only `a` is evaluated; when `c` does not hold or is undetermined, only
   `b` is evaluated. `match` lowers to nested `if` and inherits this. A
@@ -238,16 +260,17 @@ domain cases have distinct trace rules.
 
 ## Fast mode contract
 
-For every request, fast returns exactly what explain returns, except that
-`trace` is empty and `metadata` reports `actual_mode: fast`. This covers every
+When fast answers a request, it returns the same outputs as explain. Both
+trace maps are empty and `metadata` reports `actual_mode: fast`. This covers every
 output value, including its kind: a rule whose selected branch yields an
 integer returns `{"kind": "integer"}` in both modes, even when another row's
 branch yields a decimal. It also covers every error: fast fails exactly when
 explain fails, with the error explain reports.
 
-Fast may decline a request it does not implement (a construct such as date
-arithmetic, queries with different periods, or a parameter or unknown output).
-It then runs explain and records the reason in `metadata.fallback_reason`. A
+Member outputs send the whole request to explain. Fast also declines
+requests with different periods, parameter or unknown outputs, or a live
+construct such as date arithmetic that it cannot evaluate. A fallback runs
+explain and records the reason in `metadata.fallback_reason`. A
 fallback is never an error, and a construct that only a dead branch contains
 never forces one. Fast never reports an evaluation error of its own: when a
 live row fails, fast hands the request to explain, which reports its first
@@ -608,8 +631,9 @@ carry the reference control flow as data:
   and evaluates the rules each stage reads on the related rows, except the
   current-entity rules a derived relation's own predicate reads, which it
   evaluates on the root row and projects to its related rows.
-- **Declining is structural.** Fast declines (and falls back to explain) only
-  when a live row reaches a construct fast does not implement.
+- **Fallback applies to the whole request.** Fast checks periods and output
+  kinds before evaluation. During evaluation, an unsupported construct or
+  error triggers fallback only when a live row reaches it.
 
 `tests/evaluation_depth.rs` checks deep programs in every mode, including
 chains around explicit thresholds, a 20,000-rule chain on a 1 MiB thread, and
@@ -621,5 +645,7 @@ and dense, and shrinks any disagreement to a minimal counterexample. It also
 checks that a batch equals its concatenated single-query runs and that
 permuting the queries permutes the results, and that every response, trace
 and error is identical with deferral at every rule reference and with none.
+`src/api/trace_tests.rs` compares member queries with a fresh engine's
+entity-wide trace and checks the complete results in both query orders.
 `tests/lazy_branches.rs` holds
 named cases for the `rulespec-us` idioms that failed before masking.

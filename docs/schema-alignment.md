@@ -80,6 +80,12 @@ enforces. Semantic checks remain in the loader:
   declaring module actually reads the input.
 - Dependency, effective-date, provenance, rounding and relation-typing
   validation also apply to the program.
+- Every parameter has at least one version and a value in each version, and
+  a parameter without `indexed_by` holds exactly key 0 in every version
+  (`parameter_key_shape`). The set of parameter names and public ids is
+  disjoint from the set of derived rule names and public ids
+  (`parameter_derived_collision`). Program conversion enforces both checks
+  for raw requests, compilation and both artifact loaders.
 
 Schema validity alone does not establish these properties. See
 [the artifact format reference](artifact-format.md) for the derivation and
