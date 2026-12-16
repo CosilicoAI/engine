@@ -394,7 +394,9 @@ pub fn parse_lifetime_request(source: &str) -> Result<LifetimeExecutionRequest, 
             "request exceeds byte limit",
         ));
     }
-    Ok(serde_json::from_value(parse_unique_json(source)?)?)
+    Ok(serde_json::from_value(parse_unique_json(
+        LifetimeJson::Request(source),
+    )?)?)
 }
 
 /// Versioned CLI admission. The v1-only parser remains unchanged for callers
@@ -406,7 +408,7 @@ pub fn parse_lifetime_wire_request(source: &str) -> Result<LifetimeWireRequest, 
             "request exceeds byte limit",
         ));
     }
-    let value = parse_unique_json(source)?;
+    let value = parse_unique_json(LifetimeJson::Request(source))?;
     match value.get("schema").and_then(Value::as_str) {
         Some("axiom-rules-engine/lifetime-request/v1") => {
             Ok(LifetimeWireRequest::V1(serde_json::from_value(value)?))
@@ -482,7 +484,7 @@ pub fn parse_lifetime_artifact(source: &str) -> Result<CompiledProgramArtifact, 
             "artifact exceeds byte limit",
         ));
     }
-    parse_unique_json(source)?;
+    parse_unique_json(LifetimeJson::Artifact(source))?;
     Ok(CompiledProgramArtifact::from_json_str(source)?)
 }
 
@@ -498,8 +500,12 @@ fn execute_lifetime_internal(
     request: LifetimeExecutionRequest,
     calculation_period: Option<&LifetimePeriod>,
 ) -> Result<(LifetimeExecutionResponse, Vec<SelectedVersion>), LifetimeApiError> {
-    // Public Rust callers can construct artifact structs directly. Re-admit the
-    // serialized contract rather than trusting supplied metadata in that case.
+    // Public Rust callers can construct artifact structs directly. Check the
+    // program before serialization walks it, then re-admit the full contract.
+    artifact
+        .program
+        .check_expression_depth()
+        .map_err(CompileError::from)?;
     let artifact = parse_lifetime_artifact(&serde_json::to_string(&artifact)?)?;
     check_string(&request.entity, "entity")?;
     if request.periods.is_empty() || request.periods.len() > MAX_PERIODS {
@@ -827,7 +833,12 @@ fn execute_lifetime_internal(
     ))
 }
 
-fn parse_unique_json(source: &str) -> Result<Value, serde_json::Error> {
+enum LifetimeJson<'a> {
+    Request(&'a str),
+    Artifact(&'a str),
+}
+
+fn parse_unique_json(document: LifetimeJson<'_>) -> Result<Value, serde_json::Error> {
     struct Unique(Value);
     impl<'de> Deserialize<'de> for Unique {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -880,5 +891,11 @@ fn parse_unique_json(source: &str) -> Result<Value, serde_json::Error> {
             deserializer.deserialize_any(UniqueVisitor)
         }
     }
-    serde_json::from_str::<Unique>(source).map(|value| value.0)
+    // Neither request version embeds a program. Only the artifact needs
+    // the same nesting budget as the loader that reads it next.
+    match document {
+        LifetimeJson::Request(source) => serde_json::from_str::<Unique>(source),
+        LifetimeJson::Artifact(source) => crate::json::from_str::<Unique>(source),
+    }
+    .map(|value| value.0)
 }
