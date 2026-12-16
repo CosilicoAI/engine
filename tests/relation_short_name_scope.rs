@@ -17,6 +17,7 @@ use axiom_rules_engine::api::{
     ExecutionMode, ExecutionQuery, ExecutionRequest, OutputValue, execute_request,
 };
 use axiom_rules_engine::compile::{CompileError, CompiledProgramArtifact};
+use axiom_rules_engine::relation_typing::RelationTypingCode;
 use axiom_rules_engine::rulespec::CanonicalRuleSpecRoots;
 use axiom_rules_engine::source::{ModuleSource, SourceError};
 use axiom_rules_engine::spec::{
@@ -858,6 +859,49 @@ fn a_composition_root_reads_its_own_declaration_first() {
             ("household_size_root", 6),
         ],
     );
+}
+
+/// A root that declares the name without `arguments` still reads its own
+/// relation, so compiling refuses it as untyped. The error names the imported
+/// declaration of the same name, whose tuples the root would not read.
+#[test]
+fn an_untyped_local_declaration_is_refused_and_names_the_imported_one() {
+    let checkout = Checkout::new(&[(E1_TARGET, E1)]);
+    let typed = composition_with_members(E1_TARGET);
+    let text = typed.replace("      arguments: [Person, Household]\n", "");
+    assert_ne!(text, typed, "the root's declaration loses its arguments");
+    let error = checkout
+        .compile_composed(&checkout.composition(&text))
+        .expect_err("the root's own declaration has no entity kinds");
+    let CompileError::RelationTyping { report, .. } = &error else {
+        panic!("expected a relation typing error, got {error}");
+    };
+    let violations = report
+        .violations
+        .iter()
+        .map(|violation| {
+            (
+                violation.code,
+                violation.relation.as_str(),
+                violation.citing.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        violations,
+        [(
+            RelationTypingCode::UntypedRelation,
+            "member_of_household",
+            "household_size_root",
+        )],
+        "{report}"
+    );
+    let message = &report.violations[0].message;
+    assert!(
+        message.contains(&format!("same-named `{E1_RELATION}`")),
+        "{message}"
+    );
+    assert!(message.contains("with `arguments`"), "{message}");
 }
 
 /// The root's own declaration is not in an imported module's scope. `e2`
