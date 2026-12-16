@@ -796,7 +796,7 @@ impl<'a> Checker<'a> {
                 String::new()
             } else {
                 format!(
-                    " Tuples supplied under the same-named {} do not reach this relation.",
+                    " Tuples supplied under the same-named {} do not reach this relation. If a module declares it locally, type that declaration with `arguments`, or remove the local declaration to read the imported relation.",
                     namesakes.join(", ")
                 )
             };
@@ -805,7 +805,7 @@ impl<'a> Checker<'a> {
                 relation,
                 citing,
                 format!(
-                    "relation `{relation}` (arity {arity}) is executed by `{citing}` but declares no entity kind for its tuple slots. Without slot kinds a reversed tuple can give a silent zero.{namesakes} Type the local declaration with `arguments` (one entity kind per slot in `data_relation.arguments`), or remove the local declaration to use an imported relation. Recompile or type an existing artifact with `axiom-rules-engine migrate artifact`."
+                    "relation `{relation}` (arity {arity}) is executed by `{citing}` but declares no entity kind for its tuple slots. Relation entity typing is mandatory: without slot kinds a dataset tuple stored in the other orientation aggregates nothing and yields a silent zero. Declare `data_relation.arguments` (one entity kind per slot, in tuple order) and recompile, or type an existing artifact with `axiom-rules-engine migrate artifact`.{namesakes}"
                 ),
             );
             return None;
