@@ -788,17 +788,15 @@ impl<'a> Checker<'a> {
         };
         let arity = schema.arity;
         let Some(kinds) = self.slot_kinds.get(relation).map(<[String]>::to_vec) else {
-            // A short name next to same-named module declarations is its own
-            // relation, which no tuple supplied for them reaches. RuleSpec
-            // lowering binds such a name to its declaration or refuses it
-            // (#226), so this reaches only a program built some other way:
-            // raw IR, or an artifact an earlier compiler wrote.
+            // Raw IR and older artifacts can retain an unbound short
+            // name alongside scoped declarations. A root can also declare
+            // its own bare relation without giving it slot kinds.
             let namesakes = self.namesakes(relation);
             let namesakes = if namesakes.is_empty() {
                 String::new()
             } else {
                 format!(
-                    " It is a separate relation from the same-named {}, so no tuple supplied under a declaration's legal id reaches it. Recompile from RuleSpec, which binds a short name the reading module does not declare to the declaration its imports supply, or declare the relation with `arguments` in the module that reads it.",
+                    " Tuples supplied under the same-named {} do not reach this relation. RuleSpec reads the local declaration first, then a unique declaration in direct or transitive imports. Import the declaring module or declare the relation with `arguments` in the reading module, then recompile.",
                     namesakes.join(", ")
                 )
             };
@@ -1319,7 +1317,8 @@ impl<'a> Checker<'a> {
             ),
             ScalarExpr::ParameterLookup { index, .. }
             | ScalarExpr::Ceil(index)
-            | ScalarExpr::Floor(index) => self.scalar(index, context),
+            | ScalarExpr::Floor(index)
+            | ScalarExpr::CalendarYearsToMonths { years: index } => self.scalar(index, context),
             ScalarExpr::Add(items) | ScalarExpr::Max(items) | ScalarExpr::Min(items) => {
                 for item in items {
                     self.scalar(item, context);
@@ -1957,7 +1956,8 @@ fn collect_scalar_role_reads_in<'p>(
         }
         ScalarExpr::ParameterLookup { index, .. }
         | ScalarExpr::Ceil(index)
-        | ScalarExpr::Floor(index) => {
+        | ScalarExpr::Floor(index)
+        | ScalarExpr::CalendarYearsToMonths { years: index } => {
             collect_scalar_role_reads_in(index, aggregated, out, bindings)
         }
         ScalarExpr::Add(items) | ScalarExpr::Max(items) | ScalarExpr::Min(items) => {
@@ -2084,7 +2084,8 @@ fn collect_scalar_derived(expr: &ScalarExpr, out: &mut BTreeSet<String>) {
         }
         ScalarExpr::ParameterLookup { index, .. }
         | ScalarExpr::Ceil(index)
-        | ScalarExpr::Floor(index) => collect_scalar_derived(index, out),
+        | ScalarExpr::Floor(index)
+        | ScalarExpr::CalendarYearsToMonths { years: index } => collect_scalar_derived(index, out),
         ScalarExpr::Add(items) | ScalarExpr::Max(items) | ScalarExpr::Min(items) => {
             for item in items {
                 collect_scalar_derived(item, out);

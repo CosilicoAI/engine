@@ -3,11 +3,11 @@
 //! RuleSpec scopes a declared relation by its module: `member_of_household`
 //! declared in `us:policies/e1` is the relation
 //! `us:policies/e1#relation.member_of_household`, and a dataset supplies its
-//! tuples under that legal id. A module that reads the short name without
-//! declaring it must read the declaration its imports supply, or compiling
-//! must refuse and name the candidates. It must never read a separate,
-//! formula-synthesized relation of the same short name, which no dataset
-//! tuple reaches.
+//! tuples under that legal id. A module reads its own declaration first,
+//! then the unique declaration in its direct or transitive imports.
+//! Multiple imported declarations are ambiguous. Declarations only outside
+//! those imports, even a bare one at the root, cannot supply the read.
+//! With no declaration anywhere an aggregate remains untyped.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -217,6 +217,22 @@ fn an_undeclared_short_name_reads_the_one_declaration_its_imports_supply() {
     );
 }
 
+#[test]
+fn calendar_years_to_months_binds_the_relation_in_its_argument() {
+    let reader = E2.replace(
+        "len(member_of_household)",
+        "calendar_years_to_months(len(member_of_household))",
+    );
+    let artifact = compile(&[(E1_TARGET, E1), (E2_TARGET, &reader)], E2_TARGET)
+        .expect("the years expression reads the imported declaration");
+    assert_eq!(relation_names(&artifact), [E1_RELATION]);
+    assert_counts(
+        &artifact,
+        members(E1_RELATION, 2),
+        &[("us:policies/e2#household_size_b", 24)],
+    );
+}
+
 /// The import closure is transitive: `e4` imports `e2`, which imports `e1`.
 #[test]
 fn a_declaration_reached_through_an_import_of_an_import_binds() {
@@ -322,14 +338,27 @@ rules: []
     );
 }
 
-/// A module whose imports declare no relation of the name reads the one
-/// declaration elsewhere in the program, as relation atoms, `exists` and
-/// `count_where` over an imported rule already did. `e5` imports nothing; the
-/// root imports `e1` and `e5`, so `e1`'s is the program's only declaration.
+/// The predicate is imported, but the relation is declared only in siblings.
+/// Report each reading rule or derived relation once, including when the
+/// root itself has an ambiguous read.
 #[test]
-fn a_read_whose_imports_declare_nothing_binds_the_program_declaration() {
+fn a_read_whose_imports_declare_nothing_refuses_program_declarations() {
+    let predicate = r#"
+format: rulespec/v1
+rules:
+  - name: counts_as_member
+    kind: derived
+    entity: Person
+    dtype: Judgment
+    period: Month
+    versions:
+      - effective_from: 2026-01-01
+        formula: weight > 0
+"#;
     let e5 = r#"
 format: rulespec/v1
+imports:
+  - us:policies/predicate
 rules:
   - name: household_size_e5
     kind: derived
@@ -339,53 +368,125 @@ rules:
     versions:
       - effective_from: 2026-01-01
         formula: len(member_of_household)
+  - name: counted
+    kind: derived
+    entity: Household
+    dtype: Integer
+    period: Month
+    versions:
+      - effective_from: 2026-01-01
+        formula: count_where(member_of_household, counts_as_member)
+  - name: roster
+    kind: data_relation
+    data_relation: {arity: 2, arguments: [Person, Household]}
+  - name: by_atom
+    kind: derived_relation
+    derived_relation: {arity: 2, source_relation: roster, slot_entities: [Person, Household]}
+    versions:
+      - effective_from: 2026-01-01
+        formula: member_of_household(candidate, anchor)
+  - name: by_membership
+    kind: derived_relation
+    derived_relation: {arity: 2, source_relation: roster, slot_entities: [Person, Household]}
+    versions:
+      - effective_from: 2026-01-01
+        formula: member_of_household
+  - name: by_exists
+    kind: derived_relation
+    derived_relation: {arity: 2, source_relation: roster, slot_entities: [Person, Household]}
+    versions:
+      - effective_from: 2026-01-01
+        formula: exists(member_of_household(p, anchor), p == candidate)
+  - name: by_source
+    kind: derived_relation
+    derived_relation: {arity: 2, source_relation: member_of_household, slot_entities: [Person, Household]}
+    versions:
+      - effective_from: 2026-01-01
+        formula: "true"
+  - name: by_path
+    kind: derived_relation
+    derived_relation:
+      arity: 2
+      current_slot: 0
+      related_slot: 1
+      slot_entities: [Person, Person]
+      source_path:
+        - {relation: roster, from_slot: 0, to_slot: 1}
+        - {relation: member_of_household, from_slot: 1, to_slot: 0}
+    versions:
+      - effective_from: 2026-01-01
+        formula: "true"
 "#;
-    let root = r#"
-format: rulespec/v1
-imports:
-  - us:policies/e1
-  - us:policies/e5
-rules: []
-"#;
-    let artifact = compile(
-        &[
-            (E1_TARGET, E1),
-            ("us:policies/e5", e5),
-            ("us:policies/root", root),
-        ],
-        "us:policies/root",
-    )
-    .expect("the program declares the name once");
-    assert_eq!(relation_names(&artifact), [E1_RELATION]);
-    assert_counts(
-        &artifact,
-        members(E1_RELATION, 4),
-        &[("us:policies/e5#household_size_e5", 4)],
-    );
+    let readers = [
+        "household_size_e5",
+        "counted",
+        "relation.by_atom",
+        "relation.by_membership",
+        "relation.by_exists",
+        "relation.by_source",
+        "relation.by_path",
+    ];
+    for two in [false, true] {
+        let imports = if two {
+            "  - us:policies/e1\n  - us:policies/e1b\n  - us:policies/e5"
+        } else {
+            "  - us:policies/e1\n  - us:policies/e5"
+        };
+        let root = E2.replace("  - us:policies/e1", imports);
+        let message = compile(
+            &[
+                (E1_TARGET, E1),
+                (E1B_TARGET, E1B),
+                ("us:policies/predicate", predicate),
+                ("us:policies/e5", e5),
+                ("us:policies/root", &root),
+            ],
+            "us:policies/root",
+        )
+        .expect_err("a sibling cannot supply any form of read")
+        .to_string();
+        assert_eq!(
+            message.matches("[relation_not_imported]").count(),
+            readers.len(),
+            "{message}"
+        );
+        for reader in readers {
+            let prefix = format!(
+                "[relation_not_imported] `us:policies/e5#{reader}` reads relation `member_of_household`"
+            );
+            let line = message
+                .lines()
+                .find(|line| line.contains(&prefix))
+                .unwrap_or_else(|| panic!("{prefix} missing from {message}"));
+            assert!(line.contains(&format!("`{E1_RELATION}`")), "{line}");
+            assert_eq!(line.contains(&format!("`{E1B_RELATION}`")), two, "{line}");
+            assert!(
+                line.contains("Import the declaring module")
+                    && line.contains("declare `member_of_household` in the module that reads it"),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            message.contains("[ambiguous_relation_reference] `us:policies/root#household_size_b`"),
+            two,
+            "{message}"
+        );
+    }
+}
 
-    // A second declaration elsewhere makes the read ambiguous.
-    let root = r#"
-format: rulespec/v1
-imports:
-  - us:policies/e1
-  - us:policies/e1b
-  - us:policies/e5
-rules: []
-"#;
-    let message = compile(
-        &[
-            (E1_TARGET, E1),
-            (E1B_TARGET, E1B),
-            ("us:policies/e5", e5),
-            ("us:policies/root", root),
-        ],
-        "us:policies/root",
-    )
-    .expect_err("two declarations are in the program")
-    .to_string();
+#[test]
+fn a_missing_import_record_gives_a_manual_document_no_imports() {
+    let mut document: axiom_rules_engine::rulespec::RulesDocument =
+        serde_yaml::from_str(E1).unwrap();
+    document.rules[0].origin_target = Some(E1_TARGET.into());
+    document.rules[1].origin_target = Some(E2_TARGET.into());
+    let message = document
+        .to_program_spec()
+        .expect_err("the reader has no recorded imports")
+        .to_string();
     assert!(
-        message.contains("[ambiguous_relation_reference] `us:policies/e5#household_size_e5`")
-            && message.contains("neither its module nor its imports declare"),
+        message.contains("[relation_not_imported] `us:policies/e2#household_size_a`")
+            && message.contains(E1_RELATION),
         "{message}"
     );
 }
@@ -730,15 +831,19 @@ fn a_composition_root_refuses_an_ambiguous_short_name() {
     );
 }
 
+fn composition_with_members(import: &str) -> String {
+    composition(&[import], "len(member_of_household)").replace(
+        "rules:\n",
+        "rules:\n  - name: member_of_household\n    kind: data_relation\n    data_relation:\n      arity: 2\n      arguments: [Person, Household]\n",
+    )
+}
+
 /// A composition root's own declaration of the name keeps its bare name and
 /// wins over an imported declaration.
 #[test]
 fn a_composition_root_reads_its_own_declaration_first() {
     let checkout = Checkout::new(&[(E1_TARGET, E1)]);
-    let text = composition(&[E1_TARGET], "len(member_of_household)").replace(
-        "rules:\n",
-        "rules:\n  - name: member_of_household\n    kind: data_relation\n    data_relation:\n      arity: 2\n      arguments: [Person, Household]\n",
-    );
+    let text = composition_with_members(E1_TARGET);
     let path = checkout.composition(&text);
     let artifact = checkout
         .compile_composed(&path)
@@ -763,10 +868,7 @@ fn a_composition_root_reads_its_own_declaration_first() {
 #[test]
 fn an_imported_module_never_reads_the_composition_root_declaration() {
     let checkout = Checkout::new(&[(E1_TARGET, E1), (E2_TARGET, E2)]);
-    let text = composition(&[E2_TARGET], "len(member_of_household)").replace(
-        "rules:\n",
-        "rules:\n  - name: member_of_household\n    kind: data_relation\n    data_relation:\n      arity: 2\n      arguments: [Person, Household]\n",
-    );
+    let text = composition_with_members(E2_TARGET);
     let path = checkout.composition(&text);
     let artifact = checkout
         .compile_composed(&path)
@@ -789,6 +891,91 @@ fn an_imported_module_never_reads_the_composition_root_declaration() {
         &[
             ("us:policies/e2#household_size_b", 2),
             ("household_size_root", 0),
+        ],
+    );
+}
+
+#[test]
+fn an_imported_module_cannot_bind_to_a_bare_root_declaration() {
+    let reader = E2.replace("imports:\n  - us:policies/e1\n", "");
+    let checkout = Checkout::new(&[(E2_TARGET, &reader)]);
+    let text = composition_with_members(E2_TARGET);
+    let path = checkout.composition(&text);
+    let message = checkout
+        .compile_composed(&path)
+        .expect_err("the reader imports nothing")
+        .to_string();
+    assert!(message.contains("[relation_not_imported] `us:policies/e2#household_size_b` reads relation `member_of_household`"), "{message}");
+    assert!(
+        message.contains("The program declares `member_of_household`."),
+        "{message}"
+    );
+    assert!(!message.contains("household_size_root"), "{message}");
+}
+
+/// A bare declaration must not absorb another module's inferred two-slot
+/// relation before the reader has resolved its own imports.
+#[test]
+fn an_unrelated_root_declaration_does_not_set_the_imported_reads_arity() {
+    let checkout = Checkout::new(&[(E1_TARGET, E1), (E2_TARGET, E2)]);
+    let text = composition_with_members(E2_TARGET)
+        .replace("arity: 2", "arity: 1")
+        .replace("[Person, Household]", "[Person]")
+        .replace("len(member_of_household)", "1");
+    let artifact = checkout
+        .compile_composed(&checkout.composition(&text))
+        .expect("only e1's binary relation is aggregated");
+    assert_counts(
+        &artifact,
+        members(E1_RELATION, 2),
+        &[("us:policies/e2#household_size_b", 2)],
+    );
+}
+
+/// On the same filtered entity, the imported rule reads the member alias
+/// while the root reads its own declaration of the alias's name.
+#[test]
+fn a_filtered_member_alias_and_a_bare_root_declaration_stay_separate() {
+    let reader = r#"
+format: rulespec/v1
+rules:
+  - name: roster
+    kind: data_relation
+    data_relation: {arity: 2, arguments: [Person, Household]}
+  - name: selected
+    kind: derived_relation
+    derived_relation:
+      arity: 2
+      source_relation: roster
+      entity: SelectedHousehold
+      member_relation: member_of_household
+      slot_entities: [Person, Household]
+    versions:
+      - effective_from: 2026-01-01
+        formula: roster
+  - name: selected_size
+    kind: derived
+    entity: SelectedHousehold
+    dtype: Integer
+    period: Month
+    versions:
+      - effective_from: 2026-01-01
+        formula: len(member_of_household)
+"#;
+    let checkout = Checkout::new(&[(E2_TARGET, reader)]);
+    let text = composition_with_members(E2_TARGET)
+        .replace("entity: Household", "entity: SelectedHousehold");
+    let artifact = checkout
+        .compile_composed(&checkout.composition(&text))
+        .expect("both reads have typed declarations");
+    let mut relations = members("us:policies/e2#relation.roster", 2);
+    relations.extend(members("member_of_household", 6));
+    assert_counts(
+        &artifact,
+        relations,
+        &[
+            ("us:policies/e2#selected_size", 2),
+            ("household_size_root", 6),
         ],
     );
 }
@@ -1002,13 +1189,13 @@ impl Graph {
     }
 }
 
-/// What the read in `node` resolves to, independently of the engine: the
-/// node's own declaration, else the one declaration in its imports, else
-/// (when its imports declare none) the one declaration in the program.
+/// The graph alone decides which declarations a reader can reach.
+/// Declarations elsewhere serve only to explain a refusal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Expected {
     Reads(Node),
-    Ambiguous,
+    Ambiguous(Vec<Node>),
+    NotImported(Vec<Node>),
     Undeclared,
 }
 
@@ -1016,26 +1203,24 @@ fn expected(graph: &Graph, node: Node) -> Expected {
     if graph.module(node).declares {
         return Expected::Reads(node);
     }
-    let declaring = |nodes: &mut dyn Iterator<Item = Node>| {
-        nodes
-            .filter(|candidate| graph.module(*candidate).declares)
-            .collect::<Vec<_>>()
-    };
-    let imported = declaring(&mut graph.closure(node).into_iter().map(Node::Module));
-    let candidates = if imported.is_empty() {
-        declaring(
-            &mut graph
-                .program()
-                .into_iter()
-                .filter(|candidate| *candidate != node),
-        )
-    } else {
-        imported
-    };
-    match candidates.as_slice() {
+    let declarations = graph
+        .program()
+        .into_iter()
+        .filter(|candidate| graph.module(*candidate).declares)
+        .collect::<Vec<_>>();
+    if declarations.is_empty() {
+        return Expected::Undeclared;
+    }
+    let reachable = graph.closure(node);
+    let imported = declarations
+        .iter()
+        .copied()
+        .filter(|candidate| matches!(candidate, Node::Module(index) if reachable.contains(index)))
+        .collect::<Vec<_>>();
+    match imported.as_slice() {
+        [] => Expected::NotImported(declarations),
         [only] => Expected::Reads(*only),
-        [] => Expected::Undeclared,
-        _ => Expected::Ambiguous,
+        _ => Expected::Ambiguous(imported),
     }
 }
 
@@ -1093,38 +1278,59 @@ fn check_graph(graph: &Graph) -> Result<(), TestCaseError> {
         .collect::<Vec<_>>();
     let compiled = compile_graph(graph);
 
-    let ambiguous = expectations
+    let refusals = expectations
         .iter()
-        .filter(|(_, expected)| *expected == Expected::Ambiguous)
+        .filter(|(_, expected)| !matches!(expected, Expected::Reads(_)))
         .collect::<Vec<_>>();
-    if !ambiguous.is_empty() {
+    if !refusals.is_empty() {
         let message = compiled
             .err()
-            .ok_or_else(|| TestCaseError::fail("an ambiguous read compiled"))?
+            .ok_or_else(|| {
+                TestCaseError::fail("a read without a unique in-scope declaration compiled")
+            })?
             .to_string();
-        prop_assert!(
-            message.contains("[ambiguous_relation_reference]"),
-            "{}",
-            message
-        );
-        for (node, _) in ambiguous {
+        for (node, expected) in refusals {
+            let (code, label, candidates) = match expected {
+                Expected::Ambiguous(nodes) => {
+                    ("ambiguous_relation_reference", "Its imports declare", nodes)
+                }
+                Expected::NotImported(nodes) => {
+                    ("relation_not_imported", "The program declares", nodes)
+                }
+                Expected::Undeclared => {
+                    let reader = format!("`{}`", graph.output(*node));
+                    prop_assert!(
+                        message
+                            .lines()
+                            .any(|line| line.contains("[untyped_relation]")
+                                && line.contains(&reader)
+                                && line.contains("`member_of_household`")),
+                        "{}",
+                        message
+                    );
+                    continue;
+                }
+                Expected::Reads(_) => unreachable!(),
+            };
+            let prefix = format!(
+                "[{code}] `{}` reads relation `member_of_household`",
+                graph.output(*node)
+            );
+            let line = message
+                .lines()
+                .find(|line| line.contains(&prefix))
+                .ok_or_else(|| TestCaseError::fail(format!("missing {prefix} in {message}")))?;
+            let mut names = candidates
+                .iter()
+                .map(|candidate| format!("`{}`", graph.relation(*candidate)))
+                .collect::<Vec<_>>();
+            names.sort();
             prop_assert!(
-                message.contains(&format!("`{}`", graph.output(*node))),
+                line.contains(&format!("{label} {}.", names.join(", "))),
                 "{}",
-                message
+                line
             );
         }
-        return Ok(());
-    }
-    if expectations
-        .iter()
-        .any(|(_, expected)| *expected == Expected::Undeclared)
-    {
-        let message = compiled
-            .err()
-            .ok_or_else(|| TestCaseError::fail("a read of an undeclared relation compiled"))?
-            .to_string();
-        prop_assert!(message.contains("[untyped_relation]"), "{}", message);
         return Ok(());
     }
     let artifact = compiled.map_err(|error| TestCaseError::fail(error.to_string()))?;
@@ -1240,8 +1446,8 @@ fn runner(cases: u32, seed: u8) -> TestRunner {
 
 /// Generated graphs, atomic roots and composition roots alike: wherever the
 /// compile succeeds, each aggregate counts exactly the tuples supplied under
-/// its declaration's legal id in explain, fast and dense; wherever two
-/// declarations could answer a read, or none could, the compile refuses.
+/// its declaration's legal id in explain, fast and dense. Every refused
+/// read must identify its rule, the short name and the relevant declarations.
 #[test]
 fn generated_module_graphs_read_the_declaration_in_scope() {
     let outcomes = std::cell::RefCell::new(BTreeMap::<&str, usize>::new());
@@ -1254,8 +1460,16 @@ fn generated_module_graphs_read_the_declaration_in_scope() {
                 .filter(|node| graph.module(*node).reads.is_some())
                 .map(|node| expected(&graph, node))
                 .collect::<Vec<_>>();
-            let outcome = if readers.contains(&Expected::Ambiguous) {
+            let outcome = if readers
+                .iter()
+                .any(|read| matches!(read, Expected::Ambiguous(_)))
+            {
                 "ambiguous"
+            } else if readers
+                .iter()
+                .any(|read| matches!(read, Expected::NotImported(_)))
+            {
+                "not imported"
             } else if readers.contains(&Expected::Undeclared) {
                 "undeclared"
             } else if readers.is_empty() {
@@ -1269,7 +1483,7 @@ fn generated_module_graphs_read_the_declaration_in_scope() {
         .unwrap_or_else(|failure| panic!("{failure}"));
     // Every outcome the property distinguishes is reached.
     let outcomes = outcomes.into_inner();
-    for outcome in ["ambiguous", "undeclared", "reads"] {
+    for outcome in ["ambiguous", "not imported", "undeclared", "reads"] {
         assert!(
             outcomes.get(outcome).copied().unwrap_or(0) >= 8,
             "too few `{outcome}` cases: {outcomes:?}"

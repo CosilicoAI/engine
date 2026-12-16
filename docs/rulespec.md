@@ -111,44 +111,45 @@ rules:
 
 ### Relation names a module does not declare
 
-A module declares a relation under its legal id: `member_of_household`
-declared in `us:statutes/7/2012/j` is the relation
-`us:statutes/7/2012/j#relation.member_of_household`, and a dataset supplies
-its tuples under that id. A formula reads a relation by its short name only.
-When a module's formula reads a short name, lowering binds the read to:
+A formula reads a relation by its short name. For example, if
+`us:statutes/7/2012/j` declares `member_of_household`, a module that imports
+it can write `len(member_of_household)`. The dataset supplies tuples under
+the declaration's legal id, `us:statutes/7/2012/j#relation.member_of_household`.
 
-1. the module's own declaration of that name;
-2. otherwise, the one declaration of that name among the modules it imports,
-   directly or through their imports;
-3. otherwise, when its imports declare no relation of that name, the one
-   declaration of that name elsewhere in the program.
+1. The reading module's own declaration takes precedence.
+2. Otherwise the name must identify exactly one declaration in the modules
+   it imports, directly or transitively. Reaching the same declaration
+   through several imports still counts once.
+3. If neither step selects a declaration, compilation refuses the read.
 
-Every read binds this way: `len`, `count_where`, `sum`, `sum_where`, `min`,
-`max`, `only` and `only_related`, membership tests, relation atoms, `exists`
-generators, and a derived relation's `source_relation` and path steps. An
-originless composition root resolves in its imports like any module, and its
-own declarations keep their bare names. A rule whose entity is a derived
-relation's filtered `entity` reads that relation's `member_relation` alias
-as the derived relation, unless the rule's module declares the name itself.
+This rule covers aggregates such as `len`, `count_where`, `sum`, `sum_where`,
+`min`, `max`, `only` and `only_related`, membership tests, relation atoms,
+`exists` generators, and a derived relation's `source_relation` and path
+steps. On a filtered entity, its `member_relation` alias names the derived
+relation unless the reading module declares that name itself.
 
-When two or more declarations could answer a read at the step that decides,
-compiling fails with `[ambiguous_relation_reference]`, naming the reading rule
-and every candidate's legal id: each candidate takes its own dataset tuples,
-so the name does not say which to read. Declare the relation in the module
-that reads it, or import only the module whose declaration it means. A short
-name that no module in the program declares has no declared slot kinds, so
-executing it is an `untyped_relation` error.
+A composition root follows the same rule. Its declarations keep their bare
+names. A module the root imports cannot pick up the root's tuples just
+because its formula uses the same short name.
 
-Before this rule, only relation atoms, `exists`, and aggregations whose
-`where` clause or value read an imported rule bound a short name to an
-imported declaration. Any other read kept a separate relation of the short
-name, which no tuple supplied under a declaration's legal id reached. Since
-relation typing became mandatory, compiling refused that relation as
-`untyped_relation`, except where a composition root declared a bare relation
-of the same name, which then answered an imported module's read. A program
-compiled by such an engine still holds the separate relation; relation
-typing refuses it with a message that names the same-named declarations, and
-recompiling binds the read.
+Lowering reports all scope errors together. Each names the reading rule or
+derived relation and the short name.
+
+- `[ambiguous_relation_reference]` lists every matching declaration in the
+  module's imports. Declare the relation locally or narrow the imports to
+  one declaration.
+- `[relation_not_imported]` lists every declaration found elsewhere when
+  the module and its imports supply none. Import the declaring module or
+  declare the relation in the module that reads it.
+
+If no module declares the name, an aggregate keeps its synthesized relation
+and compilation fails with `[untyped_relation]`. A declaration without
+`arguments` also leaves a data relation untyped.
+
+Earlier engines could bind atoms, `exists` and aggregates using an imported
+rule to a single declaration anywhere in the program. Other aggregates could
+keep a separate bare relation or read the composition root's tuples.
+Recompile from RuleSpec after checking the reading module's imports.
 
 ### Relation entity typing
 

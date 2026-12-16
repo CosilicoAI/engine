@@ -187,12 +187,35 @@ pub enum RuleSpecError {
     #[error(transparent)]
     Source(#[from] crate::source::SourceError),
     /// The formula source failed to lex, parse or lower. A syntax error in a
-    /// formula reports a line and column in that formula's text, trimmed of
-    /// surrounding whitespace, not in the YAML file; a column counts Unicode
-    /// scalar values from 1. `docs/rulespec-format.md` ("Formula parse
+    /// rule's formula names the rule in `rule`, and the version's
+    /// `effective_from` in `effective_from` when the rule has several
+    /// versions. Its line and column point into that formula's text as
+    /// written, whitespace around it included, not into the YAML file; a
+    /// column counts Unicode scalar values from 1. An error found in the
+    /// module the loader generates from every formula, such as a lowering
+    /// error, names no rule. `docs/rulespec-format.md` ("Formula parse
     /// errors") gives the full rule.
-    #[error("failed to parse RuleSpec formula: {0}")]
-    Formula(#[from] crate::formula::FormulaError),
+    #[error(
+        "failed to parse {}: {error}",
+        formula_subject(rule.as_deref(), effective_from.as_ref())
+    )]
+    Formula {
+        rule: Option<String>,
+        effective_from: Option<NaiveDate>,
+        #[source]
+        error: crate::formula::FormulaError,
+    },
+    /// A version date outside the four-digit years the formula source can
+    /// spell. `field` is `effective_from` or `effective_to`.
+    #[error(
+        "RuleSpec file `{path}` rule `{name}` has {field} {date}, outside the dates a RuleSpec version can take (0000-01-01 to 9999-12-31)"
+    )]
+    EffectiveDateOutOfRange {
+        path: String,
+        name: String,
+        field: &'static str,
+        date: NaiveDate,
+    },
     /// `name` and `entity` are copied into the generated formula source
     /// unquoted, so each must lex as exactly one token.
     #[error("RuleSpec rule {name:?} has {field} {value:?}; it must be exactly one {expected}")]
@@ -428,11 +451,10 @@ pub enum RuleSpecError {
         existing: Vec<String>,
         new: Vec<String>,
     },
-    /// A relation short name a module reads without declaring it, where more
-    /// than one declaration of that name could answer the read.
-    #[error("{}", format_ambiguous_relation_references(references))]
-    AmbiguousRelationReference {
-        references: Vec<AmbiguousRelationReference>,
+    /// All short names that cannot be bound in the modules that read them.
+    #[error("{}", format_relation_references(references))]
+    RelationReferences {
+        references: Vec<RelationReferenceError>,
     },
     #[error(
         "`{citing}` aggregates relation `{relation}` from entity `{entity}`, but every slot of the relation ({slot_entities:?}) holds `{entity}`, so the aggregation direction is ambiguous. Wrap the relation in a `derived_relation` whose explicit `current_slot` and `related_slot` say which side the rule aggregates from"
@@ -472,61 +494,121 @@ pub enum RuleSpecError {
     StrictDiagnostics(RuleSpecDiagnosticReport),
 }
 
-/// One read of a relation short name that more than one declaration could
-/// answer. Each candidate reads different dataset tuples, so lowering refuses
-/// the read instead of choosing.
+/// One refused read, with the declarations relevant to its diagnostic.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct AmbiguousRelationReference {
-    /// The rule or derived relation whose formula reads the name.
+pub struct RelationReferenceError {
+    /// The rule or derived relation that reads the name.
     pub citing: String,
-    /// The short name as the formula writes it.
     pub relation: String,
-    /// Where the candidates were found.
-    pub scope: RelationReferenceScope,
-    /// The legal id of every candidate declaration, in name order.
-    pub candidates: Vec<String>,
+    pub code: RelationReferenceCode,
+    /// Imported declarations for an ambiguity, otherwise all declarations.
+    pub declarations: Vec<String>,
 }
 
-/// Where lowering looked for the declarations a relation short name reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum RelationReferenceScope {
-    /// The modules the reading module imports, directly or transitively.
-    Imports,
-    /// The rest of the program, because the reading module's imports declare
-    /// no relation of that name.
-    Program,
+pub enum RelationReferenceCode {
+    Ambiguous,
+    NotImported,
 }
 
-impl fmt::Display for AmbiguousRelationReference {
+impl fmt::Display for RelationReferenceError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let candidates = self
-            .candidates
+        let declarations = self
+            .declarations
             .iter()
-            .map(|candidate| format!("`{candidate}`"))
+            .map(|name| format!("`{name}`"))
             .collect::<Vec<_>>()
             .join(", ");
         let Self {
             citing, relation, ..
         } = self;
-        match self.scope {
-            RelationReferenceScope::Imports => write!(
+        match self.code {
+            RelationReferenceCode::Ambiguous => write!(
                 formatter,
-                "[ambiguous_relation_reference] `{citing}` reads relation `{relation}`, which its module does not declare, and its imports declare it more than once: {candidates}. Each declaration takes its own dataset tuples, so the name does not say which to read; declare `{relation}` in the reading module, or import only the module whose declaration it reads"
+                "[ambiguous_relation_reference] `{citing}` reads relation `{relation}`. Its imports declare {declarations}. Each declaration takes its own dataset tuples. Declare `{relation}` in the module that reads it or import only the module whose tuples it needs."
             ),
-            RelationReferenceScope::Program => write!(
+            RelationReferenceCode::NotImported => write!(
                 formatter,
-                "[ambiguous_relation_reference] `{citing}` reads relation `{relation}`, which neither its module nor its imports declare, and the program declares it more than once: {candidates}. Each declaration takes its own dataset tuples, so the name does not say which to read; declare `{relation}` in the reading module, or import the module whose declaration it reads"
+                "[relation_not_imported] `{citing}` reads relation `{relation}`, which neither its module nor its imports declare. The program declares {declarations}. Import the declaring module or declare `{relation}` in the module that reads it."
             ),
         }
     }
 }
 
-fn format_ambiguous_relation_references(references: &[AmbiguousRelationReference]) -> String {
+fn format_relation_references(references: &[RelationReferenceError]) -> String {
     references
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// An error in the generated module names no rule.
+impl From<crate::formula::FormulaError> for RuleSpecError {
+    fn from(error: crate::formula::FormulaError) -> Self {
+        RuleSpecError::Formula {
+            rule: None,
+            effective_from: None,
+            error,
+        }
+    }
+}
+
+/// What [`RuleSpecError::Formula`] failed to parse: one rule's formula, or
+/// the generated module when no rule is known.
+fn formula_subject(rule: Option<&str>, effective_from: Option<&NaiveDate>) -> String {
+    match (rule, effective_from) {
+        (Some(rule), Some(date)) => {
+            format!("the formula of RuleSpec rule `{rule}` effective from {date}")
+        }
+        (Some(rule), None) => format!("the formula of RuleSpec rule `{rule}`"),
+        (None, _) => "RuleSpec formula".to_string(),
+    }
+}
+
+/// The first and last dates whose year the formula lexer reads: four digits.
+const FIRST_FORMULA_DATE: NaiveDate = NaiveDate::from_ymd_opt(0, 1, 1).expect("a valid date");
+const LAST_FORMULA_DATE: NaiveDate = NaiveDate::from_ymd_opt(9999, 12, 31).expect("a valid date");
+
+/// Parse `written`, a formula as the YAML holds it, trimmed as the loader
+/// trims it, and attribute any error to `rule`. `parse` sees the trimmed
+/// text; a parse error's position is moved back by the whitespace the trim
+/// removed, so it counts from the formula as written. Every path that parses
+/// a trimmed formula goes through here, so their positions agree.
+fn parse_trimmed_formula<T>(
+    written: &str,
+    rule: &str,
+    effective_from: Option<NaiveDate>,
+    parse: impl FnOnce(&str) -> Result<T, crate::formula::FormulaError>,
+) -> Result<T, RuleSpecError> {
+    use crate::formula::FormulaError;
+
+    let trimmed = written.trim();
+    parse(trimmed).map_err(|error| {
+        let error = match error {
+            FormulaError::Parse { line, col, message } => {
+                let leading = &written[..written.len() - written.trim_start().len()];
+                let lines_before = leading.matches('\n').count();
+                let line_start = leading.rfind('\n').map_or(0, |index| index + 1);
+                let col = if line == 1 {
+                    col + leading[line_start..].chars().count()
+                } else {
+                    col
+                };
+                FormulaError::Parse {
+                    line: line + lines_before,
+                    col,
+                    message,
+                }
+            }
+            other => other,
+        };
+        RuleSpecError::Formula {
+            rule: Some(rule.to_string()),
+            effective_from,
+            error,
+        }
+    })
 }
 
 /// Options for RuleSpec semantic lowering.
@@ -646,8 +728,8 @@ pub struct RulesDocument {
     /// The canonical targets each loaded module imports directly, keyed by
     /// the module's origin (`None` for an originless composition root).
     /// Lowering resolves a relation short name a module does not declare in
-    /// that module's own import closure. A document built by hand carries
-    /// none, and its short names resolve across the whole document.
+    /// that module's own import closure. A missing entry means no imports,
+    /// including in a document assembled through the Rust API.
     #[serde(skip)]
     #[doc(hidden)]
     pub module_imports: Vec<(Option<String>, Vec<String>)>,
@@ -2959,6 +3041,13 @@ impl RulesDocument {
                 }
                 Err(error) => return Err(error),
             };
+            // Before the rule's formula source is written, so a date the
+            // source cannot spell is never reported as a formula error. The
+            // module is parsed only after this loop. A rule of a kind the
+            // loader cannot read reports its kind first.
+            if !matches!(kind, RuleKind::Unsupported(_)) {
+                rule.validate_effective_dates()?;
+            }
             rule.validate_version_ranges()?;
             rule.reject_unsupported_default()?;
             // Rounding is an output-rule concern; reject it on any non-derived
@@ -3032,14 +3121,22 @@ impl RulesDocument {
         diagnostics
             .extend(self.validate_data_relation_arguments(&mut explicit_relations, &program)?);
         self.apply_rule_ids(&mut program);
-        // Derived relation bodies must be present when their local source and
-        // predicate references are resolved against the declaring module.
-        append_missing_relations(&mut program, &explicit_relations)?;
+        // Bind reads before an inferred short name can merge with a bare
+        // declaration at the root and take its arity or its tuples.
         let scope = RelationScope::new(relation_declarations, &self.module_imports);
-        rewrite_relation_references(&mut program, &scope, &explicit_relations)?;
+        rewrite_relation_references(&mut program, &scope, &mut explicit_relations)?;
         append_missing_units(&mut program, &self.units);
         apply_source_relation_sets(&mut program, &self.rules)?;
-        rewrite_filtered_entity_member_aliases(&mut program);
+        rewrite_filtered_entity_member_aliases(&mut program, &explicit_relations);
+        // Only inferred relations are present so far. Keep the ones still
+        // read under their short names, then add every declaration.
+        if !explicit_relations.is_empty() {
+            let used = used_relation_names(&program);
+            program
+                .relations
+                .retain(|relation| used.contains(&relation.name));
+            append_missing_relations(&mut program, &explicit_relations)?;
+        }
         let defaulted_slots = self
             .rules
             .iter()
@@ -3114,14 +3211,19 @@ impl RulesDocument {
         let mut diagnostics = Vec::new();
         for rule in &self.rules {
             let mut occurrences = 0;
-            for version in rule.effective_versions() {
+            let versions = rule.effective_versions();
+            for version in &versions {
                 if let Some(formula) = version
                     .formula
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|formula| !formula.is_empty())
+                    .filter(|formula| !formula.trim().is_empty())
                 {
-                    occurrences += crate::formula::non_exhaustive_match_count(formula)?;
+                    occurrences += parse_trimmed_formula(
+                        formula,
+                        &rule.name,
+                        version.effective_from.filter(|_| versions.len() > 1),
+                        crate::formula::non_exhaustive_match_count,
+                    )?;
                 }
             }
             if occurrences > 0 {
@@ -3398,7 +3500,12 @@ impl RuleDefinition {
     /// of the formula's own parse but would hide every later rule in the
     /// generated source. `written` is the formula as written; it is trimmed
     /// here as the writer trims it, and error positions refer to `written`.
-    fn validate_formula_source(&self, written: &str) -> Result<(), RuleSpecError> {
+    /// `effective_from` is the version's, when the rule has several.
+    fn validate_formula_source(
+        &self,
+        written: &str,
+        effective_from: Option<NaiveDate>,
+    ) -> Result<(), RuleSpecError> {
         use crate::formula::{Lexer, TokType};
 
         let formula = written.trim();
@@ -3411,7 +3518,9 @@ impl RuleDefinition {
         const END: &str = "__rulespec_formula_end__";
         let mut line_offsets = vec![0];
         line_offsets.extend(formula.match_indices('\n').map(|(offset, _)| offset + 1));
-        let tokens = Lexer::new(&format!("{formula}\n{END}")).tokenise()?;
+        let tokens = parse_trimmed_formula(written, &self.name, effective_from, |formula| {
+            Lexer::new(&format!("{formula}\n{END}")).tokenise()
+        })?;
         if !tokens.iter().any(|token| {
             token.ty == TokType::Ident
                 && token.value == END
@@ -3506,6 +3615,40 @@ impl RuleDefinition {
             }];
         }
         Vec::new()
+    }
+
+    /// Refuse a version date the formula source cannot spell. The writers
+    /// put each date into the generated source unquoted, and the lexer reads
+    /// a date as a four-digit year, so `NaiveDate`'s spelling of any other
+    /// year (`+10000-01-01`, `-0001-01-01`) would lex as a sign and fail as a
+    /// formula parse error at a position in source the user never sees. Every
+    /// date the rule declares is checked, whether or not its writer emits
+    /// it, so one rule holds for every kind.
+    fn validate_effective_dates(&self) -> Result<(), RuleSpecError> {
+        let dates = [
+            ("effective_from", self.effective_from),
+            ("effective_to", self.effective_to),
+        ]
+        .into_iter()
+        .chain(self.versions.iter().flat_map(|version| {
+            [
+                ("effective_from", version.effective_from),
+                ("effective_to", version.effective_to),
+            ]
+        }));
+        for (field, date) in dates {
+            if let Some(date) = date
+                && !(FIRST_FORMULA_DATE..=LAST_FORMULA_DATE).contains(&date)
+            {
+                return Err(RuleSpecError::EffectiveDateOutOfRange {
+                    path: self.source_path(),
+                    name: self.name.clone(),
+                    field,
+                    date,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn validate_version_ranges(&self) -> Result<(), RuleSpecError> {
@@ -3723,17 +3866,19 @@ impl RuleDefinition {
         let formula = versions[0]
             .formula
             .as_deref()
-            .map(str::trim)
-            .filter(|formula| !formula.is_empty())
+            .filter(|formula| !formula.trim().is_empty())
             .ok_or_else(|| RuleSpecError::MissingFormula {
                 name: self.name.clone(),
             })?;
-        let predicate = crate::formula::lower_judgment_formula(
-            formula,
-            derived_names.clone(),
-            relation_predicate_names.clone(),
-            parameter_names.clone(),
-        )?;
+        // One version, so the error names the rule alone.
+        let predicate = parse_trimmed_formula(formula, &self.name, None, |formula| {
+            crate::formula::lower_judgment_formula(
+                formula,
+                derived_names.clone(),
+                relation_predicate_names.clone(),
+                parameter_names.clone(),
+            )
+        })?;
         let (inferred_current_slot, inferred_related_slot) = source_relation
             .as_deref()
             .map(crate::formula::infer_relation_slots_for_rulespec)
@@ -3902,6 +4047,7 @@ impl RuleDefinition {
 
     fn write_formula_definition(&self, out: &mut String) -> Result<(), RuleSpecError> {
         self.validate_source_name()?;
+        self.validate_effective_dates()?;
         if let Some(entity) = self.entity.as_deref().filter(|value| !value.is_empty()) {
             self.validate_source_entity(entity)?;
         }
@@ -3926,6 +4072,7 @@ impl RuleDefinition {
         write_metadata(out, "source", source.as_deref());
         write_metadata(out, "source_url", source_url.as_deref());
 
+        let several = versions.len() > 1;
         for version in versions {
             let start =
                 version
@@ -3941,7 +4088,10 @@ impl RuleDefinition {
                 .ok_or_else(|| RuleSpecError::MissingFormula {
                     name: self.name.clone(),
                 })?;
-            self.validate_formula_source(version.formula.as_deref().unwrap_or(formula))?;
+            self.validate_formula_source(
+                version.formula.as_deref().unwrap_or(formula),
+                Some(start).filter(|_| several),
+            )?;
             out.push_str("    from ");
             out.push_str(&start.to_string());
             if let Some(end) = version.effective_to {
@@ -3961,6 +4111,7 @@ impl RuleDefinition {
 
     fn write_formula_stub_definition(&self, out: &mut String) -> Result<(), RuleSpecError> {
         self.validate_source_name()?;
+        self.validate_effective_dates()?;
         let effective_from = self
             .versions
             .iter()
@@ -4332,26 +4483,34 @@ fn find_set_binding(program: &ProgramSpec, reference: &str) -> Option<SetBinding
         })
 }
 
-fn rewrite_filtered_entity_member_aliases(program: &mut ProgramSpec) {
-    let aliases = program
-        .relations
+fn rewrite_filtered_entity_member_aliases(
+    program: &mut ProgramSpec,
+    declarations: &[RelationSpec],
+) {
+    let aliases = declarations
         .iter()
         .filter_map(|relation| {
             let derivation = relation.derivation.as_ref()?;
             Some((
-                derivation.entity.as_ref()?.clone(),
-                derivation.member_relation.as_ref()?.clone(),
-                relation.name.clone(),
+                derivation.entity.as_deref()?,
+                derivation.member_relation.as_deref()?,
+                relation.name.as_str(),
             ))
         })
-        .collect::<Vec<(String, String, String)>>();
+        .collect::<Vec<_>>();
     if aliases.is_empty() {
         return;
     }
 
+    // A root's own declaration keeps its bare name after resolution.
+    // Protect it from a same-named alias on the same filtered entity.
+    let declared = declarations
+        .iter()
+        .map(|relation| relation.name.as_str())
+        .collect::<HashSet<_>>();
     for derived in &mut program.derived {
-        for (entity, alias, relation_name) in &aliases {
-            if &derived.entity != entity {
+        for &(entity, alias, relation_name) in &aliases {
+            if derived.entity != entity || (derived.id.is_none() && declared.contains(alias)) {
                 continue;
             }
             match &mut derived.semantics {
@@ -4374,15 +4533,6 @@ fn rewrite_filtered_entity_member_aliases(program: &mut ProgramSpec) {
             }
         }
     }
-
-    let alias_names = aliases
-        .into_iter()
-        .map(|(_, alias, _)| alias)
-        .collect::<HashSet<String>>();
-    let used_relations = used_relation_names(program);
-    program.relations.retain(|relation| {
-        !alias_names.contains(&relation.name) || used_relations.contains(&relation.name)
-    });
 }
 
 fn rewrite_relation_alias_in_scalar(expr: &mut ScalarExprSpec, alias: &str, relation_name: &str) {
@@ -4398,7 +4548,8 @@ fn rewrite_relation_alias_in_scalar(expr: &mut ScalarExprSpec, alias: &str, rela
         ScalarExprSpec::InputOrElse { default: _, .. } => {}
         ScalarExprSpec::ParameterLookup { index, .. }
         | ScalarExprSpec::Ceil { value: index }
-        | ScalarExprSpec::Floor { value: index } => {
+        | ScalarExprSpec::Floor { value: index }
+        | ScalarExprSpec::CalendarYearsToMonths { years: index } => {
             rewrite_relation_alias_in_scalar(index, alias, relation_name);
         }
         ScalarExprSpec::Add { items }
@@ -4544,25 +4695,16 @@ struct RelationDeclaration {
 
 /// What a relation short name reads in each module (#226).
 ///
-/// A formula of module `m` that reads the short name `r` reaches, in order:
-///
-/// 1. `m`'s own declaration of `r`;
-/// 2. otherwise the one declaration of `r` among the modules `m` imports,
-///    directly or transitively;
-/// 3. otherwise, when `m`'s imports declare no `r`, the one declaration of
-///    `r` elsewhere in the program.
-///
-/// Two or more candidates at the step that decides are refused rather than
-/// chosen between. A name no module declares keeps its formula-synthesized
-/// relation, which declares no slot kinds, so relation typing refuses any
-/// rule that executes it.
+/// A formula reads its module's own declaration first, then the unique
+/// declaration among its direct and transitive imports. Multiple imported
+/// declarations are ambiguous. Declarations outside those imports can
+/// explain a refusal but never supply the read. If no module declares the
+/// name, its synthesized relation stays untyped.
 struct RelationScope {
     /// Every declaration of each short name: the declaring module and the
     /// relation's name in the program.
     declarations: HashMap<String, Vec<(Option<String>, String)>>,
-    /// Each loaded module's transitive imports. A module the loader did not
-    /// record (a document built by hand) has none, so its reads resolve in
-    /// the rest of the program.
+    /// Each loaded module's transitive imports. An absent module has none.
     closures: HashMap<Option<String>, BTreeSet<String>>,
 }
 
@@ -4571,8 +4713,8 @@ enum RelationResolution {
     Keep,
     /// Read this relation.
     Bind(String),
-    /// More than one declaration could answer the read.
-    Ambiguous(RelationReferenceScope, Vec<String>),
+    /// Explain why the declarations cannot supply this read.
+    Refuse(RelationReferenceCode, Vec<String>),
 }
 
 impl RelationScope {
@@ -4586,6 +4728,11 @@ impl RelationScope {
                 .entry(declaration.short_name)
                 .or_default()
                 .push((declaration.module, declaration.name));
+        }
+        // Count each legal id once and keep diagnostic lists in name order.
+        for entries in by_short_name.values_mut() {
+            entries.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+            entries.dedup();
         }
         let direct = module_imports
             .iter()
@@ -4636,24 +4783,16 @@ impl RelationScope {
                 })
             })
             .map(|(_, name)| name.as_str())
-            .collect::<BTreeSet<_>>();
-        let (scope, candidates) = if imported.is_empty() {
-            (
-                RelationReferenceScope::Program,
-                declarations
-                    .iter()
-                    .map(|(_, name)| name.as_str())
-                    .collect::<BTreeSet<_>>(),
-            )
-        } else {
-            (RelationReferenceScope::Imports, imported)
-        };
-        let mut candidates = candidates.into_iter().map(str::to_string);
-        match (candidates.next(), candidates.next()) {
-            (Some(only), None) => RelationResolution::Bind(only),
-            (first, second) => RelationResolution::Ambiguous(
-                scope,
-                first.into_iter().chain(second).chain(candidates).collect(),
+            .collect::<Vec<_>>();
+        match imported.as_slice() {
+            [] => RelationResolution::Refuse(
+                RelationReferenceCode::NotImported,
+                declarations.iter().map(|(_, name)| name.clone()).collect(),
+            ),
+            [only] => RelationResolution::Bind(only.to_string()),
+            _ => RelationResolution::Refuse(
+                RelationReferenceCode::Ambiguous,
+                imported.into_iter().map(str::to_string).collect(),
             ),
         }
     }
@@ -4676,7 +4815,7 @@ enum RelationSite {
 fn rewrite_relation_references(
     program: &mut ProgramSpec,
     scope: &RelationScope,
-    explicit_relations: &[RelationSpec],
+    explicit_relations: &mut [RelationSpec],
 ) -> Result<(), RuleSpecError> {
     if scope.declarations.is_empty() {
         return Ok(());
@@ -4685,17 +4824,14 @@ fn rewrite_relation_references(
         .iter()
         .map(|relation| (relation.name.clone(), relation.arity))
         .collect::<HashMap<_, _>>();
-    // Formula lowering synthesizes a two-slot relation for each name a
-    // rule's aggregation reads; a declaration of the same name merges into
-    // it, so what is left undeclared is synthesized.
+    // Check the arity inferred for each aggregation against its binding.
     let synthesized = program
         .relations
         .iter()
-        .filter(|relation| !declared.contains_key(&relation.name))
         .map(|relation| (relation.name.clone(), relation.arity))
         .collect::<HashMap<_, _>>();
     let mut aliases = HashMap::<String, HashSet<String>>::new();
-    for relation in &program.relations {
+    for relation in explicit_relations.iter() {
         if let Some(derivation) = &relation.derivation
             && let (Some(entity), Some(alias)) = (&derivation.entity, &derivation.member_relation)
         {
@@ -4706,7 +4842,7 @@ fn rewrite_relation_references(
         }
     }
 
-    let mut ambiguous = BTreeSet::new();
+    let mut refused = BTreeSet::new();
     let mut arity_conflict = None;
     let mut resolve = |relation: &mut String,
                        site: RelationSite,
@@ -4733,12 +4869,12 @@ fn rewrite_relation_references(
                 }
                 *relation = name;
             }
-            RelationResolution::Ambiguous(reference_scope, candidates) => {
-                ambiguous.insert(AmbiguousRelationReference {
+            RelationResolution::Refuse(code, declarations) => {
+                refused.insert(RelationReferenceError {
                     citing: citing.to_string(),
                     relation: relation.clone(),
-                    scope: reference_scope,
-                    candidates,
+                    code,
+                    declarations,
                 });
             }
         }
@@ -4776,7 +4912,7 @@ fn rewrite_relation_references(
             }
         }
     }
-    for relation in &mut program.relations {
+    for relation in explicit_relations {
         let Some(derivation) = &mut relation.derivation else {
             continue;
         };
@@ -4796,20 +4932,14 @@ fn rewrite_relation_references(
         }
         visit_judgment_relations(&mut derivation.predicate, &mut visit);
     }
+    if !refused.is_empty() {
+        return Err(RuleSpecError::RelationReferences {
+            references: refused.into_iter().collect(),
+        });
+    }
     if let Some(error) = arity_conflict {
         return Err(error);
     }
-    if !ambiguous.is_empty() {
-        return Err(RuleSpecError::AmbiguousRelationReference {
-            references: ambiguous.into_iter().collect(),
-        });
-    }
-    // A synthesized relation whose every read now names a declaration is
-    // gone from the program; a declared relation stays, read or not.
-    let used_relations = used_relation_names(program);
-    program.relations.retain(|relation| {
-        declared.contains_key(&relation.name) || used_relations.contains(&relation.name)
-    });
     Ok(())
 }
 
@@ -4831,7 +4961,10 @@ fn visit_scalar_relations(
         | ScalarExprSpec::PeriodEnd => {}
         ScalarExprSpec::ParameterLookup { index: value, .. }
         | ScalarExprSpec::Ceil { value }
-        | ScalarExprSpec::Floor { value } => visit_scalar_relations(value, visit),
+        | ScalarExprSpec::Floor { value }
+        | ScalarExprSpec::CalendarYearsToMonths { years: value } => {
+            visit_scalar_relations(value, visit)
+        }
         ScalarExprSpec::Add { items }
         | ScalarExprSpec::Max { items }
         | ScalarExprSpec::Min { items } => {
@@ -4985,7 +5118,8 @@ fn collect_scalar_relation_names(expr: &ScalarExprSpec, names: &mut HashSet<Stri
         ScalarExprSpec::InputOrElse { default: _, .. } => {}
         ScalarExprSpec::ParameterLookup { index, .. }
         | ScalarExprSpec::Ceil { value: index }
-        | ScalarExprSpec::Floor { value: index } => {
+        | ScalarExprSpec::Floor { value: index }
+        | ScalarExprSpec::CalendarYearsToMonths { years: index } => {
             collect_scalar_relation_names(index, names);
         }
         ScalarExprSpec::Add { items }

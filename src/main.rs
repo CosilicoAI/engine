@@ -10,6 +10,10 @@ use axiom_rules_engine::compile::{
     ARTIFACT_FORMAT_VERSION, CompileError, CompiledProgramArtifact, CorpusProvisionIndex,
     EngineBuild, LEGACY_ARTIFACT_FORMATS, compile_summary_lines,
 };
+use axiom_rules_engine::lifetime_api::{
+    LifetimeApiError, MAX_ARTIFACT_BYTES, MAX_REQUEST_BYTES, execute_lifetime_wire_request,
+    parse_lifetime_artifact, parse_lifetime_wire_request,
+};
 use axiom_rules_engine::rulespec::CanonicalRuleSpecRoots;
 
 fn main() {
@@ -25,6 +29,7 @@ enum TopLevelCommand {
     CompileComposed,
     Run,
     RunCompiled,
+    RunLifetime,
     #[cfg(feature = "unit-derivation")]
     CompileUnitAggregation,
     #[cfg(feature = "unit-derivation")]
@@ -74,6 +79,12 @@ const TOP_LEVEL_COMMANDS: &[CommandMetadata] = &[
         name: "run-compiled",
         aliases: &[],
         description: &["Execute a compiled artifact against a JSON request on stdin."],
+    },
+    CommandMetadata {
+        command: TopLevelCommand::RunLifetime,
+        name: "run-lifetime",
+        aliases: &[],
+        description: &["Execute aligned period batches with exact Decimal lifetime reductions."],
     },
     #[cfg(feature = "unit-derivation")]
     CommandMetadata {
@@ -145,32 +156,26 @@ fn recognize_top_level_command(name: &str) -> Option<TopLevelCommand> {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = env::args().skip(1).peekable();
+    let mut args = utf8_args()?.into_iter().peekable();
     if let Some(command_name) = args.next() {
         let Some(command) = recognize_top_level_command(&command_name) else {
             return Err(format!("unknown command `{command_name}`\n\n{}", top_usage()).into());
         };
         match command {
             TopLevelCommand::Version => {
-                if wants_help(&mut args) {
+                if wants_only_help(&mut args, "version")? {
                     println!("usage: axiom-rules-engine version\n\nPrint the engine version.");
                     return Ok(());
-                }
-                if args.next().is_some() {
-                    return Err("`version` takes no arguments".into());
                 }
                 println!("{}", version_line());
                 return Ok(());
             }
             TopLevelCommand::Capabilities => {
-                if wants_help(&mut args) {
+                if wants_only_help(&mut args, "capabilities")? {
                     println!(
                         "usage: axiom-rules-engine capabilities\n\nPrint, as JSON, the engine version and build and the artifact formats it reads."
                     );
                     return Ok(());
-                }
-                if args.next().is_some() {
-                    return Err("`capabilities` takes no arguments".into());
                 }
                 println!(
                     "{}",
@@ -192,8 +197,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         // `program.interface`.
                         // `relation_roles` supports predicate terms, qualified
                         // reads, parameters, atoms, term comparisons,
-                        // bounded exists and paths.
-                        "capabilities": ["relation_entity_typing", "related_min_max_only", "artifact_interface", "relation_roles"],
+                        // bounded exists and paths. `lifetime_calculation`
+                        // reads `calendar_years_to_months`, nests reductions
+                        // in a top-N count and runs `run-lifetime` (wire v1
+                        // and v2).
+                        "capabilities": ["relation_entity_typing", "related_min_max_only", "artifact_interface", "relation_roles", "lifetime_calculation"],
                     }))?
                 );
                 return Ok(());
@@ -206,6 +214,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             TopLevelCommand::CompileComposed => return run_compile(args.collect(), true),
             TopLevelCommand::Run => return run_request(args.collect()),
             TopLevelCommand::RunCompiled => return run_compiled(args.collect()),
+            TopLevelCommand::RunLifetime => return run_lifetime(args.collect()),
             #[cfg(feature = "unit-derivation")]
             TopLevelCommand::CompileUnitAggregation => {
                 return run_compile_unit_aggregation(args.collect());
@@ -231,11 +240,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 fn run_request(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut relation_binding = None;
+    let arg_count = args.len();
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--relation-binding" => relation_binding = Some(parse_relation_binding(iter.next())?),
+            "--relation-binding" => {
+                relation_binding = Some(parse_relation_binding(option_value(
+                    "--relation-binding",
+                    iter.next(),
+                )?)?)
+            }
             "--help" | "-h" => {
+                help_alone("run", &arg, arg_count)?;
                 println!("{RUN_USAGE}");
                 return Ok(());
             }
@@ -264,9 +280,30 @@ fn run_request(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Whether the next argument asks for a command's help, consuming it if so.
-fn wants_help(args: &mut std::iter::Peekable<std::iter::Skip<env::Args>>) -> bool {
-    args.next_if(|arg| arg == "--help" || arg == "-h").is_some()
+/// For a command that takes no arguments: whether its arguments are a lone
+/// `--help` or `-h`. It refuses any other argument, before the flag or after
+/// it, rather than ignoring it.
+fn wants_only_help(
+    args: &mut std::iter::Peekable<std::vec::IntoIter<String>>,
+    command: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let help = args.next_if(|arg| arg == "--help" || arg == "-h").is_some();
+    if args.next().is_some() {
+        return Err(format!("`{command}` takes no arguments").into());
+    }
+    Ok(help)
+}
+
+/// The arguments after the program name. `env::args` panics on an argument
+/// that is not valid UTF-8; this refuses it with an error instead.
+fn utf8_args() -> Result<Vec<String>, String> {
+    env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|arg| format!("argument {arg:?} is not valid UTF-8"))
+        })
+        .collect()
 }
 
 fn version_line() -> String {
@@ -285,7 +322,7 @@ mod tests {
 
     #[test]
     fn version_line_uses_package_version() {
-        assert_eq!(version_line(), "axiom-rules-engine 0.2.2");
+        assert_eq!(version_line(), "axiom-rules-engine 0.3.0");
     }
 
     /// Registration is the sole command-name inventory: recognition and rendered help
@@ -435,30 +472,37 @@ fn run_compile(args: Vec<String>, composed: bool) -> Result<(), Box<dyn std::err
     let mut rulespec_roots: Vec<PathBuf> = Vec::new();
     let mut provisions_paths: Vec<PathBuf> = Vec::new();
 
+    let command = if composed {
+        "compile-composed"
+    } else {
+        "compile"
+    };
+    let arg_count = args.len();
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--program" => {
-                program_path = iter.next().map(PathBuf::from);
+                program_path = option_value("--program", iter.next())?.map(PathBuf::from);
             }
             "--output" => {
-                output_path = iter.next().map(PathBuf::from);
+                output_path = option_value("--output", iter.next())?.map(PathBuf::from);
             }
             "--rulespec-root" => {
                 rulespec_roots.push(
-                    iter.next()
+                    option_value("--rulespec-root", iter.next())?
                         .map(PathBuf::from)
                         .ok_or("`--rulespec-root` requires a path argument")?,
                 );
             }
             "--corpus-provisions" => {
                 provisions_paths.push(
-                    iter.next()
+                    option_value("--corpus-provisions", iter.next())?
                         .map(PathBuf::from)
                         .ok_or("`--corpus-provisions` requires a path argument")?,
                 );
             }
             "--help" | "-h" => {
+                help_alone(command, &arg, arg_count)?;
                 println!("{COMPILE_USAGE}");
                 return Ok(());
             }
@@ -572,25 +616,134 @@ fn warn_lenient_relation_binding(policy: RelationBinding) {
     }
 }
 
+const RUN_LIFETIME_USAGE: &str = "\
+usage: axiom-rules-engine run-lifetime --artifact <compiled.json>
+
+Read one lifetime-request/v1 or lifetime-request/v2 JSON request from stdin; Decimal only.";
+
+fn run_lifetime(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    // Help follows the other commands' rules, through the same helpers: a
+    // lone `--help` or `-h` prints usage and exits 0; a help flag is never
+    // `--artifact`'s value, wherever `--artifact` stands; and beside other
+    // arguments it is refused. These are plain-text refusals, before any
+    // JSON request handling, which checks every other argument.
+    let arg_count = args.len();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--artifact" {
+            option_value("--artifact", iter.next().cloned())?;
+        } else if is_help_flag(arg) {
+            help_alone("run-lifetime", arg, arg_count)?;
+            println!("{RUN_LIFETIME_USAGE}");
+            return Ok(());
+        }
+    }
+    let execute = || -> Result<(), LifetimeApiError> {
+        if args.len() != 2 || args[0] != "--artifact" || args[1].starts_with("--") {
+            return Err(LifetimeApiError::invalid(
+                "arguments",
+                "expected exactly --artifact <compiled.json>",
+            ));
+        }
+        let file = std::fs::File::open(&args[1])
+            .map_err(|error| LifetimeApiError::invalid("artifact", error.to_string()))?;
+        let artifact =
+            parse_lifetime_artifact(&read_lifetime_input(file, MAX_ARTIFACT_BYTES, "artifact")?)?;
+        let request = parse_lifetime_wire_request(&read_lifetime_input(
+            io::stdin().lock(),
+            MAX_REQUEST_BYTES,
+            "request",
+        )?)?;
+        let response = execute_lifetime_wire_request(artifact, request)?;
+        println!("{}", serde_json::to_string_pretty(&response)?);
+        Ok(())
+    };
+    execute().map_err(|error| {
+        serde_json::to_string(&error.diagnostic())
+            .expect("diagnostic is JSON")
+            .into()
+    })
+}
+
+fn read_lifetime_input(
+    reader: impl Read,
+    limit: usize,
+    field: &str,
+) -> Result<String, LifetimeApiError> {
+    let mut source = String::new();
+    reader
+        .take(limit as u64 + 1)
+        .read_to_string(&mut source)
+        .map_err(|error| LifetimeApiError::invalid(field, error.to_string()))?;
+    if source.len() > limit {
+        return Err(LifetimeApiError::invalid(field, "input exceeds byte limit"));
+    }
+    Ok(source)
+}
+
+fn is_help_flag(arg: &str) -> bool {
+    arg == "--help" || arg == "-h"
+}
+
+/// An option-parsing command prints its usage for a help flag only when the
+/// flag is its one argument. Beside any other argument, before or after it,
+/// the flag is refused, so a command never prints usage and silently drops
+/// the rest (#290).
+fn help_alone(
+    command: &str,
+    flag: &str,
+    arg_count: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if arg_count == 1 {
+        Ok(())
+    } else {
+        Err(format!("`{command} {flag}` takes no other arguments").into())
+    }
+}
+
+/// The value that follows `option`. A help flag is never a value: taken as
+/// one, `emit-schemas --out --help` wrote the schemas into `./--help/` (#290).
+fn option_value(
+    option: &str,
+    value: Option<String>,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    match value {
+        Some(value) if is_help_flag(&value) => {
+            Err(format!("`{option}` takes a value, not `{value}`").into())
+        }
+        value => Ok(value),
+    }
+}
+
 fn run_compiled(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut artifact_path: Option<PathBuf> = None;
     let mut relation_binding = None;
     let mut accept_format_2 = false;
 
+    let arg_count = args.len();
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--relation-binding" => relation_binding = Some(parse_relation_binding(iter.next())?),
+            "--relation-binding" => {
+                relation_binding = Some(parse_relation_binding(option_value(
+                    "--relation-binding",
+                    iter.next(),
+                )?)?)
+            }
             "--accept-artifact-format" => {
-                parse_accept_artifact_format(iter.next())?;
+                parse_accept_artifact_format(option_value(
+                    "--accept-artifact-format",
+                    iter.next(),
+                )?)?;
                 accept_format_2 = true;
             }
             "--help" | "-h" => {
+                help_alone("run-compiled", &arg, arg_count)?;
                 println!("{RUN_COMPILED_USAGE}");
                 return Ok(());
             }
             "--artifact" => {
-                artifact_path = iter.next().map(PathBuf::from);
+                artifact_path = option_value("--artifact", iter.next())?.map(PathBuf::from);
             }
             _ => {
                 return Err(format!("unknown run-compiled argument `{arg}`").into());
@@ -631,30 +784,37 @@ fn run_compile_unit_aggregation(args: Vec<String>) -> Result<(), Box<dyn std::er
     let mut source_artifact_path: Option<PathBuf> = None;
     let mut output_path: Option<PathBuf> = None;
     let mut accept_format_2 = false;
+    let arg_count = args.len();
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--accept-artifact-format" => {
-                parse_accept_artifact_format(iter.next())?;
+                parse_accept_artifact_format(option_value(
+                    "--accept-artifact-format",
+                    iter.next(),
+                )?)?;
                 accept_format_2 = true;
             }
             "--plan" => {
                 plan_path = Some(PathBuf::from(
-                    iter.next().ok_or("`--plan` requires a path argument")?,
+                    option_value("--plan", iter.next())?
+                        .ok_or("`--plan` requires a path argument")?,
                 ));
             }
             "--output" => {
                 output_path = Some(PathBuf::from(
-                    iter.next().ok_or("`--output` requires a path argument")?,
+                    option_value("--output", iter.next())?
+                        .ok_or("`--output` requires a path argument")?,
                 ));
             }
             "--source-artifact" => {
                 source_artifact_path = Some(PathBuf::from(
-                    iter.next()
+                    option_value("--source-artifact", iter.next())?
                         .ok_or("`--source-artifact` requires a path argument")?,
                 ));
             }
             "--help" | "-h" => {
+                help_alone("compile-unit-aggregation", &arg, arg_count)?;
                 println!("{COMPILE_UNIT_AGGREGATION_USAGE}");
                 return Ok(());
             }
@@ -705,20 +865,26 @@ fn run_unit_aggregation(args: Vec<String>) -> Result<(), Box<dyn std::error::Err
     let mut artifact_path: Option<PathBuf> = None;
     let mut enabled = false;
     let mut accept_format_2 = false;
+    let arg_count = args.len();
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--accept-artifact-format" => {
-                parse_accept_artifact_format(iter.next())?;
+                parse_accept_artifact_format(option_value(
+                    "--accept-artifact-format",
+                    iter.next(),
+                )?)?;
                 accept_format_2 = true;
             }
             "--artifact" => {
                 artifact_path = Some(PathBuf::from(
-                    iter.next().ok_or("`--artifact` requires a path argument")?,
+                    option_value("--artifact", iter.next())?
+                        .ok_or("`--artifact` requires a path argument")?,
                 ));
             }
             "--enable-experimental-unit-derivation" => enabled = true,
             "--help" | "-h" => {
+                help_alone("run-unit-aggregation", &arg, arg_count)?;
                 println!("{UNIT_AGGREGATION_USAGE}");
                 return Ok(());
             }
@@ -776,13 +942,15 @@ fn run_unit_aggregation(args: Vec<String>) -> Result<(), Box<dyn std::error::Err
 #[cfg(feature = "schema")]
 fn run_emit_schemas(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut out_dir: Option<PathBuf> = None;
+    let arg_count = args.len();
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--out" => {
-                out_dir = iter.next().map(PathBuf::from);
+                out_dir = option_value("--out", iter.next())?.map(PathBuf::from);
             }
             "--help" | "-h" => {
+                help_alone("emit-schemas", &arg, arg_count)?;
                 println!(
                     "usage: axiom-rules-engine emit-schemas --out <dir>\n\nWrite JSON Schemas for the wire types into <dir>."
                 );
@@ -801,24 +969,26 @@ fn run_emit_schemas(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
-/// `migrate scan <file-or-dir>...`: inventory hand-expanded exactly-one
-/// patterns across RuleSpec sources. Detection lowers each module through the
-/// real loader and walks the serialized spec (see `migrate`); files that do
-/// not lower standalone are reported as unscanned, never as pattern-free.
 fn migrate_usage() -> String {
     format!(
         "usage: migrate scan [--json] <file-or-dir>... | migrate apply [--json] [--write] <file-or-dir>... | {MIGRATE_ARTIFACT_USAGE}"
     )
 }
 
+/// `migrate scan <file-or-dir>...`: inventory hand-expanded exactly-one
+/// patterns across RuleSpec sources. Detection lowers each module through the
+/// real loader and walks the serialized spec (see `migrate`); files that do
+/// not lower standalone are reported as unscanned, never as pattern-free.
 fn run_migrate(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    let arg_count = args.len();
     let mut args = args.into_iter();
     match args.next().as_deref() {
         Some("scan") => {}
         Some("apply") => return run_migrate_apply(args.collect()),
         Some("artifact") => return run_migrate_artifact(args.collect()),
-        Some("--help" | "-h") => {
-            println!("{}", migrate_usage());
+        Some(flag @ ("--help" | "-h")) => {
+            help_alone("migrate", flag, arg_count)?;
+            println!("{MIGRATE_HELP}");
             return Ok(());
         }
         Some(other) => return Err(format!("unknown migrate subcommand `{other}`").into()),
@@ -826,9 +996,14 @@ fn run_migrate(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut json = false;
     let mut roots: Vec<PathBuf> = Vec::new();
+    let arg_count = args.len();
     for arg in args {
         if arg == "--json" {
             json = true;
+        } else if is_help_flag(&arg) {
+            help_alone("migrate scan", &arg, arg_count)?;
+            println!("{MIGRATE_SCAN_USAGE}");
+            return Ok(());
         } else {
             roots.push(PathBuf::from(arg));
         }
@@ -902,6 +1077,29 @@ fn run_migrate(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+const MIGRATE_SCAN_USAGE: &str = "\
+usage: axiom-rules-engine migrate scan [--json] <file-or-dir>...
+
+Inventory hand-expanded exactly-one patterns across RuleSpec sources. Each
+module is lowered through the real loader; a file that does not lower on its
+own is reported as unscanned, never as pattern-free. Writes nothing.";
+
+const MIGRATE_APPLY_USAGE: &str = "\
+usage: axiom-rules-engine migrate apply [--json] [--write] <file-or-dir>...
+
+Rewrite each detected hand-expanded exactly-one site to `exactly_one(...)`,
+after the engine shows the old and new formulas agree on every assignment of
+their bases and a rescan finds the pattern gone. A dry run by default;
+--write saves the rewritten files.";
+
+const MIGRATE_HELP: &str = "\
+usage: axiom-rules-engine migrate scan [--json] <file-or-dir>...
+       axiom-rules-engine migrate apply [--json] [--write] <file-or-dir>...
+       axiom-rules-engine migrate artifact --artifact <compiled.json> [--output <typed.json>] [--relation-entities <relation>=<Kind>,<Kind>]... [--json]
+
+Corpus-migration tooling. Run `axiom-rules-engine migrate <subcommand> --help`
+for a subcommand's usage.";
+
 /// Recursively collect `.yaml` sources under `root`, skipping companion test
 /// files and dot-directories.
 fn collect_yaml_files(
@@ -930,12 +1128,6 @@ fn collect_yaml_files(
     Ok(())
 }
 
-/// `migrate apply [--json] [--write] <file-or-dir>...`: rewrite detected
-/// hand-expanded exactly-one sites to `exactly_one(...)`, gating every
-/// rewrite on engine-executed behavioral equivalence over all 2^n base
-/// assignments plus a rescan proving the pattern is gone. Dry-run by
-/// default; `--write` saves. Sites with non-fact bases are reported for
-/// hands and left untouched.
 const MIGRATE_ARTIFACT_USAGE: &str = "migrate artifact --artifact <compiled.json> [--output <typed.json>] [--relation-entities <relation>=<Kind>,<Kind>]... [--json]";
 
 /// `migrate artifact`: type the relations of a compiled artifact that the
@@ -946,15 +1138,24 @@ fn run_migrate_artifact(args: Vec<String>) -> Result<(), Box<dyn std::error::Err
     let mut output_path: Option<PathBuf> = None;
     let mut overrides = std::collections::BTreeMap::<String, Vec<String>>::new();
     let mut json = false;
+    let arg_count = args.len();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--artifact" => artifact_path = args.next().map(PathBuf::from),
-            "--output" => output_path = args.next().map(PathBuf::from),
+            "--artifact" => {
+                artifact_path = option_value("--artifact", args.next())?.map(PathBuf::from)
+            }
+            "--output" => output_path = option_value("--output", args.next())?.map(PathBuf::from),
             "--json" => json = true,
+            "--help" | "-h" => {
+                help_alone("migrate artifact", &arg, arg_count)?;
+                println!(
+                    "usage: axiom-rules-engine {MIGRATE_ARTIFACT_USAGE}\n\nType the relations of a compiled artifact that the loader refuses under\nmandatory relation entity typing. Without --output it reports what it would\nchange and writes nothing."
+                );
+                return Ok(());
+            }
             "--relation-entities" => {
-                let value = args
-                    .next()
+                let value = option_value("--relation-entities", args.next())?
                     .ok_or_else(|| format!("usage: {MIGRATE_ARTIFACT_USAGE}"))?;
                 let (relation, kinds) = value.split_once('=').ok_or_else(|| {
                     format!("--relation-entities expects <relation>=<Kind>,<Kind>, got `{value}`")
@@ -1023,14 +1224,26 @@ fn run_migrate_artifact(args: Vec<String>) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+/// `migrate apply [--json] [--write] <file-or-dir>...`: rewrite detected
+/// hand-expanded exactly-one sites to `exactly_one(...)`, gating every
+/// rewrite on engine-executed behavioral equivalence over all 2^n base
+/// assignments plus a rescan proving the pattern is gone. Dry-run by
+/// default; `--write` saves. Sites with non-fact bases are reported for
+/// hands and left untouched.
 fn run_migrate_apply(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut json = false;
     let mut write = false;
     let mut roots: Vec<PathBuf> = Vec::new();
+    let arg_count = args.len();
     for arg in args {
         match arg.as_str() {
             "--json" => json = true,
             "--write" => write = true,
+            "--help" | "-h" => {
+                help_alone("migrate apply", &arg, arg_count)?;
+                println!("{MIGRATE_APPLY_USAGE}");
+                return Ok(());
+            }
             other => roots.push(PathBuf::from(other)),
         }
     }
