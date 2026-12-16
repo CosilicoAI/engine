@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::compile::CompiledProgramArtifact;
-use crate::engine::{Engine, EvalError};
+use crate::engine::{CacheKey, Engine, EvalError};
 use crate::model::{DerivedSemantics, JudgmentOutcome};
 use crate::spec::{
     ComparisonOpSpec, DTypeSpec, DatasetBindingOptions, DatasetSpec, DerivedSemanticsSpec,
@@ -721,6 +721,8 @@ fn apply_pins(program: &mut ProgramSpec, pins: &[RulePin]) -> Result<(), ApiErro
 
 #[cfg(test)]
 mod pin_tests;
+#[cfg(test)]
+mod trace_tests;
 
 fn execute_explain(
     program: &crate::model::Program,
@@ -735,7 +737,7 @@ fn execute_explain(
     for (position, query) in queries.into_iter().enumerate() {
         let period = query.period.to_model()?;
         let mut outputs = BTreeMap::new();
-        // (rule, entity id) pairs a member output was evaluated at.
+        let mut trace_roots = Vec::new();
         let mut member_instances = Vec::new();
 
         for output_reference in &query.outputs {
@@ -785,9 +787,17 @@ fn execute_explain(
                     at: period.start,
                 }
             })?;
+            let key = |entity_id: &str| CacheKey {
+                derived: output_name.clone(),
+                entity_id: entity_id.to_string(),
+                period: period.clone(),
+            };
             if let Some(kind) = members.entity_of(position, output_reference) {
                 let mut answered = false;
                 for entity_id in members.ids_of(kind) {
+                    // Even an attempt that lacks an input can finish a rule
+                    // at the query id before it fails.
+                    member_instances.push(key(entity_id));
                     let evaluated = match semantics {
                         DerivedSemantics::Scalar(_) => engine
                             .evaluate_scalar(&output_name, entity_id, &period)
@@ -797,10 +807,7 @@ fn execute_explain(
                             .map(|_| ()),
                     };
                     match evaluated {
-                        Ok(()) => {
-                            member_instances.push((output_name.clone(), entity_id.clone()));
-                            answered = true;
-                        }
+                        Ok(()) => answered = true,
                         // A member without the facts its rule reads has no
                         // value; the other members still answer.
                         Err(EvalError::MissingInput { .. }) => {}
@@ -815,6 +822,7 @@ fn execute_explain(
                 // (an input record naming the wrong entity, say) fails as it
                 // did before, rather than succeeding with no value.
             }
+            trace_roots.push(key(&query.entity_id));
             match semantics {
                 DerivedSemantics::Scalar(_) => {
                     let value = engine.evaluate_scalar(&output_name, &query.entity_id, &period)?;
@@ -854,6 +862,7 @@ fn execute_explain(
             &engine,
             &query.entity_id,
             &period,
+            trace_roots,
             &member_instances,
         );
 
@@ -872,20 +881,35 @@ fn execute_explain(
 
 type InstanceTrace = BTreeMap<String, BTreeMap<String, DerivedTraceNode>>;
 
-/// A query's trace, every instance its outputs reached, and its
-/// per-instance view (`QueryResult::instance_trace`): the reached instances
-/// at other ids, plus each `(rule, entity id)` a member output was evaluated
-/// at.
+/// Keep the same roots a fresh engine would have at the query id, including
+/// rules reached through member outputs. Only completed evaluations have
+/// values to put in either trace.
 fn collect_trace(
     program: &crate::model::Program,
     engine: &Engine,
     entity_id: &str,
     period: &crate::model::Period,
-    member_instances: &[(String, String)],
+    mut roots: Vec<CacheKey>,
+    member_instances: &[CacheKey],
 ) -> (BTreeMap<String, DerivedTraceNode>, InstanceTrace) {
     let mut trace = BTreeMap::new();
     let mut instance_trace = InstanceTrace::new();
-    let mut instances = engine.evaluated_trace_instances(period, entity_id);
+    if !member_instances.is_empty() {
+        let requested = member_instances.iter().collect::<HashSet<_>>();
+        for instance in engine.evaluated_trace_instances_from(period, member_instances) {
+            if instance.key.entity_id == entity_id {
+                roots.push(instance.key);
+            } else if requested.contains(&instance.key)
+                && let Some(node) = trace_node(program, &instance, entity_id, period)
+            {
+                instance_trace
+                    .entry(program.public_derived_key(&instance.key.derived))
+                    .or_default()
+                    .insert(instance.key.entity_id, node);
+            }
+        }
+    }
+    let mut instances = engine.evaluated_trace_instances_from(period, &roots);
     instances.sort_by(|left, right| {
         (&left.key.derived, &left.key.entity_id).cmp(&(&right.key.derived, &right.key.entity_id))
     });
@@ -903,29 +927,6 @@ fn collect_trace(
         trace.insert(trace_instance_key(program, &instance.key, entity_id), node);
     }
 
-    // The query's id reaches a member output's instances only when one of
-    // its own outputs reads them, so each is read from the evaluations
-    // rooted at its member.
-    for (rule, member_id) in member_instances {
-        let public = program.public_derived_key(rule);
-        if instance_trace
-            .get(&public)
-            .is_some_and(|nodes| nodes.contains_key(member_id))
-        {
-            continue;
-        }
-        let node = engine
-            .evaluated_trace_instances(period, member_id)
-            .iter()
-            .find(|instance| instance.key.derived == *rule && instance.key.entity_id == *member_id)
-            .and_then(|instance| trace_node(program, instance, entity_id, period));
-        if let Some(node) = node {
-            instance_trace
-                .entry(public)
-                .or_default()
-                .insert(member_id.clone(), node);
-        }
-    }
     (trace, instance_trace)
 }
 
