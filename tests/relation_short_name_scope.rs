@@ -434,6 +434,37 @@ rules:
 }
 
 #[test]
+fn a_qualified_looking_name_does_not_move_a_root_derivation_into_an_import() {
+    let mut root: RulesDocument = serde_yaml::from_str(E1B).unwrap();
+    let readers: RulesDocument = serde_yaml::from_str(E5).unwrap();
+    root.rules
+        .extend(readers.rules.into_iter().filter(|r| r.name == "by_source"));
+    let check = |module: &str| {
+        let mut doc = root.clone();
+        let name = format!("{module}#relation.by_source");
+        doc.rules[1].name = name.clone();
+        for imported in [false, true] {
+            if imported {
+                doc.rules.extend(rules_from(E1B, E1_TARGET));
+                doc.module_imports = vec![
+                    (None, vec![module.into()]),
+                    (Some(module.into()), vec![E1_TARGET.into()]),
+                ];
+            }
+            let program = doc.to_program_spec().unwrap();
+            let reader = program.relations.iter().find(|r| r.name == name).unwrap();
+            let body = reader.derivation.as_ref().unwrap();
+            prop_assert_eq!(body.source_relation.as_deref(), Some("member_of_household"));
+        }
+        Ok(())
+    };
+    check(E2_TARGET).unwrap();
+    runner(12, 5)
+        .run(&any::<u16>(), |n| check(&format!("us:policies/reader{n}")))
+        .unwrap();
+}
+
+#[test]
 fn imported_relations_supply_derived_sources_paths_and_predicates() {
     let mut doc: RulesDocument = serde_yaml::from_str(E5).unwrap();
     let mut reader = doc.rules.remove(0);
@@ -1070,6 +1101,64 @@ fn an_alias_cannot_capture_a_resolved_id() {
         members(E1_RELATION, 3),
         &[("us:policies/e2#selected_size", 3)],
     );
+}
+
+#[test]
+fn only_the_retained_derivation_can_supply_a_member_alias() {
+    fn set_roster(rule: &mut RuleDefinition, name: &str) {
+        rule.derived_relation.as_mut().unwrap().source_relation = Some(name.into());
+        rule.versions[0].formula = Some(name.into());
+    }
+
+    const MEMBER: &str = "member_of_household";
+    const REAL: &str = "us:policies/e1#relation.real";
+    let mut root: RulesDocument = serde_yaml::from_str(FILTERED).unwrap();
+    let mut member = root.rules.remove(1);
+    let mut other = member.clone();
+    other.derived_relation.as_mut().unwrap().member_relation = Some("other".into());
+    let mut empty = root.rules[0].clone();
+    empty.name = "empty_roster".into();
+    root.rules.push(empty);
+    set_roster(&mut member, "empty_roster");
+
+    let mut imported = rules_from(FILTERED, E1_TARGET);
+    imported.truncate(2);
+    imported[0].name = "real_roster".into();
+    imported[1].name = "real".into();
+    set_roster(&mut imported[1], "real_roster");
+    root.rules.extend(imported);
+    root.module_imports.push((None, vec![E1_TARGET.into()]));
+
+    runner(12, 6)
+        .run(&(0..=root.rules.len()), |index| {
+            for (first, second, alias, source, target) in [
+                (&other, &member, "other", "roster", REAL),
+                (&member, &other, MEMBER, "empty_roster", "selected"),
+            ] {
+                let mut doc = root.clone();
+                doc.rules
+                    .splice(index..index, [first.clone(), second.clone()]);
+                let program = doc.to_program_spec().unwrap();
+                let DerivedSemanticsSpec::Scalar {
+                    expr: ScalarExprSpec::CountRelated { relation, .. },
+                } = &program.derived[0].semantics
+                else {
+                    panic!("expected a count");
+                };
+                prop_assert_eq!(relation, target);
+                for (name, alias, source) in [
+                    ("selected", alias, source),
+                    (REAL, MEMBER, "us:policies/e1#relation.real_roster"),
+                ] {
+                    let filter = program.relations.iter().find(|r| r.name == name).unwrap();
+                    let body = filter.derivation.as_ref().unwrap();
+                    prop_assert_eq!(body.member_relation.as_deref(), Some(alias));
+                    prop_assert_eq!(body.source_relation.as_deref(), Some(source));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]

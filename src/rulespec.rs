@@ -3004,6 +3004,8 @@ impl RulesDocument {
         let mut formula_source = String::new();
         self.write_header(&mut formula_source);
 
+        // Keep each declaration with its lowered relation. An originless
+        // root can give a relation a name that looks like a legal id.
         let mut explicit_relations = Vec::new();
         let mut table_parameters = Vec::new();
         let mut table_parameter_names = HashSet::new();
@@ -3079,7 +3081,7 @@ impl RulesDocument {
                 RuleKind::DataRelation => {
                     rule.reject_top_level_arity()?;
                     let relation = rule.to_data_relation_spec()?;
-                    explicit_relations.push(relation);
+                    explicit_relations.push((rule, relation));
                 }
                 RuleKind::DerivedRelation => {
                     rule.reject_top_level_arity()?;
@@ -3088,7 +3090,7 @@ impl RulesDocument {
                         &relation_predicate_names,
                         &predicate_parameter_names,
                     )?;
-                    explicit_relations.push(relation);
+                    explicit_relations.push((rule, relation));
                 }
                 RuleKind::SourceRelation => {
                     rule.reject_top_level_arity()?;
@@ -3113,7 +3115,7 @@ impl RulesDocument {
         self.apply_rule_ids(&mut program, &parameter_classes);
         // Bind reads before an inferred short name can merge with a bare
         // declaration at the root and take its arity or its tuples.
-        let scope = RelationScope::new(self);
+        let scope = RelationScope::new(self, &explicit_relations);
         rewrite_relation_references(&mut program, &scope, &mut explicit_relations)?;
         append_missing_units(&mut program, &self.units);
         apply_source_relation_sets(&mut program, &self.rules)?;
@@ -3258,7 +3260,7 @@ impl RulesDocument {
 
     fn validate_data_relation_arguments(
         &self,
-        relations: &mut [RelationSpec],
+        relations: &mut [(&RuleDefinition, RelationSpec)],
         lowered_program: &ProgramSpec,
     ) -> Result<Vec<RuleSpecDiagnostic>, RuleSpecError> {
         // The engine deliberately has no global entity-kind registry. The
@@ -3359,9 +3361,9 @@ impl RulesDocument {
             }
 
             let relation_name = rule.canonical_relation_id();
-            let relation = relations
+            let (_, relation) = relations
                 .iter_mut()
-                .find(|relation| relation.name == relation_name)
+                .find(|(_, relation)| relation.name == relation_name)
                 .expect("every data relation rule was lowered before validation");
             relation.slot_entities = data_relation.arguments.clone();
         }
@@ -4242,9 +4244,9 @@ fn append_missing_units(program: &mut ProgramSpec, units: &[UnitSpec]) {
 
 fn append_missing_relations(
     program: &mut ProgramSpec,
-    relations: &[RelationSpec],
+    relations: &[(&RuleDefinition, RelationSpec)],
 ) -> Result<(), RuleSpecError> {
-    for relation in relations {
+    for (_, relation) in relations {
         if let Some(existing) = program
             .relations
             .iter_mut()
@@ -4497,13 +4499,13 @@ enum RelationResolution {
 }
 
 impl<'a> RelationScope<'a> {
-    fn new(document: &'a RulesDocument) -> Self {
+    fn new(document: &'a RulesDocument, relations: &[(&'a RuleDefinition, RelationSpec)]) -> Self {
         let mut names = HashMap::<&str, Vec<RelationBinding<'_>>>::new();
-        for rule in &document.rules {
-            if !matches!(
-                rule.kind,
-                Some(RuleKind::DataRelation | RuleKind::DerivedRelation)
-            ) {
+        let mut derivations = HashSet::new();
+        for &(rule, ref relation) in relations {
+            // append_missing_relations keeps the first derivation for each
+            // canonical id, even when that derivation has no member alias.
+            if relation.derivation.is_some() && !derivations.insert(relation.name.as_str()) {
                 continue;
             }
             names.entry(&rule.name).or_default().push(RelationBinding {
@@ -4624,14 +4626,14 @@ enum RelationSite {
 fn rewrite_relation_references(
     program: &mut ProgramSpec,
     scope: &RelationScope<'_>,
-    explicit_relations: &mut [RelationSpec],
+    explicit_relations: &mut [(&RuleDefinition, RelationSpec)],
 ) -> Result<(), RuleSpecError> {
     if scope.names.is_empty() {
         return Ok(());
     }
     let declared = explicit_relations
         .iter()
-        .map(|relation| (relation.name.clone(), relation.arity))
+        .map(|(_, relation)| (relation.name.clone(), relation.arity))
         .collect::<HashMap<_, _>>();
     // Check the arity inferred for each aggregation against its binding.
     let synthesized = program
@@ -4695,12 +4697,12 @@ fn rewrite_relation_references(
             }
         }
     }
-    for relation in explicit_relations {
+    for (rule, relation) in explicit_relations {
         let Some(derivation) = &mut relation.derivation else {
             continue;
         };
         let citing = &relation.name;
-        let module = citing.split_once("#relation.").map(|(target, _)| target);
+        let module = rule.origin_target.as_deref();
         let mut visit = |name: &mut String, site: RelationSite| {
             resolve(name, site, module, citing, None);
         };
