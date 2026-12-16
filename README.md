@@ -177,7 +177,7 @@ For a build whose commit is unknown, the response has this shape:
 {
   "artifact_format_version": 3,
   "capabilities": ["relation_entity_typing", "related_min_max_only", "artifact_interface", "relation_roles", "lifetime_calculation"],
-  "engine_version": "0.2.2",
+  "engine_version": "0.3.0",
   "engine_build": { "commit": null, "dirty": null },
   "legacy_artifact_formats": [2]
 }
@@ -327,12 +327,25 @@ and `SourceClosure` models; `LegacyCompiledProgramV2` models format 2.
 Pass `accept_artifact_format=2` to the client or dense artifact loader to
 opt in to the legacy path.
 
+Releases carry the dense extension as CPython 3.13 and 3.14 wheels for Linux
+x86_64, and the wrapper as a pure-Python wheel, each with a checksum and a
+build-provenance attestation. See
+[Install the Python wheels from a release](docs/install.md#install-the-python-wheels-from-a-release).
+The extension, the wrapper and the engine carry one version, and a version
+cut bumps `Cargo.toml`, `python-ext/Cargo.toml` (with `python-ext/Cargo.lock`)
+and `python/pyproject.toml` together; `python/tests/test_package_versions.py`
+fails when they differ. At run time, `axiom_rules_engine_dense.__version__`,
+`ENGINE_VERSION` and `engine_build()` report the extension's version, the
+linked engine's version and the commit it was built from.
+
 ### Build on Linux and use the CI binaries
 
 From a checkout with the current stable Rust toolchain and
 [uv](https://docs.astral.sh/uv/), these commands build the dense extension as
-a CPython 3.14 wheel and install it with the wrapper. CI's
-`PyO3 extension wheel (Linux)` job builds and installs the wheel the same way.
+a CPython 3.14 wheel and install it with the wrapper. The package supports
+Python 3.13 and 3.14; for a 3.13 wheel, create the environment with
+`--python 3.13`. CI's `PyO3 extension wheel (Linux, 3.13)` and
+`(Linux, 3.14)` jobs build and install the wheels the same way.
 The commands create `.venv`, so run them in a checkout that has none yet:
 
 ```bash
@@ -343,8 +356,9 @@ uv pip install --python .venv/bin/python maturin==1.14.1
 uv pip install --python .venv/bin/python ./python dist/axiom_rules_engine_dense-*.whl
 ```
 
-Every push to `main` and every pull request into it uploads that wheel and
+Every push to `main` and every pull request into it uploads both wheels and
 the release `axiom-rules-engine` binary as workflow artifacts, named
+`axiom-rules-engine-dense-wheel-cp313-linux-x86_64-<sha>`,
 `axiom-rules-engine-dense-wheel-cp314-linux-x86_64-<sha>` and
 `axiom-rules-engine-cli-linux-x86_64-<sha>` after the commit the run built.
 On a pull request that commit is GitHub's merge commit, not the branch head.
@@ -390,7 +404,9 @@ program = CompiledDenseProgram.from_artifact_file(
 ```
 
 `load_program` and `load_composed_program` take the same `binary_path`
-argument.
+argument. A bare name such as `"engine"` is looked up on `PATH`. For a file in
+the working directory, pass the string `"./engine"`, because
+`Path("./engine")` drops the `./`.
 
 ## Tests
 

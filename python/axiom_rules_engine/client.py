@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from typing import Literal
@@ -20,6 +21,19 @@ from .models import (
 DEFAULT_TIMEOUT_SECONDS = 600.0
 
 
+def engine_path(binary_path: str | Path) -> Path:
+    """Return ``binary_path`` as a ``Path`` that runs the same file.
+
+    ``Path("./engine")`` is ``Path("engine")``, which ``subprocess`` looks up on
+    ``PATH``. A string like that becomes absolute, so it still names the file in
+    the working directory.
+    """
+    path = Path(binary_path)
+    if len(path.parts) == 1 and os.fspath(binary_path).startswith(("./", f".{os.sep}")):
+        return path.absolute()
+    return path
+
+
 class AxiomRulesEngine:
     def __init__(
         self,
@@ -29,12 +43,15 @@ class AxiomRulesEngine:
     ) -> None:
         """Wrap the Rust engine binary.
 
+        A bare ``binary_path`` such as ``"engine"`` is looked up on ``PATH``.
+        ``"./engine"`` is the file in the current working directory.
+
         ``timeout`` bounds every engine subprocess in seconds so a
         pathological program cannot hang the caller; ``None`` disables the
         bound. On expiry the engine process is killed and
         ``subprocess.TimeoutExpired`` is raised.
         """
-        self.binary_path = Path(binary_path)
+        self.binary_path = engine_path(binary_path)
         self.timeout = timeout
 
     def execute(self, request: ExecutionRequest) -> ExecutionResponse:

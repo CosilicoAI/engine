@@ -649,16 +649,31 @@ fn compiled_cli_emits_exact_columns_and_structured_failure() {
 }
 
 #[test]
-fn existing_numeric_overflow_is_a_process_failure_without_a_result() {
-    let fixture = Fixture::new(&artifact("sum_over_periods(amount)", "Money"));
+fn numeric_overflow_returns_structured_evaluation_error() {
     let mut input = request();
-    for batch in input["batches"].as_array_mut().unwrap() {
-        batch["inputs"][INPUT]["values"] =
-            json!([Decimal::MAX.to_string(), Decimal::MAX.to_string()]);
+    input["batches"][0]["inputs"][INPUT]["values"][0] = json!(Decimal::MAX.to_string());
+    input["batches"][1]["inputs"][INPUT]["values"][0] = json!("1");
+
+    for formula in [
+        "sum_over_periods(amount)",
+        "sum_top_n_over_periods(amount, 2)",
+    ] {
+        let fixture = Fixture::new(&artifact(formula, "Money"));
+        let failed = cli(&fixture, "run-lifetime", &input.to_string());
+        assert_eq!(failed.status.code(), Some(1), "{formula}");
+        assert!(failed.stdout.is_empty(), "{formula}");
+        let error: Value = serde_json::from_slice(&failed.stderr).unwrap();
+        assert_eq!(error["schema"], "axiom-rules-engine/lifetime-error/v1");
+        assert_eq!(error["category"], "evaluation", "{formula}");
+        assert_eq!(error.get("field"), Some(&Value::Null), "{formula}");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("arithmetic overflow: addition"),
+            "{formula}: {error}"
+        );
     }
-    let failed = cli(&fixture, "run-lifetime", &input.to_string());
-    assert!(!failed.status.success());
-    assert!(failed.stdout.is_empty());
 }
 
 #[test]
