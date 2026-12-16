@@ -1,24 +1,12 @@
-//! A rule's runtime expression has at most `spec::MAX_EXPRESSION_SIZE` nodes
-//! (issue 241).
+//! Check the per-expression node and payload limits before `match` lowering
+//! and `exactly_one` conversion copy their operands. A wildcard-only match
+//! also counts the subject that lowering checks and discards. Dense reuses
+//! the last arm of a match without a wildcard for its fallback.
 //!
-//! A depth bound does not bound size. Lowering a `match` copies its subject
-//! into every arm, and converting `exactly_one` of `n` operands copies each
-//! operand `n` times, so nesting either grows the program exponentially within
-//! every depth bound. A chain of `exactly_one` 131 levels deep once grew a test
-//! process to 79 GB in two minutes. The formula lowering and the conversion
-//! now count nodes before building them and refuse past the bound. The
-//! lowering's count includes the subject of a `match` with only `_`, which it
-//! builds and drops, and dense compiles a `match` fallback without a copy of
-//! the last arm, so neither builds more than the expression. The lowering's
-//! bound, `spec::MAX_FORMULA_SIZE`, is `spec::PIN_NODES` below the program's,
-//! so a rule compiled from a formula at the bound still runs when pinned.
-//!
-//! Every case here runs in a child process. The test reads the child's
-//! resident memory, sleeping 10 ms between reads, and kills the child, and
-//! fails, once it passes `CAP_MB`, if it runs past `TIMEOUT`, or if its memory
-//! cannot be read within `READ_TIMEOUT`. So a regression fails these tests
-//! rather than growing without limit. Between two readings the child can grow
-//! for 10 ms plus however long the read takes, at most `READ_TIMEOUT`.
+//! The expression cases run in child copies of this binary. The monitor
+//! polls RSS with a sleep between reads. It stops a child observed above
+//! the cap, past the deadline, or still running after a failed read.
+//! The monitor tests also exercise the reader directly.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -40,18 +28,16 @@ use axiom_rules_engine::model::{Period, PeriodKind};
 use axiom_rules_engine::spec::{MAX_EXPRESSION_SIZE, MAX_FORMULA_SIZE, PIN_NODES, ProgramSpec};
 use serde_json::{Value, json};
 
-/// The most a case may grow to. At the size bound a rule takes a few
-/// megabytes; a debug build of the test binary takes some tens.
-const CAP_MB: u64 = 1024;
+/// RSS threshold in MiB. A child can grow between samples.
+const CAP_MIB: u64 = 1024;
 const TIMEOUT: Duration = Duration::from_secs(180);
 const CASE: &str = "AXIOM_EXPRESSION_SIZE_CASE";
 
-/// How long one read of a child's memory may take, from starting `ps` to
-/// having all its output.
+/// Deadline for the reader to exit and its stdout to close.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Run `case` in a child copy of this test binary, kill it if it grows past
-/// `CAP_MB` or `TIMEOUT`, and fail unless it passes.
+/// `CAP_MIB` or `TIMEOUT`, and fail unless it passes.
 fn in_capped_child(case: &str) {
     run_capped("child_case", case);
 }
@@ -75,10 +61,8 @@ fn resident_kb(pid: u32) -> Result<u64, String> {
     read_size("ps", &["-o", "rss=", "-p", &pid.to_string()])
 }
 
-/// The number `program` prints. An error if it cannot be run, fails, prints
-/// anything but a number, or has not both exited and closed its output within
-/// `READ_TIMEOUT` of starting: a process it leaves holding its output open
-/// cannot hold the read past the deadline either.
+/// Require a successful exit and a number on stdout. A descendant holding
+/// stdout open also counts against the deadline. Only wait for stderr on error.
 fn read_size(program: &str, args: &[&str]) -> Result<u64, String> {
     let deadline = Instant::now() + READ_TIMEOUT;
     let mut reader = Command::new(program)
@@ -119,7 +103,7 @@ fn read_size(program: &str, args: &[&str]) -> Result<u64, String> {
 }
 
 /// Run test `test` of this binary in a child with `case` in its environment,
-/// polling its resident memory; kill it and panic if it grows past `CAP_MB`
+/// polling its resident memory; kill it and panic if it grows past `CAP_MIB`
 /// or runs past `TIMEOUT`, and panic if it fails.
 fn run_capped(test: &str, case: &str) {
     run_capped_reading(test, case, resident_kb);
@@ -165,9 +149,9 @@ fn run_capped_reading(test: &str, case: &str, read: impl Fn(u32) -> Result<u64, 
                 break Some(format!("could not have its memory read: {error}"));
             }
         };
-        if rss_kb > CAP_MB * 1024 {
+        if rss_kb > CAP_MIB * 1024 {
             stop(&mut child);
-            break Some(format!("grew past {CAP_MB} MB ({rss_kb} KB)"));
+            break Some(format!("grew past {CAP_MIB} MiB ({rss_kb} KB)"));
         }
         if started.elapsed() > TIMEOUT {
             stop(&mut child);
@@ -194,10 +178,12 @@ fn child_case() {
     match case.as_str() {
         "formula_exactly_one_40_deep" => formula_exactly_one_40_deep(),
         "json_exactly_one_131_deep" => json_exactly_one_131_deep(),
+        "expanded_text" => expanded_text(),
+        "match_text" => match_text(),
         "formula_match_subjects_nested" => formula_match_subjects_nested(),
         "predicate_match_subjects_nested" => predicate_match_subjects_nested(),
         "formula_at_the_size_bound" => formula_at_the_size_bound(),
-        "exactly_one_at_the_size_bound" => exactly_one_at_the_size_bound(),
+        "exactly_one_near_the_size_bound" => exactly_one_near_the_size_bound(),
         "formula_match_with_only_a_wildcard" => formula_match_with_only_a_wildcard(),
         "dense_match_fallbacks_in_last_arms" => dense_match_fallbacks_in_last_arms(),
         other => panic!("unknown case {other}"),
@@ -220,8 +206,7 @@ fn assert_too_large(error: impl std::fmt::Display, context: &str) {
     );
 }
 
-/// The size error from the formula lowering, which counts before it builds;
-/// not the one conversion reports after lowering built the whole tree.
+/// Require the error from formula lowering, before conversion sees the tree.
 fn assert_refused_by_lowering(error: impl std::fmt::Display) {
     let message = error.to_string();
     assert!(
@@ -258,9 +243,8 @@ fn answer(mode: &str, program: &Value, input: (&str, Value)) -> Result<Value, St
         .expect("a value or an outcome"))
 }
 
-/// `exactly_one(exactly_one(... (flag, flag) ..., flag), flag)`, 40 deep: well
-/// within the formula's depth bound, about 2^40 nodes once converted. Lowering
-/// refuses it before building anything.
+/// Each binary `exactly_one` copies the preceding expression twice. A
+/// chain can pass the depth check and still exceed the node budget.
 fn formula_exactly_one_40_deep() {
     let mut formula = "flag".to_string();
     for _ in 0..40 {
@@ -272,8 +256,8 @@ fn formula_exactly_one_40_deep() {
     );
 }
 
-/// The program that exhausted the machine: `exactly_one` chained 131 deep in
-/// JSON, at the expression depth bound. Refused wherever it enters.
+/// Binary `exactly_one` wrappers around a reference at the JSON program's
+/// expression depth limit. Refuse expansion at each entry point below.
 fn json_exactly_one_131_deep() {
     let leaf = json!({"kind": "derived", "name": "x"});
     let mut expr = leaf.clone();
@@ -316,9 +300,82 @@ fn json_exactly_one_131_deep() {
     );
 }
 
-/// A `match` whose subject is a `match`, eight levels, ten arms each:
-/// lowering would copy each subject into every arm, about 10^8 nodes. The
-/// lowering's own count refuses it, before anything is built.
+// Eleven binary gates copy the first comparison 2,048 times. Keep a final
+// comparison outside the gates to vary the total by a single UTF-8 byte.
+fn expanded_text() {
+    let comparison = |text: &str| {
+        json!({
+            "kind": "comparison", "op": "eq",
+            "left": {"kind": "literal", "value": {"kind": "text", "value": text}},
+            "right": {"kind": "literal", "value": {"kind": "text", "value": ""}},
+        })
+    };
+    let program = |text: &str, tail: usize| -> ProgramSpec {
+        let mut expr = comparison(text);
+        for _ in 0..11 {
+            expr = json!({"kind": "exactly_one", "items": [expr, comparison("")]});
+        }
+        serde_json::from_value(json!({"derived": [{
+            "name": "deep", "entity": "Household", "dtype": "judgment",
+            "semantics": "judgment", "expr": {
+                "kind": "and", "items": [expr, comparison(&"x".repeat(tail))],
+            },
+        }]}))
+        .expect("program deserializes")
+    };
+    let refused = |spec: ProgramSpec| {
+        let error = spec.to_program().expect_err("oversized text").to_string();
+        assert_eq!(
+            error,
+            "the expression of derived rule `deep` expands to more than 6400000 payload bytes"
+        );
+    };
+    // Expanding this one literal would exceed the RSS threshold.
+    refused(program(&"x".repeat(1024 * 1024), 0));
+    let text = "é".repeat(1562);
+    assert_eq!(text.len() * 2048 + 2048, 6_400_000);
+    for tail in [2047, 2048] {
+        CompiledProgramArtifact::compile(program(&text, tail)).expect("within the byte limit");
+    }
+    refused(program(&text, 2049));
+}
+
+fn match_text() {
+    let refused = |dtype: &str, formula: &str| {
+        let error = CompiledProgramArtifact::from_rulespec_str(&rulespec(dtype, formula))
+            .expect_err("oversized match")
+            .to_string();
+        assert!(
+            error.contains("the formula of `deep` expands to more than 6400000 payload bytes"),
+            "{error}"
+        );
+    };
+    // Each concrete arm copies the subject. The outer wildcard discards
+    // the entire expansion, so a check after lowering would miss it.
+    let mut subject = format!("'{}'", "x".repeat(1024 * 1024));
+    for _ in 0..11 {
+        subject = format!("(match {subject}: 'a' => 'a' 'b' => 'b' _ => '')");
+    }
+    refused("Integer", &format!("match {subject}: _ => 0"));
+
+    // Without a wildcard both subject and pattern occur in the comparison
+    // and fallback. Use binary gates to reach the limit from a short formula.
+    let pattern = "é".repeat(1561);
+    let mut gate = format!("(match 'xx': '{pattern}' => 1) == 1");
+    for _ in 0..10 {
+        gate = format!("exactly_one({gate}, false)");
+    }
+    assert_eq!(2 * (2 + pattern.len()) * 1024 + 2048, 6_400_000);
+    let formula = |tail| format!("{gate} and '{}' == ''", "x".repeat(tail));
+    for tail in [2047, 2048] {
+        CompiledProgramArtifact::from_rulespec_str(&rulespec("Judgment", &formula(tail)))
+            .expect("within the byte limit");
+    }
+    refused("Judgment", &formula(2049));
+}
+
+/// Each level has ten concrete arms and a wildcard. Lowering must refuse
+/// before copying the subject into the comparisons.
 fn formula_match_subjects_nested() {
     let arms = (1..=10)
         .map(|arm| format!(" {arm} => {arm}"))
@@ -333,11 +390,8 @@ fn formula_match_subjects_nested() {
     );
 }
 
-/// The same nested `match` subjects in a derived relation's predicate, which
-/// is lowered by `lower_judgment_formula`, not with the module's rules: the
-/// lowering refuses it, naming the relation, before it builds anything.
-/// Without that check the lowering built the copies first and ran out of
-/// memory.
+/// The separate predicate lowering path must also name the relation and
+/// refuse the expansion before copying the subject.
 fn predicate_match_subjects_nested() {
     let arms = (1..=10)
         .map(|arm| format!(" {arm} => {arm}"))
@@ -389,6 +443,8 @@ fn formula_at_the_size_bound() {
         let operands = usize::try_from(operands).expect("fits");
         format!("max({})", vec!["x"; operands].join(", "))
     };
+    assert_eq!(MAX_EXPRESSION_SIZE, 100_000);
+    assert_eq!(MAX_FORMULA_SIZE, 99_995);
     assert_eq!(MAX_FORMULA_SIZE + PIN_NODES, MAX_EXPRESSION_SIZE);
     let at_bound = CompiledProgramArtifact::from_rulespec_str(&rulespec(
         "Integer",
@@ -439,7 +495,7 @@ fn formula_at_the_size_bound() {
 
 /// `exactly_one` of `n` inputs is `1 + n² + 3n²` nodes once converted: 158
 /// operands are within the bound and answer, 159 are refused.
-fn exactly_one_at_the_size_bound() {
+fn exactly_one_near_the_size_bound() {
     let exactly_one =
         |operands: usize| format!("exactly_one({})", vec!["flag"; operands].join(", "));
     let within =
@@ -463,10 +519,8 @@ fn exactly_one_at_the_size_bound() {
     );
 }
 
-/// `match S: _ => 0`, where `S` is forty `match`es each the subject of the
-/// next, with two arms and `_`: `S` would lower to about 10 × 2^40 nodes, which
-/// the wildcard then drops. Lowering builds the subject to check it, so it
-/// counts it, and refuses the formula before building anything.
+/// Every nested subject has two concrete arms and a wildcard. The outer
+/// wildcard keeps only its result, but lowering still checks its subject.
 fn formula_match_with_only_a_wildcard() {
     let mut subject = "x".to_string();
     for _ in 0..40 {
@@ -523,15 +577,9 @@ rules:
         formula: "LIFETIME"
 "#;
 
-/// Each `match` without `_` ends in a fallback that fails the rows reaching
-/// it, and whose column is its last arm's value. Forty of them, each the last
-/// arm of the one before, are 281 runtime nodes; dense once compiled a copy of
-/// the last arm for each fallback, about 2^40 nodes, and evaluated each copy
-/// again. It now compiles each node once, here and in a household's sum over
-/// its members (where it inlines the members' rule), evaluates each node at
-/// most once per fallback above it plus once, and answers as explain does. The same
-/// holds in each of dense's three evaluators: a rule's rows, related rows,
-/// and a lifetime.
+/// A fallback needs the last arm's dtype even for an empty row selection.
+/// Check nested fallbacks for household rows, related rows and a lifetime.
+/// The lifetime chain ends in a reduction instead of a literal.
 fn dense_match_fallbacks_in_last_arms() {
     let nest = |innermost: &str| {
         let mut nested = innermost.to_string();
@@ -549,8 +597,8 @@ fn dense_match_fallbacks_in_last_arms() {
     let (dense, visits) = count_visits(|| {
         DenseCompiledProgram::from_artifact(&artifact, Some("Household")).expect("dense compiles")
     });
-    // `deep`, the member rule inlined into `members_deep`, and
-    // `lifetime_deep`: each at most its 281 runtime nodes.
+    // Bound total root compiler visits, including the sum in members_deep.
+    // The counter does not instrument compilation of the related expression.
     assert!(visits <= 3 * 281, "dense compiled {visits} nodes");
 
     let period = Period {
@@ -582,9 +630,8 @@ fn dense_match_fallbacks_in_last_arms() {
     let (result, visits) =
         count_visits(|| dense.execute(&period, batch([0, 0], [0, 0, 0]), &outputs));
     let result = result.expect("every row reaches the innermost arm");
-    // Each fallback evaluates its last arm once more, for no rows, and any
-    // fallback inside it reuses that: so each of the 281 nodes is evaluated
-    // at most once, and once more for each of the 40 fallbacks above it.
+    // Aggregate visit ceiling for the household batch. Related evaluation
+    // is covered by its results and the child limits.
     assert!(visits <= 281 * 41, "dense evaluated {visits} nodes");
     let integers = |result: &DenseExecutionResult, name: &str| match &result.outputs[name] {
         DenseOutputValue::Scalar(DenseColumn::Integer(values)) => values.clone(),
@@ -631,8 +678,8 @@ fn dense_match_fallbacks_in_last_arms() {
         "{lifetime_error}"
     );
 
-    // A row no arm covers fails with explain's error, at a household and at
-    // a member.
+    // Compare the household error with explain. For member and lifetime
+    // errors, check the rule name and the uncovered value directly.
     let program = serde_json::to_value(&artifact.program).expect("program serializes");
     let explained = answer(
         "explain",
@@ -677,6 +724,16 @@ fn a_program_of_nested_exactly_one_is_refused_wherever_it_enters() {
 }
 
 #[test]
+fn exactly_one_counts_expanded_text_to_the_byte() {
+    in_capped_child("expanded_text");
+}
+
+#[test]
+fn match_counts_text_before_lowering_even_in_dropped_subjects() {
+    in_capped_child("match_text");
+}
+
+#[test]
 fn a_formula_of_nested_match_subjects_is_refused() {
     in_capped_child("formula_match_subjects_nested");
 }
@@ -692,8 +749,8 @@ fn a_formula_at_the_size_bound_answers_and_one_node_past_it_is_refused() {
 }
 
 #[test]
-fn exactly_one_at_the_size_bound_answers_and_one_operand_more_is_refused() {
-    in_capped_child("exactly_one_at_the_size_bound");
+fn exactly_one_near_the_size_bound_answers_and_one_operand_more_is_refused() {
+    in_capped_child("exactly_one_near_the_size_bound");
 }
 
 #[test]
@@ -758,9 +815,8 @@ fn a_child_whose_memory_cannot_be_read_is_stopped() {
     );
 }
 
-/// A read whose process exits but leaves its output open, here to a
-/// background `sleep`, or never exits, fails at `READ_TIMEOUT` instead of
-/// waiting for it.
+/// The deadline applies both to a reader that keeps running and to one
+/// that leaves stdout open in a descendant.
 #[test]
 fn a_memory_read_that_does_not_finish_times_out() {
     for script in ["sleep 30 & echo 1", "sleep 30"] {
@@ -799,7 +855,7 @@ fn a_child_that_grows_past_the_cap_is_stopped() {
         .map(|message| *message)
         .unwrap_or_default();
     assert!(
-        message.contains(&format!("grew past {CAP_MB} MB")),
+        message.contains(&format!("grew past {CAP_MIB} MiB")),
         "{message}"
     );
 }

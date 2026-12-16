@@ -44,6 +44,8 @@ pub enum SpecError {
     ExpressionTooDeep { location: String, max: usize },
     #[error("{location} expands to more than {max} expression nodes")]
     ExpressionTooLarge { location: String, max: u64 },
+    #[error("{location} expands to more than {max} payload bytes")]
+    ExpressionPayloadTooLarge { location: String, max: u64 },
     #[error("{location} declares non-canonical corpus_citation_path `{value}`")]
     InvalidCorpusCitationPath { location: String, value: String },
     #[error(
@@ -57,6 +59,20 @@ pub enum SpecError {
         kind: &'static str,
         id: String,
         names: String,
+    },
+    /// A parameter whose cells a lookup or direct query cannot read as
+    /// declared. Compiled RuleSpec never has one; raw IR or an artifact that
+    /// skipped the compiler can.
+    #[error("[parameter_key_shape] parameter `{parameter}` {problem}")]
+    ParameterKeyShape { parameter: String, problem: String },
+    /// A parameter and a derived rule share a name or public id.
+    #[error(
+        "[parameter_derived_collision] `{reference}` names parameter `{parameter}` and derived rule `{derived}`. Give them distinct names and public ids"
+    )]
+    ParameterDerivedCollision {
+        reference: String,
+        parameter: String,
+        derived: String,
     },
     #[error(
         "dataset input `{reference}` must use an absolute legal RuleSpec reference that resolves to an input slot in the compiled program; use a request name from the input catalog"
@@ -212,84 +228,73 @@ impl InputElection {
 /// artifact loader and `api::execute_request` check before anything else.
 pub const MAX_EXPRESSION_DEPTH: usize = crate::formula::MAX_FORMULA_DEPTH + 3;
 
-/// The most nodes a rule's expression may have once it is converted for
-/// evaluation, counted as [`ScalarExprSpec::runtime_size`] counts them.
-///
-/// A depth bound does not bound size. Two constructs copy a subtree: lowering
-/// a `match` copies its subject into every arm's comparison, and converting
-/// `exactly_one` of `n` operands copies each operand `n` times. Nested, each
-/// grows exponentially: `exactly_one` nested 40 levels deep is within every
-/// depth bound and would build about 2^40 nodes, and a chain 131 deep once
-/// exhausted the memory of the machine running the tests (issue 241). The
-/// formula lowering and [`ProgramSpec::to_program`] count the nodes before
-/// building them and refuse past this bound.
-///
-/// The formula lowering refuses a formula past [`MAX_FORMULA_SIZE`], which
-/// leaves room for a request pin ([`PIN_NODES`]) below this bound, as
-/// [`MAX_EXPRESSION_DEPTH`] leaves a level for one: so every rule compiled
-/// from a formula passes, pinned or not. A program read from JSON is checked
-/// against this bound itself, so a rule of it within [`PIN_NODES`] of the
-/// bound cannot take a pin.
-///
-/// The largest rule in the RuleSpec corpora on 2026-10-11 has 462 nodes. At
-/// the bound a rule's runtime expression takes a few megabytes.
+/// Maximum runtime nodes per rule, dated version or relation predicate.
+/// Lowering copies a `match` subject into each comparison and, without a
+/// wildcard, into the fallback. Conversion copies each `exactly_one` operand
+/// once per argument. Nesting either can multiply size within the depth limit.
 pub const MAX_EXPRESSION_SIZE: u64 = 100_000;
+
+/// Independent allowance for variable-size payloads in the expanded tree.
+/// Pool 64 bytes per permitted node so a long literal can use the space
+/// left by shorter ones. This bounds copies even in a small tree.
+pub const MAX_EXPRESSION_BYTES: u64 = 64 * MAX_EXPRESSION_SIZE;
 
 /// The nodes a request pin adds to a rule's expression. A pin rewrites the
 /// rule to `if 0 == 0 then <literal> else <original>`: the `if`, the
 /// comparison, its two literals and the pinned literal.
 pub const PIN_NODES: u64 = 5;
 
-/// The most nodes a RuleSpec formula may lower to: [`MAX_EXPRESSION_SIZE`]
-/// less [`PIN_NODES`], so a rule compiled from a formula still passes
-/// [`ProgramSpec::check_expressions`] once a request pins it. This is the
-/// size bound's counterpart of the formula depth bound sitting a pin's level
-/// below [`MAX_EXPRESSION_DEPTH`].
+/// Reserve the nodes for one pin. Its value still has to fit the byte budget.
 pub const MAX_FORMULA_SIZE: u64 = MAX_EXPRESSION_SIZE - PIN_NODES;
 
 impl ProgramSpec {
-    /// Refuse an expression that nests deeper than [`MAX_EXPRESSION_DEPTH`],
-    /// or expands to more nodes than [`MAX_EXPRESSION_SIZE`].
-    ///
-    /// The depth is checked first, by a walk that recurses at most
-    /// `MAX_EXPRESSION_DEPTH + 1` levels however deep the expression is, so
-    /// the size count after it recurses no deeper. It is safe on any program.
-    pub fn check_expressions(&self) -> Result<(), SpecError> {
-        let expressions = || {
-            self.derived
-                .iter()
-                .flat_map(|derived| {
-                    std::iter::once(&derived.semantics)
-                        .chain(derived.versions.iter().map(|version| &version.semantics))
-                        .map(move |semantics| {
-                            (
-                                format!("the expression of derived rule `{}`", derived.name),
-                                Expression::Semantics(semantics),
-                            )
-                        })
+    fn expressions(&self) -> impl Iterator<Item = (&str, Expression<'_>)> {
+        self.derived
+            .iter()
+            .flat_map(|derived| {
+                std::iter::once(&derived.semantics)
+                    .chain(derived.versions.iter().map(|version| &version.semantics))
+                    .map(move |semantics| (derived.name.as_str(), Expression::Semantics(semantics)))
+            })
+            .chain(self.relations.iter().filter_map(|relation| {
+                relation.derivation.as_ref().map(|derivation| {
+                    (
+                        relation.name.as_str(),
+                        Expression::Judgment(&derivation.predicate),
+                    )
                 })
-                .chain(self.relations.iter().filter_map(|relation| {
-                    relation.derivation.as_ref().map(|derivation| {
-                        (
-                            format!("the predicate of derived relation `{}`", relation.name),
-                            Expression::Judgment(&derivation.predicate),
-                        )
-                    })
-                }))
-        };
-        for (location, expression) in expressions() {
+            }))
+    }
+
+    /// Check depth first. This walk stops at the first level past the limit,
+    /// however deep the input is.
+    pub fn check_expression_depth(&self) -> Result<(), SpecError> {
+        for (name, expression) in self.expressions() {
             if expression.deeper_than(MAX_EXPRESSION_DEPTH) {
                 return Err(SpecError::ExpressionTooDeep {
-                    location,
+                    location: expression.location(name),
                     max: MAX_EXPRESSION_DEPTH,
                 });
             }
         }
-        for (location, expression) in expressions() {
-            if expression.runtime_size() > MAX_EXPRESSION_SIZE {
+        Ok(())
+    }
+
+    /// Check depth before counting the nodes and payload of each expansion.
+    pub fn check_expressions(&self) -> Result<(), SpecError> {
+        self.check_expression_depth()?;
+        for (name, expression) in self.expressions() {
+            let size = expression.runtime_size();
+            if size.nodes > MAX_EXPRESSION_SIZE {
                 return Err(SpecError::ExpressionTooLarge {
-                    location,
+                    location: expression.location(name),
                     max: MAX_EXPRESSION_SIZE,
+                });
+            }
+            if size.bytes > MAX_EXPRESSION_BYTES {
+                return Err(SpecError::ExpressionPayloadTooLarge {
+                    location: expression.location(name),
+                    max: MAX_EXPRESSION_BYTES,
                 });
             }
         }
@@ -449,6 +454,8 @@ impl ProgramSpec {
                 .iter()
                 .map(|derived| (derived.id.as_deref(), derived.name.as_str())),
         )?;
+        reject_parameter_derived_collisions(&self.parameters, &self.derived)?;
+        reject_malformed_parameter_keys(&self.parameters)?;
 
         if !program.selected_year_inputs.is_empty() {
             let catalog = program.input_catalog();
@@ -523,6 +530,93 @@ fn reject_duplicate_public_ids<'a>(
         }
         None => Ok(()),
     }
+}
+
+/// Keep the two sets of names and public ids disjoint. A query reference
+/// that resolves to both would select the derived rule first. Check names
+/// even when a public id hides the bare name from queries, as RuleSpec
+/// checks declaration names before lowering (`declaration_name_clash`).
+fn reject_parameter_derived_collisions(
+    parameters: &[IndexedParameterSpec],
+    derived: &[DerivedSpec],
+) -> Result<(), SpecError> {
+    let mut rules_by_reference = BTreeMap::<&str, &str>::new();
+    for rule in derived {
+        for reference in std::iter::once(rule.name.as_str()).chain(rule.id.as_deref()) {
+            rules_by_reference
+                .entry(reference)
+                .or_insert(rule.name.as_str());
+        }
+    }
+    let collision = parameters
+        .iter()
+        .flat_map(|parameter| {
+            std::iter::once(parameter.name.as_str())
+                .chain(parameter.id.as_deref())
+                .filter_map(|reference| {
+                    rules_by_reference
+                        .get(reference)
+                        .map(|rule| (reference, parameter.name.as_str(), *rule))
+                })
+        })
+        .min();
+    match collision {
+        Some((reference, parameter, derived)) => Err(SpecError::ParameterDerivedCollision {
+            reference: reference.to_string(),
+            parameter: parameter.to_string(),
+            derived: derived.to_string(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Refuse a parameter whose cells do not have the shape lookups and direct
+/// queries rely on: at least one version, at least one value in each
+/// version, and, for a parameter without `indexed_by`, exactly key 0 in each
+/// version. A direct query reads a non-indexed parameter's key 0, so another
+/// key would be ignored without an error. Compiled RuleSpec always has this
+/// shape; raw IR and artifacts can skip the compiler, so loading checks it.
+fn reject_malformed_parameter_keys(parameters: &[IndexedParameterSpec]) -> Result<(), SpecError> {
+    for parameter in parameters {
+        let problem = if parameter.versions.is_empty() {
+            Some("declares no version, so every read of it fails".to_string())
+        } else if let Some(version) = parameter
+            .versions
+            .iter()
+            .find(|version| version.values.is_empty())
+        {
+            Some(format!(
+                "has no value in its version effective from {}, so every read in that version fails",
+                version.effective_from
+            ))
+        } else if parameter.indexed_by.is_none() {
+            parameter
+                .versions
+                .iter()
+                .find(|version| !version.values.keys().eq([0].iter()))
+                .map(|version| {
+                    let keys = version
+                        .values
+                        .keys()
+                        .map(i64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "declares no `indexed_by` but holds keys {keys} in its version effective from {}; a parameter without `indexed_by` holds one value per version, under key 0. Declare `indexed_by` for a table, or keep only key 0",
+                        version.effective_from
+                    )
+                })
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            return Err(SpecError::ParameterKeyShape {
+                parameter: parameter.name.clone(),
+                problem,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Options for binding a wire [`DatasetSpec`] to a compiled [`Program`].
@@ -1271,6 +1365,13 @@ enum Expression<'a> {
 }
 
 impl Expression<'_> {
+    fn location(&self, name: &str) -> String {
+        match self {
+            Self::Semantics(_) => format!("the expression of derived rule `{name}`"),
+            Self::Judgment(_) => format!("the predicate of derived relation `{name}`"),
+        }
+    }
+
     fn deeper_than(&self, levels: usize) -> bool {
         match self {
             Self::Semantics(DerivedSemanticsSpec::Scalar { expr }) => expr.deeper_than(levels),
@@ -1279,7 +1380,7 @@ impl Expression<'_> {
         }
     }
 
-    fn runtime_size(&self) -> u64 {
+    fn runtime_size(&self) -> ExpressionSize {
         match self {
             Self::Semantics(DerivedSemanticsSpec::Scalar { expr }) => expr.runtime_size(),
             Self::Semantics(DerivedSemanticsSpec::Judgment { expr }) => expr.runtime_size(),
@@ -1437,6 +1538,10 @@ pub enum ScalarExprSpec {
     },
     Floor {
         value: Box<ScalarExprSpec>,
+    },
+    /// Exact whole Gregorian calendar-year units to month units.
+    CalendarYearsToMonths {
+        years: Box<ScalarExprSpec>,
     },
     PeriodStart,
     PeriodEnd,
@@ -1647,70 +1752,148 @@ fn extremum_operands(
     items.iter().map(ScalarExprSpec::to_model).collect()
 }
 
-/// `1 + n² + n·operands`: the `or` of `n` `and`s that `exactly_one` of `n`
-/// operands expands to, each `and` holding every operand, all but one under a
-/// `not`, given the operands' total size.
-pub(crate) fn exactly_one_runtime_size(count: u64, operands: u64) -> u64 {
-    1u64.saturating_add(count.saturating_mul(count))
-        .saturating_add(count.saturating_mul(operands))
+/// Count the same expansion in both passes. Arithmetic saturates so even a
+/// tree too large to represent exceeds the limits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExpressionSize {
+    pub(crate) nodes: u64,
+    pub(crate) bytes: u64,
+}
+
+impl ExpressionSize {
+    pub(crate) fn nodes(nodes: u64) -> Self {
+        Self { nodes, bytes: 0 }
+    }
+
+    pub(crate) fn text(value: &str) -> Self {
+        Self {
+            nodes: 0,
+            bytes: u64::try_from(value.len()).unwrap_or(u64::MAX),
+        }
+    }
+
+    fn literal(value: &ScalarValueSpec) -> Self {
+        match value {
+            ScalarValueSpec::Text { value } => Self::text(value),
+            // Decimals are fixed-size values after conversion.
+            _ => Self::default(),
+        }
+    }
+
+    /// Charge a fixed two 64-bit words per term on every target so artifact
+    /// admission agrees across native and wasm builds.
+    pub(crate) fn atom(relation: &str, arity: usize) -> Self {
+        Self::text(relation)
+            + Self {
+                nodes: 1,
+                bytes: u64::try_from(arity).unwrap_or(u64::MAX).saturating_mul(16),
+            }
+    }
+
+    /// One `or`, n `and`s and n(n-1) `not`s, plus n copies of each operand.
+    pub(crate) fn exactly_one(self, count: usize) -> Self {
+        let n = u64::try_from(count).unwrap_or(u64::MAX);
+        Self {
+            nodes: 1u64
+                .saturating_add(n.saturating_mul(n))
+                .saturating_add(n.saturating_mul(self.nodes)),
+            bytes: n.saturating_mul(self.bytes),
+        }
+    }
+}
+
+impl std::ops::Add for ExpressionSize {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            nodes: self.nodes.saturating_add(other.nodes),
+            bytes: self.bytes.saturating_add(other.bytes),
+        }
+    }
+}
+
+impl std::iter::Sum for ExpressionSize {
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(Self::default(), |total, item| total + item)
+    }
 }
 
 impl ScalarExprSpec {
-    /// How many nodes this expression has once converted for evaluation: one
-    /// per node, except that `exactly_one` counts as what it expands to (see
-    /// [`exactly_one_runtime_size`]). Saturating. It recurses as deep as the
-    /// expression, so check the depth first (see
-    /// [`ProgramSpec::check_expressions`]).
-    pub(crate) fn runtime_size(&self) -> u64 {
-        let sum = |items: &[ScalarExprSpec]| {
-            items.iter().fold(0u64, |total, item| {
-                total.saturating_add(item.runtime_size())
-            })
-        };
-        let two = |a: &ScalarExprSpec, b: &ScalarExprSpec| {
-            a.runtime_size().saturating_add(b.runtime_size())
-        };
-        1u64.saturating_add(match self {
-            Self::Literal { .. }
-            | Self::Input { .. }
-            | Self::InputForYear { .. }
-            | Self::InputOrElse { .. }
-            | Self::Derived { .. }
-            | Self::OnlyRelated { .. }
-            | Self::RoleInput { .. }
-            | Self::RoleDerived { .. }
-            | Self::PeriodStart
-            | Self::PeriodEnd => 0,
-            Self::ParameterLookup { index, .. } => index.runtime_size(),
-            Self::Add { items } | Self::Max { items } | Self::Min { items } => sum(items),
-            Self::Sub { left, right } | Self::Mul { left, right } | Self::Div { left, right } => {
-                two(left, right)
+    /// Size after conversion, including text in defaults and names as well
+    /// as literals. Check depth before recursing through the expression.
+    pub(crate) fn runtime_size(&self) -> ExpressionSize {
+        use ExpressionSize as Size;
+        let sum = |items: &[ScalarExprSpec]| items.iter().map(Self::runtime_size).sum::<Size>();
+        let related = |value: &RelatedValueRefSpec| match value {
+            RelatedValueRefSpec::Input { name } | RelatedValueRefSpec::Derived { name } => {
+                Size::text(name)
             }
-            Self::Ceil { value } | Self::Floor { value } => value.runtime_size(),
-            Self::DateAddDays { date, days: by }
-            | Self::DateAddMonths { date, months: by }
-            | Self::DateAddYears { date, years: by } => two(date, by),
-            Self::DaysBetween { from, to } => two(from, to),
-            Self::CountRelated { where_clause, .. }
-            | Self::SumRelated { where_clause, .. }
-            | Self::ExtremeRelated { where_clause, .. }
-            | Self::SingleRelated { where_clause, .. } => where_clause
-                .as_deref()
-                .map_or(0, JudgmentExprSpec::runtime_size),
-            Self::If {
-                condition,
-                then_expr,
-                else_expr,
-            } => condition
-                .runtime_size()
-                .saturating_add(two(then_expr, else_expr)),
-            Self::NoMatch { subject, patterns } => {
-                subject.runtime_size().saturating_add(sum(patterns))
+        };
+        let clause = |expr: &Option<Box<JudgmentExprSpec>>| {
+            expr.as_deref()
+                .map(JudgmentExprSpec::runtime_size)
+                .unwrap_or_default()
+        };
+        Size::nodes(1)
+            + match self {
+                Self::Literal { value } => Size::literal(value),
+                Self::Input { name }
+                | Self::InputForYear { input: name, .. }
+                | Self::Derived { name }
+                | Self::RoleInput { name, .. }
+                | Self::RoleDerived { name, .. } => Size::text(name),
+                Self::InputOrElse { name, default } => Size::text(name) + Size::literal(default),
+                Self::PeriodStart | Self::PeriodEnd => Size::default(),
+                Self::ParameterLookup { parameter, index } => {
+                    Size::text(parameter) + index.runtime_size()
+                }
+                Self::Add { items } | Self::Max { items } | Self::Min { items } => sum(items),
+                Self::Sub { left, right }
+                | Self::Mul { left, right }
+                | Self::Div { left, right } => left.runtime_size() + right.runtime_size(),
+                Self::Ceil { value } | Self::Floor { value } => value.runtime_size(),
+                Self::CalendarYearsToMonths { years } => years.runtime_size(),
+                Self::DateAddDays { date, days: by }
+                | Self::DateAddMonths { date, months: by }
+                | Self::DateAddYears { date, years: by } => date.runtime_size() + by.runtime_size(),
+                Self::DaysBetween { from, to } => from.runtime_size() + to.runtime_size(),
+                Self::OnlyRelated {
+                    relation, value, ..
+                } => Size::text(relation) + related(value),
+                Self::CountRelated {
+                    relation,
+                    where_clause,
+                    ..
+                } => Size::text(relation) + clause(where_clause),
+                Self::SumRelated {
+                    relation,
+                    value,
+                    where_clause,
+                    ..
+                }
+                | Self::ExtremeRelated {
+                    relation,
+                    value,
+                    where_clause,
+                    ..
+                }
+                | Self::SingleRelated {
+                    relation,
+                    value,
+                    where_clause,
+                    ..
+                } => Size::text(relation) + related(value) + clause(where_clause),
+                Self::If {
+                    condition,
+                    then_expr,
+                    else_expr,
+                } => condition.runtime_size() + then_expr.runtime_size() + else_expr.runtime_size(),
+                Self::NoMatch { subject, patterns } => subject.runtime_size() + sum(patterns),
+                Self::OverPeriods { value, n, .. } => {
+                    value.runtime_size() + n.as_deref().map(Self::runtime_size).unwrap_or_default()
+                }
             }
-            Self::OverPeriods { value, n, .. } => value
-                .runtime_size()
-                .saturating_add(n.as_deref().map_or(0, ScalarExprSpec::runtime_size)),
-        })
     }
 
     /// Whether this expression nests more than `levels` nodes deep. It
@@ -1738,6 +1921,7 @@ impl ScalarExprSpec {
                 left.deeper_than(below) || right.deeper_than(below)
             }
             Self::Ceil { value } | Self::Floor { value } => value.deeper_than(below),
+            Self::CalendarYearsToMonths { years } => years.deeper_than(below),
             Self::DateAddDays { date, days: by }
             | Self::DateAddMonths { date, months: by }
             | Self::DateAddYears { date, years: by } => {
@@ -1808,6 +1992,9 @@ impl ScalarExprSpec {
             Self::Min { items } => Ok(ScalarExpr::Min(extremum_operands("min", items)?)),
             Self::Ceil { value } => Ok(ScalarExpr::Ceil(Box::new(value.to_model()?))),
             Self::Floor { value } => Ok(ScalarExpr::Floor(Box::new(value.to_model()?))),
+            Self::CalendarYearsToMonths { years } => Ok(ScalarExpr::CalendarYearsToMonths {
+                years: Box::new(years.to_model()?),
+            }),
             Self::PeriodStart => Ok(ScalarExpr::PeriodStart),
             Self::PeriodEnd => Ok(ScalarExpr::PeriodEnd),
             Self::DateAddDays { date, days } => Ok(ScalarExpr::DateAddDays {
@@ -2026,29 +2213,29 @@ pub enum JudgmentExprSpec {
 }
 
 impl JudgmentExprSpec {
-    /// How many nodes this judgment has once converted for evaluation (see
-    /// [`ScalarExprSpec::runtime_size`]).
-    pub(crate) fn runtime_size(&self) -> u64 {
-        let sum = |items: &[JudgmentExprSpec]| {
-            items.iter().fold(0u64, |total, item| {
-                total.saturating_add(item.runtime_size())
-            })
-        };
+    /// Size after conversion, including the full `exactly_one` expansion.
+    pub(crate) fn runtime_size(&self) -> ExpressionSize {
+        use ExpressionSize as Size;
+        let sum = |items: &[JudgmentExprSpec]| items.iter().map(Self::runtime_size).sum::<Size>();
+        let one = Size::nodes(1);
         match self {
-            Self::Derived { .. }
-            | Self::RelationMember { .. }
-            | Self::RelationAtom { .. }
-            | Self::SameEntity { .. }
-            | Self::RoleDerived { .. } => 1,
-            Self::Exists { body, .. } => 1u64.saturating_add(body.runtime_size()),
-            Self::Comparison { left, right, .. } => 1u64
-                .saturating_add(left.runtime_size())
-                .saturating_add(right.runtime_size()),
-            Self::And { items } | Self::Or { items } => 1u64.saturating_add(sum(items)),
-            Self::Not { item } => 1u64.saturating_add(item.runtime_size()),
-            Self::ExactlyOne { items } => {
-                exactly_one_runtime_size(u64::try_from(items.len()).unwrap_or(u64::MAX), sum(items))
+            Self::Derived { name }
+            | Self::RelationMember { relation: name, .. }
+            | Self::RoleDerived { name, .. } => one + Size::text(name),
+            Self::SameEntity { .. } => one,
+            Self::RelationAtom { relation, terms } => Size::atom(relation, terms.len()),
+            Self::Exists {
+                relation,
+                terms,
+                body,
+                ..
+            } => Size::atom(relation, terms.len()) + body.runtime_size(),
+            Self::Comparison { left, right, .. } => {
+                one + left.runtime_size() + right.runtime_size()
             }
+            Self::And { items } | Self::Or { items } => one + sum(items),
+            Self::Not { item } => one + item.runtime_size(),
+            Self::ExactlyOne { items } => sum(items).exactly_one(items.len()),
         }
     }
 
@@ -2418,7 +2605,10 @@ mod namespace_tests {
         let parameter = json!({
             "name": "certification_months",
             "unit": null,
-            "versions": []
+            "versions": [{
+                "effective_from": "2026-01-01",
+                "values": {"0": {"kind": "integer", "value": 6}}
+            }]
         });
         let spec = program_with("parameters", json!([parameter.clone(), parameter]));
 
@@ -2528,7 +2718,7 @@ mod expression_depth_tests {
             vec![*first, *second]
         };
         let clause = |rng: &mut Rng| (rng.below(3) > 0).then(|| Box::new(judgment(rng, size - 1)));
-        match rng.below(21) {
+        match rng.below(22) {
             0 => ScalarExprSpec::ParameterLookup {
                 parameter: "p".into(),
                 index: deep(rng),
@@ -2611,6 +2801,7 @@ mod expression_depth_tests {
                 value: RelatedValueRefSpec::Derived { name: "d".into() },
                 where_clause: clause(rng),
             },
+            20 => ScalarExprSpec::CalendarYearsToMonths { years: deep(rng) },
             _ => scalar(rng, 0),
         }
     }
@@ -2701,6 +2892,7 @@ mod expression_depth_tests {
             | ScalarExprSpec::Mul { left, right }
             | ScalarExprSpec::Div { left, right } => deepest(&[left, right]),
             ScalarExprSpec::Ceil { value } | ScalarExprSpec::Floor { value } => scalar_depth(value),
+            ScalarExprSpec::CalendarYearsToMonths { years } => scalar_depth(years),
             ScalarExprSpec::DateAddDays { date, days } => deepest(&[date, days]),
             ScalarExprSpec::DateAddMonths { date, months } => deepest(&[date, months]),
             ScalarExprSpec::DateAddYears { date, years } => deepest(&[date, years]),
@@ -2991,6 +3183,7 @@ mod expression_size_tests {
             | ScalarExpr::Mul(left, right)
             | ScalarExpr::Div(left, right) => scalar_nodes(left) + scalar_nodes(right),
             ScalarExpr::Ceil(value) | ScalarExpr::Floor(value) => scalar_nodes(value),
+            ScalarExpr::CalendarYearsToMonths { years } => scalar_nodes(years),
             ScalarExpr::DateAddDays { date, days: by }
             | ScalarExpr::DateAddMonths { date, months: by }
             | ScalarExpr::DateAddYears { date, years: by } => scalar_nodes(date) + scalar_nodes(by),
@@ -3181,6 +3374,11 @@ mod expression_size_tests {
             let size = rng.below(size);
             Box::new(scalar(rng, size))
         };
+        if wide && rng.below(8) == 0 {
+            return ScalarExprSpec::CalendarYearsToMonths {
+                years: Box::new(scalar(rng, size - 1)),
+            };
+        }
         if wide && rng.below(4) == 0 {
             let where_clause = (rng.below(3) > 0).then(|| Box::new(judgment(rng, size - 1)));
             return if rng.below(2) == 0 {
@@ -3250,13 +3448,13 @@ mod expression_size_tests {
             let (counted, built) = if seed % 2 == 0 {
                 let expr = judgment(&mut rng, size);
                 (
-                    expr.runtime_size(),
+                    expr.runtime_size().nodes,
                     judgment_nodes(&expr.to_model().expect("converts")),
                 )
             } else {
                 let expr = scalar(&mut rng, size);
                 (
-                    expr.runtime_size(),
+                    expr.runtime_size().nodes,
                     scalar_nodes(&expr.to_model().expect("converts")),
                 )
             };
@@ -3268,8 +3466,7 @@ mod expression_size_tests {
         assert_eq!(largest, 815_713, "the generator changed");
     }
 
-    /// The same, on generated expressions that also hold every kind main
-    /// added for relations: each converts to the nodes the count says. The
+    /// Include calendar conversion and the relation variants. The
     /// recursive ones (`exists`, and the `where` of `min`/`max`/`only` over
     /// related entities) each sit above a generated subtree.
     #[test]
@@ -3281,14 +3478,14 @@ mod expression_size_tests {
             let (counted, built, json) = if seed % 2 == 0 {
                 let expr = judgment_of(&mut rng, size, true);
                 (
-                    expr.runtime_size(),
+                    expr.runtime_size().nodes,
                     judgment_nodes(&expr.to_model().expect("converts")),
                     serde_json::to_string(&expr).expect("serializes"),
                 )
             } else {
                 let expr = scalar_of(&mut rng, size, true);
                 (
-                    expr.runtime_size(),
+                    expr.runtime_size().nodes,
                     scalar_nodes(&expr.to_model().expect("converts")),
                     serde_json::to_string(&expr).expect("serializes"),
                 )
@@ -3305,19 +3502,18 @@ mod expression_size_tests {
                 "\"role_input\"",
                 "\"input_for_year\"",
                 "\"only_related\"",
+                "\"calendar_years_to_months\"",
             ] {
                 if json.contains(kind) {
                     kinds.insert(kind);
                 }
             }
         }
-        assert_eq!(kinds.len(), 9, "only {kinds:?} were generated");
+        assert_eq!(kinds.len(), 10, "only {kinds:?} were generated");
         assert!(largest > 1_000, "the largest was {largest} nodes");
     }
 
-    /// Each kind main added that holds an expression, wrapped around a
-    /// subtree: a program at exactly the size bound passes, and one with a
-    /// subtree a node larger is refused. Built so the total is `n` nodes.
+    /// Check each wrapper below at the node limit and one node past it.
     #[test]
     fn each_recursive_relation_kind_counts_toward_the_size_bound() {
         // `or` of `items` derived judgments: `items + 1` nodes, depth 2.
@@ -3385,6 +3581,46 @@ mod expression_size_tests {
         }
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        })]
+
+        #[test]
+        fn expanded_payload_counts_utf8_bytes_and_input_defaults(
+            text in ".{0,64}", fallback in ".{0,64}", n in 2usize..9,
+        ) {
+            let item = JudgmentExprSpec::Comparison {
+                left: Box::new(ScalarExprSpec::Literal {
+                    value: ScalarValueSpec::Text { value: text.clone() },
+                }),
+                op: ComparisonOpSpec::Eq,
+                right: Box::new(ScalarExprSpec::InputOrElse {
+                    name: "x".into(),
+                    default: ScalarValueSpec::Text { value: fallback.clone() },
+                }),
+            };
+            let expr = JudgmentExprSpec::ExactlyOne { items: vec![item; n] };
+            let size = expr.runtime_size();
+            let copies = u64::try_from(n * n).unwrap();
+            proptest::prop_assert_eq!(size.nodes, 1 + 4 * copies);
+            let bytes = u64::try_from(text.len() + fallback.len() + 1).unwrap();
+            proptest::prop_assert_eq!(size.bytes, copies * bytes);
+        }
+
+        #[test]
+        fn relation_payload_counts_the_name_and_each_argument(arity in 1usize..128) {
+            let atom = JudgmentExprSpec::RelationAtom {
+                relation: "link".into(),
+                terms: vec![TermSpec::Anchor; arity],
+            };
+            let size = atom.runtime_size();
+            proptest::prop_assert_eq!(size.nodes, 1);
+            proptest::prop_assert_eq!(size.bytes, 4 + 16 * u64::try_from(arity).unwrap());
+        }
+    }
+
     /// The count saturates instead of overflowing, so an expression that
     /// would expand past `u64` is still refused.
     #[test]
@@ -3395,12 +3631,16 @@ mod expression_size_tests {
                 items: vec![expr, JudgmentExprSpec::Derived { name: "j".into() }],
             };
         }
-        assert_eq!(expr.runtime_size(), u64::MAX);
-        assert_eq!(exactly_one_runtime_size(u64::MAX, 1), u64::MAX);
+        assert_eq!(expr.runtime_size().nodes, u64::MAX);
+        assert_eq!(expr.runtime_size().bytes, u64::MAX);
+        assert_eq!(
+            ExpressionSize::nodes(2).exactly_one(usize::MAX).nodes,
+            u64::MAX
+        );
     }
 
     /// A program is refused for an expression too large in a rule, a dated
-    /// version, or a derived relation's predicate, and the error names it.
+    /// version, or a derived relation's predicate. The error names the owner.
     #[test]
     fn a_program_names_the_expression_that_is_too_large() {
         // `exactly_one` of `n` comparisons of two literals: 1 + n² + 3n².
@@ -3413,8 +3653,8 @@ mod expression_size_tests {
                 })
                 .collect(),
         };
-        assert_eq!(exactly_one(158).runtime_size(), 99_857);
-        assert_eq!(exactly_one(159).runtime_size(), 101_125);
+        assert_eq!(exactly_one(158).runtime_size().nodes, 99_857);
+        assert_eq!(exactly_one(159).runtime_size().nodes, 101_125);
         let program = |rule: usize, version: usize, predicate: usize| {
             let spec: ProgramSpec = serde_json::from_value(serde_json::json!({
                 "relations": [{

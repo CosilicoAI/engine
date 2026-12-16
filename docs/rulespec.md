@@ -918,7 +918,7 @@ Judgment formulas accept `exactly_one(a, b, ...)` (two or more arguments,
 each any judgment-position expression: a fact reference, a comparison, a
 negation). It holds when exactly one argument holds. It serialises as a
 first-class `exactly_one` node in specs and compiled artifacts, so graph
-consumers see one n-input gate instead of the ~n² expansion. Evaluation
+consumers see one n-input gate instead of the ~n² expansion. Conversion to the runtime program
 lowers the node to the flat Or-of-And-of-Nots expansion — branch *i*
 asserts argument *i* and negates the rest — so outcomes, short-circuit
 reads, and missing-input faults match hand-written expansions on every
@@ -935,13 +935,11 @@ versions:
 replaces the four-branch expansion whose leaf-reference count grows with the
 square of the option count.
 
-That expansion still happens when a rule is evaluated: `exactly_one` of `n`
-arguments becomes `1 + n²` nodes plus `n` copies of the arguments. Nesting one
-`exactly_one` inside another multiplies those copies, so a formula's expression
-is limited to 99,995 nodes once expanded: 100,000, less the 5 a request pin adds
-(see [nesting depth and size](rulespec-format.md#nesting-depth-and-size)). That
-admits up to 158 arguments that are bare inputs (`1 + 4n²` nodes) or 223 that
-are rule references (`1 + 2n²`).
+`exactly_one` of `n` arguments adds `1 + n²` nodes to `n` copies of the
+arguments. The [expression limits](rulespec-format.md#nesting-depth-and-size)
+include the nodes and payload bytes in every copy. For example,
+`exactly_one` on 158 bare Boolean inputs takes 99,857 nodes. Adding one
+more input puts it over the formula limit.
 
 ### Minimum, maximum and exactly-one over related entities
 

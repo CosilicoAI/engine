@@ -409,6 +409,9 @@ fn a_pin_adds_pin_nodes_to_a_rule() {
         let DerivedSemanticsSpec::Scalar { expr } = &program.derived[0].semantics else {
             panic!("a scalar rule stays scalar");
         };
-        assert_eq!(expr.runtime_size(), original.runtime_size() + PIN_NODES);
+        assert_eq!(
+            expr.runtime_size().nodes,
+            original.runtime_size().nodes + PIN_NODES
+        );
     }
 }

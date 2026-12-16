@@ -21,7 +21,10 @@
 //! * one level past the bound is refused, in every way of nesting;
 //! * at the bound, every way of nesting compiles, serializes to an artifact
 //!   that loads back unchanged, and answers alike in explain, fast and dense,
-//!   before and after the reload;
+//!   before and after the reload, including dense compilation by requested
+//!   outputs;
+//! * both lifetime request versions run formulas at the bound, including a
+//!   reduction whose top-N count itself reduces over periods;
 //! * the formulas reported in #236 reload and answer, in-process and through
 //!   the CLI;
 //! * JSON nested past the loader's bound is an error;
@@ -32,10 +35,8 @@
 //! * a rule pinned many times is wrapped once, not once per pin, and a request
 //!   answers, or fails, exactly as it did when each pin wrapped the last.
 //!
-//! A release build does all of it on a 1 MiB thread. CI runs these tests in
-//! a debug build, whose frames are several times larger, on the stacks named
-//! below, and again in a release build on 1 MiB (the "release stack tests"
-//! step), which is what checks the 1 MiB claim.
+//! CI's "release stack tests" step runs the in-process depth cases below
+//! on 1 MiB threads. Debug builds use larger stacks.
 //!
 //! The parser's own unit tests (`src/formula.rs`) check the depth it
 //! computes against an independent count on generated formulas, and that
@@ -51,7 +52,11 @@ use axiom_rules_engine::api::{
 };
 use axiom_rules_engine::compile::{CompiledProgramArtifact, MAX_JSON_DEPTH};
 use axiom_rules_engine::dense::{
-    DenseBatchSpec, DenseColumn, DenseCompiledProgram, DenseOutputValue,
+    CalculationLifetimePlan, DenseBatchSpec, DenseColumn, DenseCompiledProgram, DenseOutputValue,
+};
+use axiom_rules_engine::lifetime_api::{
+    execute_lifetime_request, execute_lifetime_wire_request, parse_lifetime_artifact,
+    parse_lifetime_request, parse_lifetime_wire_request,
 };
 use axiom_rules_engine::model::{Period, PeriodKind};
 use axiom_rules_engine::rulespec::{MAX_FORMULA_DEPTH, lower_rulespec_str};
@@ -64,19 +69,14 @@ use serde_json::{Value, json};
 
 const MIB: usize = 1024 * 1024;
 
-/// The stack a formula at the bound is compiled and evaluated on: 1 MiB in a
-/// release build, where the deepest stage measured (dense, on a flat `and`
-/// chain) needed about 0.6 MiB. A debug build needed up to 5.8 MiB for the
-/// same formulas, so it gets 16 MiB.
+/// Stack for compiling and evaluating a formula at the bound.
 const AT_BOUND_STACK: usize = if cfg!(debug_assertions) {
     16 * MIB
 } else {
     MIB
 };
 
-/// The stack a formula past the bound is refused on. The parser descends to
-/// the bound before it refuses, which took about 0.3 MiB in a release build
-/// and 2.8 MiB in a debug build; a debug build gets a main thread's 8 MiB.
+/// Stack for refusing a formula past the bound.
 const REFUSAL_STACK: usize = if cfg!(debug_assertions) { 8 * MIB } else { MIB };
 
 /// Far past the bound: the issue's reproductions aborted at 5,000 levels.
@@ -433,10 +433,20 @@ fn assert_answers(
     assert_eq!(&value, expected, "{context}: fast");
     assert!(stayed_fast, "{context}: fast fell back to explain");
 
+    let dense = DenseCompiledProgram::from_artifact(artifact, Some("Household"))
+        .unwrap_or_else(|error| panic!("{context}: dense compile: {error}"));
+    assert_eq!(&dense_answer(&dense, inputs), expected, "{context}: dense");
+
+    let requested = DenseCompiledProgram::from_artifact_for_outputs(
+        artifact,
+        Some("Household"),
+        &["deep".into()],
+    )
+    .unwrap_or_else(|error| panic!("{context}: requested outputs: {error}"));
     assert_eq!(
-        &dense_answer(artifact, inputs),
+        &dense_answer(&requested, inputs),
         expected,
-        "{context}: dense"
+        "{context}: requested outputs"
     );
 }
 
@@ -456,9 +466,7 @@ fn answer(response: &ExecutionResponse) -> (Value, bool) {
 }
 
 /// Dense's answer to `deep` over a one-row batch.
-fn dense_answer(artifact: &CompiledProgramArtifact, inputs: &[(&str, Value)]) -> Value {
-    let dense = DenseCompiledProgram::from_artifact(artifact, Some("Household"))
-        .unwrap_or_else(|error| panic!("dense compile: {error}"));
+fn dense_answer(dense: &DenseCompiledProgram, inputs: &[(&str, Value)]) -> Value {
     let columns = inputs
         .iter()
         .map(|(name, value)| {
@@ -602,6 +610,69 @@ fn every_way_of_nesting_at_the_bound_reloads_and_answers_in_every_mode() {
         deepest > 2 * MAX_FORMULA_DEPTH && deepest <= MAX_JSON_DEPTH / 2 + 16,
         "the deepest artifact at the bound nests {deepest} levels of JSON; the loader reads {MAX_JSON_DEPTH}"
     );
+}
+
+/// Each formula has depth MAX_FORMULA_DEPTH. Exercise both sides of a
+/// reduction, the lifetime judgment walk, and reductions nested in the
+/// count of a top-N sum. With one observation every count is one.
+#[test]
+fn both_lifetime_request_versions_answer_at_the_formula_bound() {
+    const OUTPUT: &str = "us:policies/fixture/lifetime#deep";
+    let depth = MAX_FORMULA_DEPTH;
+    let sum = " + 1".repeat(depth - 2);
+    let total = (depth - 1).to_string();
+    for (dtype, formula, expected) in [
+        ("Money", format!("sum_over_periods(1{sum})"), total.as_str()),
+        ("Money", format!("sum_over_periods(1){sum}"), total.as_str()),
+        (
+            "Judgment",
+            format!("sum_over_periods(1) > 0{}", " and true".repeat(depth - 3)),
+            "holds",
+        ),
+        (
+            "Money",
+            format!(
+                "{}1{}",
+                "sum_top_n_over_periods(1, ".repeat(depth - 1),
+                ")".repeat(depth - 1)
+            ),
+            "1",
+        ),
+    ] {
+        on_stack(AT_BOUND_STACK, || {
+            let mut program = lower_rulespec_str(&rulespec(dtype, &formula)).expect("lower");
+            program.derived[0].id = Some(OUTPUT.into());
+            let artifact = CompiledProgramArtifact::compile(program).expect("compile");
+            CalculationLifetimePlan::from_artifact(&artifact, "Household", Period::month(2026, 2))
+                .expect("prepare a whole-entity calculation plan");
+            let mut request = json!({
+                "schema": "axiom-rules-engine/lifetime-request/v1",
+                "entity": "Household",
+                "periods": [period()],
+                "batches": [{"row_count": 1, "entity_ids": ["h1"], "inputs": {}}],
+                "outputs": [OUTPUT],
+                "output_period": period(),
+            });
+            for version in [1, 2] {
+                if version == 2 {
+                    request["schema"] = json!("axiom-rules-engine/lifetime-request/v2");
+                    request["calculation_period"] = json!({
+                        "period_kind": "month", "start": "2026-02-01", "end": "2026-02-28"
+                    });
+                    request["output_period"] = request["calculation_period"].clone();
+                }
+                let wire = parse_lifetime_wire_request(&request.to_string()).expect("request");
+                let response = execute_lifetime_wire_request(artifact.clone(), wire)
+                    .unwrap_or_else(|error| panic!("lifetime v{version}: {formula}: {error}"));
+                let response = serde_json::to_value(response).expect("response serializes");
+                assert_eq!(
+                    response["outputs"][OUTPUT]["column"]["values"],
+                    json!([expected]),
+                    "lifetime v{version}: {formula}"
+                );
+            }
+        });
+    }
 }
 
 /// The formulas reported in #236, at the sizes that first failed to load: a
@@ -757,8 +828,135 @@ fn json_nested_past_the_loaders_bound_is_an_error() {
                 .expect_err("a request nested past the bound is refused")
                 .to_string();
             assert!(error.contains(&message), "request: {error}");
+            let error = parse_lifetime_artifact(&nested)
+                .expect_err("the lifetime reader refuses it")
+                .to_string();
+            assert!(error.contains(&message), "lifetime artifact: {error}");
         }
     });
+}
+
+#[test]
+fn lifetime_artifacts_keep_duplicate_key_checks_beyond_128_levels() {
+    on_stack(AT_BOUND_STACK, || {
+        let sum = vec!["1"; MAX_FORMULA_DEPTH].join(" + ");
+        let artifact = CompiledProgramArtifact::from_rulespec_str(&rulespec("Integer", &sum))
+            .expect("sum at the formula bound compiles");
+        let written = serde_json::to_string(&artifact).expect("artifact serializes");
+        assert!(serde_json::from_str::<Value>(&written).is_err());
+        let loaded = parse_lifetime_artifact(&written).expect("lifetime artifact reloads");
+        assert_eq!(serde_json::to_string(&loaded).unwrap(), written);
+
+        let over_limit = written.replacen(
+            '{',
+            &format!(
+                r#"{{"extra":{}{},"#,
+                "[".repeat(MAX_JSON_DEPTH),
+                "]".repeat(MAX_JSON_DEPTH)
+            ),
+            1,
+        );
+        let error =
+            parse_lifetime_artifact(&over_limit).expect_err("outer object exceeds the limit");
+        assert!(
+            error.to_string().contains(&format!(
+                "JSON nests more than {MAX_JSON_DEPTH} levels deep"
+            )),
+            "{error}"
+        );
+
+        // The leftmost literal in the sum is below all 127 additions.
+        let duplicate = written.replacen(r#""value":1}"#, r#""value":1,"value":1}"#, 1);
+        let error = parse_lifetime_artifact(&duplicate)
+            .expect_err("even identical duplicate keys must be refused");
+        assert!(
+            error.to_string().contains("duplicate JSON object key"),
+            "{error}"
+        );
+    });
+}
+
+#[test]
+fn lifetime_rust_entry_points_check_depth_before_serializing() {
+    on_stack(AT_BOUND_STACK, || {
+        let mut artifact = CompiledProgramArtifact::from_rulespec_str(&rulespec("Integer", "0"))
+            .expect("the base artifact compiles");
+        // Two JSON levels per addition. Serializing first would report the
+        // JSON limit instead of the expression limit on this Rust value.
+        let mut expr = ScalarExprSpec::Literal {
+            value: ScalarValueSpec::Integer { value: 0 },
+        };
+        for _ in 0..MAX_JSON_DEPTH / 2 {
+            expr = ScalarExprSpec::Add { items: vec![expr] };
+        }
+        artifact.program.derived[0].semantics = DerivedSemanticsSpec::Scalar { expr };
+        assert_expression_too_deep(
+            CalculationLifetimePlan::from_artifact(&artifact, "Household", model_period())
+                .expect_err("the calculation plan refuses it"),
+            "calculation plan",
+        );
+        let request = parse_lifetime_request(
+            &json!({
+                "schema": "axiom-rules-engine/lifetime-request/v1", "entity": "Household",
+                "periods": [period()], "output_period": period(), "outputs": ["deep"],
+                "batches": [{"row_count": 1, "entity_ids": ["h1"], "inputs": {}}],
+            })
+            .to_string(),
+        )
+        .expect("the request parses");
+        assert_expression_too_deep(
+            execute_lifetime_request(artifact, request).expect_err("lifetime execution refuses it"),
+            "lifetime execution",
+        );
+    });
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config {
+        cases: 32,
+        failure_persistence: None,
+        ..proptest::test_runner::Config::default()
+    })]
+
+    // A calendar conversion adds one expression level and an addition
+    // adds one too, although their JSON costs differ.
+    #[test]
+    fn lifetime_and_standard_loaders_agree_on_mixed_chains(
+        links in proptest::collection::vec(
+            proptest::prelude::any::<bool>(), MAX_EXPRESSION_DEPTH - 8..=MAX_EXPRESSION_DEPTH + 8
+        ),
+    ) {
+        on_stack(AT_BOUND_STACK, || {
+            let mut artifact = CompiledProgramArtifact::from_rulespec_str(&rulespec("Integer", "0"))
+                .expect("the base artifact compiles");
+            let mut expr = ScalarExprSpec::Literal {
+                value: ScalarValueSpec::Integer { value: 0 },
+            };
+            for &calendar in &links {
+                expr = if calendar {
+                    ScalarExprSpec::CalendarYearsToMonths { years: Box::new(expr) }
+                } else {
+                    ScalarExprSpec::Add { items: vec![expr] }
+                };
+            }
+            artifact.program.derived[0].semantics = DerivedSemanticsSpec::Scalar { expr };
+            let within_bound = links.len() < MAX_EXPRESSION_DEPTH;
+            if within_bound {
+                // Recompute the fast-mode blockers for the calendar conversions.
+                artifact = CompiledProgramArtifact::compile(artifact.program).expect("compile");
+            }
+            let written = serde_json::to_string(&artifact).expect("artifact serializes");
+            let standard = CompiledProgramArtifact::from_json_str(&written);
+            let lifetime = parse_lifetime_artifact(&written);
+            if within_bound {
+                standard.expect("the standard reader admits the chain");
+                lifetime.expect("the lifetime reader admits the chain");
+            } else {
+                assert_expression_too_deep(standard.unwrap_err(), "standard");
+                assert_expression_too_deep(lifetime.unwrap_err(), "lifetime");
+            }
+        });
+    }
 }
 
 /// A request's pins are the one other thing that deepens a tree: a pin wraps
@@ -863,6 +1061,7 @@ fn always() -> Value {
 enum Kind {
     Ceil,
     Floor,
+    CalendarYearsToMonths,
     Add,
     Max,
     Min,
@@ -892,9 +1091,10 @@ enum Kind {
     Exists,
 }
 
-const KINDS: [Kind; 26] = [
+const KINDS: [Kind; 27] = [
     Kind::Ceil,
     Kind::Floor,
+    Kind::CalendarYearsToMonths,
     Kind::Add,
     Kind::Max,
     Kind::Min,
@@ -980,6 +1180,15 @@ fn deep_program(kind: Kind, depth: usize) -> Value {
                 (json!({"kind": name, "value": inner}), d + 1)
             });
             ("scalar", "decimal", expr)
+        }
+        Kind::CalendarYearsToMonths => {
+            // Zero survives every multiplication by 12 without overflow.
+            let expr = scalar_chain(
+                depth,
+                int_lit(0),
+                &|inner| json!({"kind": "calendar_years_to_months", "years": inner}),
+            );
+            ("scalar", "integer", expr)
         }
         Kind::Add | Kind::Max | Kind::Min => {
             let name = match kind {
@@ -1099,10 +1308,9 @@ fn deep_program(kind: Kind, depth: usize) -> Value {
             );
             ("judgment", "judgment", expr)
         }
-        // One `exactly_one` over a deep operand, never a chain of them: the
-        // runtime program copies each operand once per operand, so nested
-        // `exactly_one` grows exponentially (issue 241). A chain 131 deep
-        // exhausted the machine's memory.
+        // Use one `exactly_one` around a deep operand. Chaining binary
+        // gates would double the inner expression at each step and reach
+        // the size limit before exercising the depth limit.
         Kind::ExactlyOne => {
             let never =
                 json!({"kind": "comparison", "left": int_lit(0), "op": "eq", "right": int_lit(1)});
@@ -1286,8 +1494,11 @@ fn every_kind_of_expression_at_the_expression_bound_runs_alike_in_every_mode() {
             let explain = run_program("explain", &program);
             let fast = run_program("fast", &program);
             assert_eq!(fast, explain, "{kind:?}: fast and explain disagree");
-            if let (Ok(dense), Ok(explain)) = (run_dense(&program), &explain) {
-                assert_eq!(&dense, explain, "{kind:?}: dense and explain disagree");
+            let dense = run_dense(&program);
+            if matches!(kind, Kind::CalendarYearsToMonths) {
+                assert_eq!(dense, explain, "dense must support calendar conversion");
+            } else if let (Ok(dense), Ok(explain)) = (&dense, &explain) {
+                assert_eq!(dense, explain, "{kind:?}: dense and explain disagree");
             }
             match (&explain, kind) {
                 (Ok(_), Kind::NoMatch | Kind::OverPeriods) => {

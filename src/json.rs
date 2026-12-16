@@ -25,10 +25,9 @@ use crate::formula::MAX_FORMULA_DEPTH;
 ///
 /// Four levels for each level a formula may nest. A formula at the bound
 /// compiles to an artifact nested about two levels of JSON per level, so this
-/// is about twice what `compile` can write. Measured in a release build,
-/// deserializing an artifact that holds a formula at the bound took under
-/// 0.2 MiB of stack, and loading it, which also checks its contract, 0.4 MiB
-/// (`tests/formula_depth.rs` loads them on a 1 MiB thread).
+/// leaves room for the surrounding artifact or request. In release builds,
+/// `tests/formula_depth.rs` loads artifacts with formulas at the bound on a
+/// 1 MiB thread.
 pub const MAX_JSON_DEPTH: usize = 4 * MAX_FORMULA_DEPTH;
 
 /// Deserialize `source` as serde_json does, but from JSON nested up to

@@ -23,9 +23,9 @@ use thiserror::Error;
 
 use crate::spec::{
     ComparisonOpSpec, DTypeSpec, DerivedSemanticsSpec, DerivedSpec, DerivedVersionSpec,
-    ExtremeSpec, IndexedParameterSpec, JudgmentExprSpec, OverPeriodsKindSpec, ParameterVersionSpec,
-    ProgramSpec, RelatedValueRefSpec, RelationSpec, ScalarExprSpec, ScalarValueSpec, TermSpec,
-    UnitKindSpec, UnitSpec,
+    ExpressionSize, ExtremeSpec, IndexedParameterSpec, JudgmentExprSpec, OverPeriodsKindSpec,
+    ParameterVersionSpec, ProgramSpec, RelatedValueRefSpec, RelationSpec, ScalarExprSpec,
+    ScalarValueSpec, TermSpec, UnitKindSpec, UnitSpec,
 };
 
 #[derive(Debug, Error)]
@@ -33,7 +33,8 @@ pub enum FormulaError {
     /// The lexer or parser rejected the source. `line` and `col` point into
     /// the source text given to the [`Lexer`]. RuleSpec lowering parses each
     /// rule's formula on its own, trimmed, before it parses the module it
-    /// generates, so a syntax error in a formula points into that formula
+    /// generates, then moves the position back by the whitespace it trimmed,
+    /// so a syntax error in a formula points into that formula as written
     /// (`docs/rulespec-format.md`, "Formula parse errors").
     #[error("formula parse error at line {line}, col {col}: {message}")]
     Parse {
@@ -587,17 +588,12 @@ const METADATA_FIELDS: &[&str] = &[
 /// The bound equals the depth at which the evaluators defer a rule reference
 /// in a release build ([`crate::depth`]). A chain of rules defers there, but
 /// a formula cannot defer inside itself, so the bound caps what one formula
-/// adds to a stack. Stack use is linear in depth. Measured in a release build
-/// over the ways of nesting in `tests/formula_depth.rs`, a formula at the
-/// bound took at most 0.4 MiB to parse, lower, compile and evaluate in
-/// explain and fast, and 0.6 MiB in dense, so every mode fits a 1 MiB thread.
-/// A debug build took up to 5.8 MiB.
+/// adds to a stack. In release builds, `tests/formula_depth.rs` checks that
+/// formulas at the bound compile, reload and evaluate in explain, fast and
+/// dense on a 1 MiB thread.
 ///
-/// The deepest formula in the RuleSpec corpora on 2026-10-10 needs 76 levels:
-/// a generated tariff rule whose `elif` chain branches on the country of
-/// origin. A formula that needs more than the bound splits into named rules:
-/// a reference to a rule is one level, however deep that rule is, and a chain
-/// of rules can be any length.
+/// A reference to a rule is one level, however deep that rule is. Split
+/// formulas that need more depth into named rules.
 pub const MAX_FORMULA_DEPTH: usize = 128;
 
 /// A parsed expression and its depth (see [`MAX_FORMULA_DEPTH`]).
@@ -1355,6 +1351,9 @@ pub fn lower_module(module: &Module) -> Result<ProgramSpec, FormulaError> {
         // New Israeli Shekel: ISO 4217 exponent 2 (100 agorot = 1
         // shekel); Israeli statutes state amounts in shekels.
         ("ILS", UnitKindSpec::Currency { minor_units: 2 }),
+        // New Taiwan Dollar: ISO 4217 exponent 2 (100 cents = 1 dollar);
+        // Taiwan statutes state amounts in whole 新臺幣 (NT$) dollars.
+        ("TWD", UnitKindSpec::Currency { minor_units: 2 }),
         ("count", UnitKindSpec::Count),
         ("person", UnitKindSpec::Count),
         ("ratio", UnitKindSpec::Ratio),
@@ -1611,11 +1610,12 @@ fn term_named(name: &str) -> Option<TermSpec> {
 
 /// Function names cannot also be used for relation atoms. `builtin_tests`
 /// keeps this list equal to the scalar and judgment call lowering below.
-const BUILTIN_FUNCTIONS: [&str; 23] = [
+const BUILTIN_FUNCTIONS: [&str; 24] = [
     "max",
     "min",
     "ceil",
     "floor",
+    "calendar_years_to_months",
     "days_between",
     "date_add_days",
     "date_add_months",
@@ -1950,48 +1950,54 @@ fn lit_bool_spec(b: bool) -> ScalarExprSpec {
     }
 }
 
-/// Counts what lowering a formula builds, counted as
-/// `ScalarExprSpec::runtime_size` counts it, without building anything, so a
-/// formula whose lowering would be huge is refused before it is built (see
-/// [`check_lowered_size`]). [`Self::scalar`] and [`Self::judgment`] return the
-/// size of the expression [`lower_to_scalar`] and [`lower_to_judgment`] build:
-/// a `match` subject counts once per arm it is copied into, and an
-/// `exactly_one` counts as what it expands to. The one thing lowering builds
-/// and does not keep, the subject of a `match` with only `_`, which it lowers
-/// to check and then drops, adds to [`Self::dropped`]. Every count saturates.
-/// The counts are exact for a formula that lowers. For one the lowering
-/// refuses they are not (a shape it refuses counts as nothing, the rest as
-/// if it lowered), so such a formula may be refused for its size before
-/// lowering reaches its error. It recurses as deep as the formula, which the
-/// parser bounds.
+/// Predict the expanded runtime size before lowering copies any subtrees.
+/// For successful lowerings, the retained size agrees with the spec walk.
+/// A wildcard-only `match` also lowers and drops its subject once. Track
+/// that work separately so copying the result never multiplies it.
+/// Invalid formulas can hit a size limit before their lowering error.
 struct LoweringSize<'a> {
     ctx: &'a LowerCtx,
-    dropped: u64,
+    dropped: ExpressionSize,
 }
 
 impl<'a> LoweringSize<'a> {
     fn new(ctx: &'a LowerCtx) -> Self {
-        Self { ctx, dropped: 0 }
+        Self {
+            ctx,
+            dropped: ExpressionSize::default(),
+        }
     }
 
-    /// The expression `e` lowers to in scalar position.
-    fn scalar(&mut self, e: &Expr) -> u64 {
-        let one_plus = |size: u64| 1u64.saturating_add(size);
+    // Builtins taking names keep those strings without a separate read node.
+    fn name(e: &Expr) -> ExpressionSize {
         match e {
-            Expr::LitInt(_) | Expr::LitFloat(_) | Expr::LitBool(_) | Expr::LitStr(_) => 1,
+            Expr::Var(name) => ExpressionSize::text(name),
+            _ => ExpressionSize::default(),
+        }
+    }
+
+    fn field(e: &Expr) -> ExpressionSize {
+        relation_field_access(e)
+            .map(|(relation, field)| ExpressionSize::text(relation) + ExpressionSize::text(field))
+            .unwrap_or_default()
+    }
+
+    fn scalar(&mut self, e: &Expr) -> ExpressionSize {
+        use ExpressionSize as Size;
+        let one = Size::nodes(1);
+        match e {
+            Expr::LitInt(_) | Expr::LitFloat(_) | Expr::LitBool(_) => one,
+            Expr::LitStr(text) => one + Size::text(text),
             Expr::Var(name) => match name.as_str() {
-                "period_start" | "period_end" => 1,
-                // A parameter reads its index-0 value: a lookup and its literal.
-                _ if self.ctx.scalars.contains(name) => 2,
-                _ => 1,
+                "period_start" | "period_end" => one,
+                // A parameter lookup includes the index-0 literal.
+                _ if self.ctx.scalars.contains(name) => Size::nodes(2) + Size::text(name),
+                _ => one + Size::text(name),
             },
-            Expr::Index { index, .. } => one_plus(self.scalar(index)),
-            Expr::BinOp { left, right, .. } => {
-                let left = self.scalar(left);
-                one_plus(left.saturating_add(self.scalar(right)))
-            }
+            Expr::Index { target, index } => one + Self::name(target) + self.scalar(index),
+            Expr::BinOp { left, right, .. } => one + self.scalar(left) + self.scalar(right),
             // `0 - operand`.
-            Expr::UnaryOp { operand, .. } => 2u64.saturating_add(self.scalar(operand)),
+            Expr::UnaryOp { operand, .. } => Size::nodes(2) + self.scalar(operand),
             // `min(relation.field)` or `max(relation.field)`: one aggregate
             // node, unless `relation` is a term, which makes it the scalar
             // extremum of one read through that term.
@@ -2001,13 +2007,14 @@ impl<'a> LoweringSize<'a> {
                     && relation_field_access(&args[0])
                         .is_some_and(|(relation, _)| self.ctx.term(relation).is_none()) =>
             {
-                1
+                one + Self::field(&args[0])
             }
             Expr::Call { func: name, args } => match name.as_str() {
                 "max"
                 | "min"
                 | "ceil"
                 | "floor"
+                | "calendar_years_to_months"
                 | "days_between"
                 | "date_add_days"
                 | "date_add_months"
@@ -2015,8 +2022,22 @@ impl<'a> LoweringSize<'a> {
                 | "sum_over_periods"
                 | "max_over_periods"
                 | "count_over_periods"
-                | "sum_top_n_over_periods" => one_plus(self.scalars(args)),
-                "len" | "sum" | "only" | "only_related" | "input_for_year" => 1,
+                | "sum_top_n_over_periods" => {
+                    one + args.iter().map(|arg| self.scalar(arg)).sum::<Size>()
+                }
+                "len" => {
+                    one + args
+                        .first()
+                        .map(|arg| match arg {
+                            Expr::FieldAccess { obj, .. } => Self::name(obj),
+                            _ => Self::name(arg),
+                        })
+                        .unwrap_or_default()
+                }
+                "sum" | "only" => one + args.first().map(Self::field).unwrap_or_default(),
+                "only_related" | "input_for_year" => {
+                    one + args.iter().map(Self::name).sum::<Size>()
+                }
                 // The related-entity count, sum, minimum or maximum, and its
                 // `where` clause: a rule that holds, or an input compared
                 // with `true`.
@@ -2025,27 +2046,20 @@ impl<'a> LoweringSize<'a> {
                         Expr::Var(name) => Some(name),
                         _ => None,
                     });
-                    if predicate.is_some_and(|name| self.ctx.derived.contains(name)) {
+                    let nodes = if predicate.is_some_and(|name| self.ctx.derived.contains(name)) {
                         2
                     } else {
                         4
-                    }
+                    };
+                    Size::nodes(nodes) + args.iter().map(Self::name).sum::<Size>()
                 }
-                _ => 0,
+                _ => Size::default(),
             },
             Expr::Cond {
                 condition,
                 then_expr,
                 else_expr,
-            } => {
-                let condition = self.judgment(condition);
-                let then_expr = self.scalar(then_expr);
-                one_plus(
-                    condition
-                        .saturating_add(then_expr)
-                        .saturating_add(self.scalar(else_expr)),
-                )
-            }
+            } => one + self.judgment(condition) + self.scalar(then_expr) + self.scalar(else_expr),
             // Each arm is an `if` comparing a copy of the subject with the
             // arm's pattern. After the last arm comes the wildcard's result
             // or, without one, the node holding one more copy of the subject
@@ -2059,36 +2073,28 @@ impl<'a> LoweringSize<'a> {
                 let subject = self.scalar(subject);
                 let fallback = match default {
                     Some(default) => self.scalar(default),
-                    None => cases.iter().fold(one_plus(subject), |total, (pattern, _)| {
-                        total.saturating_add(self.scalar(pattern))
+                    None => cases.iter().fold(one + subject, |total, (pattern, _)| {
+                        total + self.scalar(pattern)
                     }),
                 };
                 if cases.is_empty() {
-                    self.dropped = self.dropped.saturating_add(subject);
+                    self.dropped = self.dropped + subject;
                 }
                 cases.iter().fold(fallback, |total, (pattern, result)| {
-                    let pattern = self.scalar(pattern);
-                    total
-                        .saturating_add(2)
-                        .saturating_add(subject)
-                        .saturating_add(pattern)
-                        .saturating_add(self.scalar(result))
+                    total + Size::nodes(2) + subject + self.scalar(pattern) + self.scalar(result)
                 })
             }
-            // `t.name` in a predicate: a read through a term.
-            Expr::FieldAccess { .. } => u64::from(self.ctx.role_read(e).is_some()),
+            Expr::FieldAccess { .. } => self
+                .ctx
+                .role_read(e)
+                .map(|(_, name)| one + Size::text(name))
+                .unwrap_or_default(),
         }
     }
 
-    fn scalars(&mut self, items: &[Expr]) -> u64 {
-        items
-            .iter()
-            .fold(0u64, |total, item| total.saturating_add(self.scalar(item)))
-    }
-
-    /// The expression `e` lowers to in judgment position.
-    fn judgment(&mut self, e: &Expr) -> u64 {
-        let one_plus = |size: u64| 1u64.saturating_add(size);
+    fn judgment(&mut self, e: &Expr) -> ExpressionSize {
+        use ExpressionSize as Size;
+        let one = Size::nodes(1);
         let term = |e: &Expr| match e {
             Expr::Var(name) => self.ctx.term(name),
             _ => None,
@@ -2098,84 +2104,72 @@ impl<'a> LoweringSize<'a> {
         if let Expr::Call { func, args } = e
             && self.ctx.is_relation_call(func, args)
         {
-            return 1;
+            return Size::atom(func, args.len());
         }
         if let Expr::BinOp { op, left, right } = e
             && !matches!(op, BinOpKind::And | BinOpKind::Or)
             && (term(left).is_some() || term(right).is_some())
         {
-            return 1;
+            return one;
         }
         if let Some((_, name)) = self.ctx.role_read(e) {
             // The rule itself, or `input == true`.
-            return if self.ctx.derived.contains(name) {
+            return Size::nodes(if self.ctx.derived.contains(name) {
                 1
             } else {
                 3
-            };
+            }) + Size::text(name);
         }
         match e {
-            // `literal == true`.
-            Expr::LitBool(_) => 3,
-            // `parameter[0] == true`.
-            Expr::Var(name) if self.ctx.scalars.contains(name) => 4,
-            Expr::Var(name)
-                if self.ctx.derived.contains(name)
-                    || self.ctx.relation_predicates.contains(name) =>
-            {
-                1
-            }
-            // `input == true`.
-            Expr::Var(_) => 3,
-            Expr::BinOp { op, left, right } => match op {
-                BinOpKind::And | BinOpKind::Or => {
-                    let left = self.judgment(left);
-                    one_plus(left.saturating_add(self.judgment(right)))
-                }
-                _ => {
-                    let left = self.scalar(left);
-                    one_plus(left.saturating_add(self.scalar(right)))
-                }
-            },
-            Expr::UnaryOp { operand, .. } => one_plus(self.judgment(operand)),
-            // The body is counted with the generator's new variable in scope,
-            // as lowering lowers it: the one argument that is not yet a term.
-            Expr::Call { func, args } if func == "exists" && args.len() == 2 => {
-                let variable = match &args[0] {
-                    Expr::Call {
-                        args: generator, ..
-                    } => generator.iter().find_map(|arg| match arg {
-                        Expr::Var(name) if self.ctx.term(name).is_none() => Some(name.clone()),
-                        _ => None,
-                    }),
-                    _ => None,
+            Expr::LitBool(_) => Size::nodes(3),
+            Expr::Var(name) => {
+                let nodes = if self.ctx.scalars.contains(name) {
+                    4 // parameter[0] == true
+                } else if self.ctx.derived.contains(name)
+                    || self.ctx.relation_predicates.contains(name)
+                {
+                    1
+                } else {
+                    3 // input == true
                 };
-                let Some(variable) = variable else {
-                    return 0;
+                Size::nodes(nodes) + Size::text(name)
+            }
+            Expr::BinOp { op, left, right } => match op {
+                BinOpKind::And | BinOpKind::Or => one + self.judgment(left) + self.judgment(right),
+                _ => one + self.scalar(left) + self.scalar(right),
+            },
+            Expr::UnaryOp { operand, .. } => one + self.judgment(operand),
+            // Count the body with the generator's new variable in scope.
+            Expr::Call { func, args } if func == "exists" && args.len() == 2 => {
+                let Expr::Call {
+                    func: relation,
+                    args: generator,
+                } = &args[0]
+                else {
+                    return Size::default();
+                };
+                let Some(variable) = generator.iter().find_map(|arg| match arg {
+                    Expr::Var(name) if self.ctx.term(name).is_none() => Some(name.clone()),
+                    _ => None,
+                }) else {
+                    return Size::default();
                 };
                 self.ctx.variables.borrow_mut().push(variable);
                 let body = self.judgment(&args[1]);
                 self.ctx.variables.borrow_mut().pop();
-                one_plus(body)
+                Size::atom(relation, generator.len()) + body
             }
-            Expr::Call { func, args } if func == "exactly_one" => {
-                let operands = args
-                    .iter()
-                    .fold(0u64, |total, arg| total.saturating_add(self.judgment(arg)));
-                crate::spec::exactly_one_runtime_size(
-                    u64::try_from(args.len()).unwrap_or(u64::MAX),
-                    operands,
-                )
-            }
-            _ => 0,
+            Expr::Call { func, args } if func == "exactly_one" => args
+                .iter()
+                .map(|arg| self.judgment(arg))
+                .sum::<Size>()
+                .exactly_one(args.len()),
+            _ => Size::default(),
         }
     }
 }
 
-/// Refuse the formula of `name`, in judgment position or not, if lowering it
-/// would build more than [`crate::spec::MAX_FORMULA_SIZE`] runtime nodes,
-/// those it drops included. Checked before lowering, which would otherwise
-/// build them first.
+/// Check both retained and discarded expansions before copying operands.
 fn check_lowered_size(
     expr: &Expr,
     ctx: &LowerCtx,
@@ -2188,10 +2182,17 @@ fn check_lowered_size(
     } else {
         size.scalar(expr)
     };
-    if kept.saturating_add(size.dropped) > crate::spec::MAX_FORMULA_SIZE {
+    let total = kept + size.dropped;
+    if total.nodes > crate::spec::MAX_FORMULA_SIZE {
         return Err(FormulaError::lower(format!(
             "the formula of `{name}` expands to more than {} expression nodes; split it into named rules",
             crate::spec::MAX_FORMULA_SIZE
+        )));
+    }
+    if total.bytes > crate::spec::MAX_EXPRESSION_BYTES {
+        return Err(FormulaError::lower(format!(
+            "the formula of `{name}` expands to more than {} payload bytes; split it into named rules",
+            crate::spec::MAX_EXPRESSION_BYTES
         )));
     }
     Ok(())
@@ -2370,6 +2371,16 @@ fn lower_to_scalar(e: &Expr, ctx: &LowerCtx) -> Result<ScalarExprSpec, FormulaEr
                 }
                 ScalarExprSpec::Floor {
                     value: Box::new(lower_to_scalar(&args[0], ctx)?),
+                }
+            }
+            "calendar_years_to_months" => {
+                if args.len() != 1 {
+                    return Err(FormulaError::lower(
+                        "calendar_years_to_months takes 1 arg".to_string(),
+                    ));
+                }
+                ScalarExprSpec::CalendarYearsToMonths {
+                    years: Box::new(lower_to_scalar(&args[0], ctx)?),
                 }
             }
             "days_between" => {
@@ -2859,6 +2870,7 @@ fn promote_ints_to_decimal(expr: &mut ScalarExprSpec) {
         // Don't descend into:
         //   * Comparisons (operands compare by their own type)
         //   * ParameterLookup index (always Integer)
+        //   * CalendarYearsToMonths years (exact whole-year units)
         //   * CountRelated / SumRelated / ExtremeRelated / SingleRelated
         //     (aggregators)
         //   * Input / Derived / PeriodStart/End / DateAddDays / DaysBetween
@@ -3431,8 +3443,8 @@ mod depth_tests {
 
     use super::*;
 
-    /// Room for a debug build to parse to the bound; release needs far less
-    /// (`tests/formula_depth.rs` measures the release stack).
+    /// Room for a debug build to parse to the bound. The release stack
+    /// checks live in `tests/formula_depth.rs`.
     const STACK: usize = 16 * 1024 * 1024;
 
     fn on_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
@@ -4162,11 +4174,9 @@ mod depth_tests {
         }
     }
 
-    /// The nodes lowering `e` builds and drops, found without
-    /// `LoweringSize`: the subject of each `match` with only `_`, sized by
-    /// lowering it. Every subexpression of the formulas it is used on is
-    /// lowered once (their patterns are literals) and as an expression.
-    fn dropped_by_lowering(e: &Expr, ctx: &LowerCtx) -> u64 {
+    /// Independently size the subjects discarded by wildcard-only matches
+    /// in these fixtures by lowering each subject.
+    fn dropped_by_lowering(e: &Expr, ctx: &LowerCtx) -> ExpressionSize {
         let children: Vec<&Expr> = match e {
             Expr::LitInt(_)
             | Expr::LitFloat(_)
@@ -4200,21 +4210,16 @@ mod depth_tests {
             } if cases.is_empty() => lower_to_scalar(subject, ctx)
                 .expect("a dropped subject lowers")
                 .runtime_size(),
-            _ => 0,
+            _ => ExpressionSize::default(),
         };
         children
             .into_iter()
             .fold(own, |total, child| total + dropped_by_lowering(child, ctx))
     }
 
-    /// The pre-flight count is the lowered formula's runtime size, so the
-    /// size bound refuses exactly the formulas whose lowering would pass it,
-    /// and what it counts as dropped is what lowering drops. On generated
-    /// formulas, with `exactly_one`, `match` subjects that are themselves
-    /// `match`es and `match`es with only `_`, in contexts that make a name a
-    /// parameter, a rule or a relation predicate. The formulas come from
-    /// fixed seeds, and the largest lowers to under 100,000 nodes, so no
-    /// count, right or wrong, can make this test build a large tree.
+    /// Compare both counts with successful lowerings. Generated cases and
+    /// fixed examples cover different name bindings, nested matches, dropped
+    /// subjects and `exactly_one`. Fixture construction never uses the count.
     #[test]
     fn the_lowering_count_is_the_lowered_runtime_size() {
         let names = |set: &[&str]| {
@@ -4230,8 +4235,16 @@ mod depth_tests {
             (names(&["c"]), names(&["a"]), names(&["q"]), false),
             (names(&["c"]), names(&["q", "d"]), names(&["r"]), true),
         ];
-        // Every lowering rule at least once.
+        // Representative successful lowerings in different name-resolution contexts.
         let fixed = [
+            ("calendar_years_to_months(a + 1)", false),
+            ("calendar_years_to_months(max(a, 3)) > 0", true),
+            ("max(r.long_field) + len(r.long_field)", false),
+            ("match (match 'é': 'b' => 'a' _ => ''): _ => 1", false),
+            ("1.25", false),
+            ("match 'ñ': 'a' => 'b' 'é' => 'z'", false),
+            ("match 'discarded': _ => 'kept'", false),
+            ("exactly_one(x == 'é', y == 'abc')", true),
             ("t[a + 1]", false),
             ("period_start", false),
             ("count_where(r, b) + count_where(r, z)", false),
@@ -4374,8 +4387,8 @@ mod depth_tests {
                         "`{formula}` in context {context}: dropped"
                     );
                     checked += 1;
-                    largest = largest.max(size);
-                    dropping += usize::from(count.dropped > 0);
+                    largest = largest.max(size.nodes);
+                    dropping += usize::from(count.dropped.nodes > 0);
                     if index < fixed.len() {
                         fixed_lowered[index] = true;
                     }
@@ -4395,8 +4408,8 @@ mod depth_tests {
     /// subject counts toward the size bound: exactly, and before anything is
     /// built. `max` of `n` names is `n + 1` nodes, and the wildcard's `0` one.
     /// The review's formula, whose subject is forty `match`es each the subject
-    /// of the next, keeps one node and drops `10 × 2^40 − 9`; only counted
-    /// here, never lowered.
+    /// of the next with two concrete arms and a wildcard, would keep one
+    /// node and drop `10 × 2^40 − 9`. Only count it here.
     #[test]
     fn a_dropped_subject_counts_toward_the_size_bound() {
         let ctx = LowerCtx {
@@ -4415,7 +4428,10 @@ mod depth_tests {
         };
         let parsed = parse_at(&dropping_max_of(max - 2), MAX_FORMULA_DEPTH).expect("parses");
         let mut size = LoweringSize::new(&ctx);
-        assert_eq!((size.scalar(&parsed), size.dropped), (1, max - 1));
+        assert_eq!(
+            (size.scalar(&parsed).nodes, size.dropped.nodes),
+            (1, max - 1)
+        );
         assert!(check_lowered_size(&parsed, &ctx, false, "f").is_ok());
         let parsed = parse_at(&dropping_max_of(max - 1), MAX_FORMULA_DEPTH).expect("parses");
         assert!(check_lowered_size(&parsed, &ctx, false, "f").is_err());
@@ -4427,9 +4443,9 @@ mod depth_tests {
         let parsed =
             parse_at(&format!("match {subject}: _ => 0"), MAX_FORMULA_DEPTH).expect("parses");
         let mut size = LoweringSize::new(&ctx);
-        assert_eq!(size.scalar(&parsed), 1);
+        assert_eq!(size.scalar(&parsed).nodes, 1);
         // `S(k + 1) = 2 S(k) + 9` from `S(0) = 1`: two arms each copy it.
-        assert_eq!(size.dropped, 10 * (1 << 40) - 9);
+        assert_eq!(size.dropped.nodes, 10 * (1 << 40) - 9);
         assert_eq!(
             check_lowered_size(&parsed, &ctx, false, "f")
                 .expect_err("refused")
