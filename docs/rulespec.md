@@ -918,8 +918,8 @@ Judgment formulas accept `exactly_one(a, b, ...)` (two or more arguments,
 each any judgment-position expression: a fact reference, a comparison, a
 negation). It holds when exactly one argument holds. It serialises as a
 first-class `exactly_one` node in specs and compiled artifacts, so graph
-consumers see one n-input gate instead of the ~n² expansion. Conversion to the runtime program
-lowers the node to the flat Or-of-And-of-Nots expansion — branch *i*
+consumers see one n-input gate instead of the ~n² expansion. Conversion to
+the runtime program lowers the node to the flat Or-of-And-of-Nots expansion — branch *i*
 asserts argument *i* and negates the rest — so outcomes, short-circuit
 reads, and missing-input faults match hand-written expansions on every
 input. Trace text renders the flat lowering, which is shallower than the

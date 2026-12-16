@@ -592,8 +592,11 @@ const METADATA_FIELDS: &[&str] = &[
 /// formulas at the bound compile, reload and evaluate in explain, fast and
 /// dense on a 1 MiB thread.
 ///
-/// A reference to a rule is one level, however deep that rule is. Split
-/// formulas that need more depth into named rules.
+/// The deepest formula in the RuleSpec corpora on 2026-12-16 needs 76 levels:
+/// a generated tariff rule whose `elif` chain branches on the country of
+/// origin. A formula that needs more than the bound splits into named rules:
+/// a reference to a rule is one level, however deep that rule is, and a chain
+/// of rules can be any length.
 pub const MAX_FORMULA_DEPTH: usize = 128;
 
 /// A parsed expression and its depth (see [`MAX_FORMULA_DEPTH`]).
