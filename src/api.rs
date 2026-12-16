@@ -721,25 +721,36 @@ fn apply_pins(program: &mut ProgramSpec, pins: &[RulePin]) -> Result<(), ApiErro
         .enumerate()
         .map(|(index, pin)| (pin.rule.as_str(), index))
         .collect();
+    // A size refusal must precede all rewrites. For an unknown or judgment
+    // rule, keep the existing behavior of applying the valid prefix.
+    let mut pending = Vec::new();
+    let mut result = Ok(());
     for (index, pin) in pins.iter().enumerate() {
-        let rule = positions[pin.rule.as_str()]
-            .map(|position| &mut program.derived[position])
-            .ok_or_else(|| ApiError::UnknownPinnedRule {
+        let Some(position) = positions[pin.rule.as_str()] else {
+            result = Err(ApiError::UnknownPinnedRule {
                 rule: pin.rule.clone(),
-            })?;
+            });
+            break;
+        };
+        let rule = &program.derived[position];
         let judgment = matches!(rule.semantics, DerivedSemanticsSpec::Judgment { .. })
             || rule
                 .versions
                 .iter()
                 .any(|version| matches!(version.semantics, DerivedSemanticsSpec::Judgment { .. }));
         if judgment {
-            return Err(ApiError::JudgmentRuleNotPinnable {
+            result = Err(ApiError::JudgmentRuleNotPinnable {
                 rule: pin.rule.clone(),
             });
+            break;
         }
-        if last_pin[pin.rule.as_str()] != index {
-            continue;
+        if last_pin[pin.rule.as_str()] == index {
+            rule.check_pin(&pin.value)?;
+            pending.push((position, pin));
         }
+    }
+    for (position, pin) in pending {
+        let rule = &mut program.derived[position];
         let pin_expr = |original: ScalarExprSpec| DerivedSemanticsSpec::Scalar {
             expr: ScalarExprSpec::If {
                 condition: Box::new(JudgmentExprSpec::Comparison {
@@ -766,7 +777,7 @@ fn apply_pins(program: &mut ProgramSpec, pins: &[RulePin]) -> Result<(), ApiErro
             }
         }
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]

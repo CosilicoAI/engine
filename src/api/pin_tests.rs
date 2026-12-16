@@ -415,3 +415,37 @@ fn a_pin_adds_pin_nodes_to_a_rule() {
         );
     }
 }
+
+proptest! {
+    #![proptest_config(Config { cases: 8, failure_persistence: None, ..Config::default() })]
+
+    #[test]
+    fn refused_text_pin_leaves_every_version_unchanged(versions in 3usize..9, excess in 1usize..32) {
+        let empty = DerivedSemanticsSpec::Scalar { expr: integer(0) };
+        let mut dated = vec![empty.clone(); versions];
+        dated[versions - 1] = DerivedSemanticsSpec::Scalar {
+            expr: ScalarExprSpec::Input { name: "x".repeat(excess) },
+        };
+        let mut program = ProgramSpec {
+            derived: vec![scalar("a", 1), rule("b", empty, dated)],
+            ..ProgramSpec::default()
+        };
+        let before = serde_json::to_value(&program).unwrap();
+        let large = RulePin {
+            rule: "b".to_string(),
+            value: ScalarValueSpec::Text {
+                value: "é".repeat(crate::spec::MAX_EXPRESSION_BYTES as usize / 2),
+            },
+        };
+        let pins = [pin("a", 3), large];
+        let result = apply_pins(&mut program, &pins);
+        prop_assert!(serde_json::to_value(&program).unwrap() == before);
+        let error = result.unwrap_err().to_string();
+        prop_assert!(error.contains("derived rule `b`") && error.contains("payload bytes"));
+
+        // The same text pin costs nothing if a later pin supersedes it.
+        let [_, large] = pins;
+        apply_pins(&mut program, &[large, pin("b", 7)]).unwrap();
+        program.check_expressions().unwrap();
+    }
+}

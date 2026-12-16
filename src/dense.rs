@@ -1012,7 +1012,7 @@ struct CompiledDerived {
     name: String,
     /// How explain names the rule when an error leaves it: its id when it has
     /// one, else its name.
-    label: String,
+    label: Arc<str>,
     semantics: CompiledSemantics,
     /// Opt-in output rounding, copied from the model `Derived` at compile time.
     /// Applied to the whole evaluated column before it is cached, so dependents
@@ -1249,10 +1249,9 @@ pub struct DenseCompiledProgram {
 #[derive(Clone, Debug)]
 struct InlineBody<E> {
     body: E,
-    /// How many compiled nodes read this body. The executors cache the column
-    /// of a body read by more than one node, so a row is computed once however
-    /// many paths reach it; a body read by one node is evaluated in place, as
-    /// the inlined copy was.
+    /// How many reads this body has, including a shared fallback use.
+    /// The executors cache a body read more than once so each row is
+    /// computed once however many paths reach it.
     references: usize,
     /// The inlining levels compiling the body took (see [`MAX_INLINE_DEPTH`]),
     /// its own and those of every body it reads. A read from deeper in an
@@ -2354,6 +2353,8 @@ struct DenseCompiler<'a> {
     /// expressions inline a related entity's rules, so a `match` in one names
     /// the innermost rule here, as explain does.
     related_rules: Vec<String>,
+    /// One label shared by all fallbacks and compiled copies of a rule.
+    rule_labels: HashSet<Arc<str>>,
     /// The derived relation whose own predicate is being compiled, if any.
     /// Explain evaluates a `relation_member` there with the candidate tuple in
     /// scope, and selects a referenced rule's record by its declared entity,
@@ -2443,6 +2444,7 @@ impl<'a> DenseCompiler<'a> {
             derived_index: HashMap::new(),
             visiting: HashSet::new(),
             related_rules: Vec::new(),
+            rule_labels: HashSet::new(),
             membership_scope: None,
             candidate_membership: HashMap::new(),
             candidate_ancestry: None,
@@ -2460,8 +2462,6 @@ impl<'a> DenseCompiler<'a> {
         })
     }
 
-    /// How explain names `rule` when an error leaves it: by its id when it has
-    /// one. An empty `rule` (a derived relation's predicate) stays empty.
     /// Compile one level of an expression inlined into a relation
     /// aggregation, declining past [`MAX_INLINE_DEPTH`].
     fn inlined<T>(
@@ -2478,12 +2478,24 @@ impl<'a> DenseCompiler<'a> {
         compiled
     }
 
-    fn rule_label(&self, rule: &str) -> String {
-        self.program
+    /// Use the innermost rule for a related expression. A relation's own
+    /// predicate has an empty name until a rule evaluates it.
+    fn rule_label(&mut self, rule: Option<&str>) -> Arc<str> {
+        let rule = rule
+            .or_else(|| self.related_rules.last().map(String::as_str))
+            .unwrap_or_default();
+        let label = self
+            .program
             .derived
             .get(rule)
-            .and_then(|derived| derived.id.clone())
-            .unwrap_or_else(|| rule.to_string())
+            .and_then(|derived| derived.id.as_deref())
+            .unwrap_or(rule);
+        if let Some(shared) = self.rule_labels.get(label) {
+            return Arc::clone(shared);
+        }
+        let shared = Arc::<str>::from(label);
+        self.rule_labels.insert(Arc::clone(&shared));
+        shared
     }
 
     /// The refusal of `derived`'s direct read of `dependency`, a rule of
@@ -2534,13 +2546,13 @@ impl<'a> DenseCompiler<'a> {
     }
 
     fn match_labels(
-        &self,
-        rule: &str,
+        &mut self,
+        rule: Option<&str>,
         subject: &ScalarExpr,
         patterns: &[ScalarExpr],
     ) -> MatchLabels {
         MatchLabels {
-            rule: Arc::from(self.rule_label(rule)),
+            rule: self.rule_label(rule),
             subject: Arc::from(crate::engine::describe_match_operand(subject)),
             patterns: Arc::from(
                 patterns
@@ -2550,10 +2562,6 @@ impl<'a> DenseCompiler<'a> {
                     .join(", "),
             ),
         }
-    }
-
-    fn related_rule(&self) -> String {
-        self.related_rules.last().cloned().unwrap_or_default()
     }
 
     fn finish(mut self) -> DenseCompiledProgram {
@@ -2725,9 +2733,10 @@ impl<'a> DenseCompiler<'a> {
         self.visiting.remove(name);
 
         let index = self.derived.len();
+        let label = self.rule_label(Some(name));
         self.derived.push(CompiledDerived {
             name: derived.name.clone(),
-            label: self.rule_label(name),
+            label,
             semantics: compiled_semantics,
             rounding: derived.rounding,
             effective_from,
@@ -2776,6 +2785,20 @@ impl<'a> DenseCompiler<'a> {
     fn read_inline(&mut self, table: InlineTable, index: usize) {
         *self.inline_references(table, index) += 1;
         self.inline_reads.push((table, index));
+    }
+
+    /// The last arm also supplies the fallback's column type. Preserve
+    /// the cache decision made when we compiled a second copy, but
+    /// only record a read while it can still change that decision. Nested
+    /// fallbacks then add at most one extra record per body. Use the normal
+    /// log so a deferred task takes the extra read back too.
+    fn record_fallback_reads(&mut self, start: usize) {
+        for position in start..self.inline_reads.len() {
+            let (table, index) = self.inline_reads[position];
+            if *self.inline_references(table, index) < 2 {
+                self.read_inline(table, index);
+            }
+        }
     }
 
     /// The index of `rule`'s body at `site`, compiling it with `compile` on
@@ -3161,11 +3184,18 @@ impl<'a> DenseCompiler<'a> {
                 else_expr,
             } => Ok(CompiledScalarExpr::If {
                 condition: Box::new(self.compile_judgment_expr(derived_name, condition)?),
-                then_expr: Box::new(self.compile_scalar_expr(derived_name, then_expr)?),
+                then_expr: {
+                    let reads = self.inline_reads.len();
+                    let arm = Box::new(self.compile_scalar_expr(derived_name, then_expr)?);
+                    if matches!(else_expr.as_ref(), ScalarExpr::NoMatch { .. }) {
+                        self.record_fallback_reads(reads);
+                    }
+                    arm
+                },
                 else_expr: Box::new(match else_expr.as_ref() {
                     ScalarExpr::NoMatch { subject, patterns } => Else::NoMatch {
                         subject: self.compile_scalar_expr(derived_name, subject)?,
-                        labels: self.match_labels(derived_name, subject, patterns),
+                        labels: self.match_labels(Some(derived_name), subject, patterns),
                     },
                     else_expr => Else::Expr(self.compile_scalar_expr(derived_name, else_expr)?),
                 }),
@@ -3560,11 +3590,18 @@ impl<'a> DenseCompiler<'a> {
                 else_expr,
             } => Ok(CompiledRelatedScalarExpr::If {
                 condition: Box::new(self.compile_related_predicate(relation_index, condition)?),
-                then_expr: Box::new(self.compile_related_scalar(relation_index, then_expr)?),
+                then_expr: {
+                    let reads = self.inline_reads.len();
+                    let arm = Box::new(self.compile_related_scalar(relation_index, then_expr)?);
+                    if matches!(else_expr.as_ref(), ScalarExpr::NoMatch { .. }) {
+                        self.record_fallback_reads(reads);
+                    }
+                    arm
+                },
                 else_expr: Box::new(match else_expr.as_ref() {
                     ScalarExpr::NoMatch { subject, patterns } => Else::NoMatch {
                         subject: self.compile_related_scalar(relation_index, subject)?,
-                        labels: self.match_labels(&self.related_rule(), subject, patterns),
+                        labels: self.match_labels(None, subject, patterns),
                     },
                     else_expr => {
                         Else::Expr(self.compile_related_scalar(relation_index, else_expr)?)
@@ -3754,15 +3791,22 @@ impl<'a> DenseCompiler<'a> {
                     entity,
                     condition,
                 )?),
-                then_expr: Box::new(self.compile_current_scalar_expr(
-                    derived_name,
-                    entity,
-                    then_expr,
-                )?),
+                then_expr: {
+                    let reads = self.inline_reads.len();
+                    let arm = Box::new(self.compile_current_scalar_expr(
+                        derived_name,
+                        entity,
+                        then_expr,
+                    )?);
+                    if matches!(else_expr.as_ref(), ScalarExpr::NoMatch { .. }) {
+                        self.record_fallback_reads(reads);
+                    }
+                    arm
+                },
                 else_expr: Box::new(match else_expr.as_ref() {
                     ScalarExpr::NoMatch { subject, patterns } => Else::NoMatch {
                         subject: self.compile_current_scalar_expr(derived_name, entity, subject)?,
-                        labels: self.match_labels(derived_name, subject, patterns),
+                        labels: self.match_labels(Some(derived_name), subject, patterns),
                     },
                     else_expr => Else::Expr(self.compile_current_scalar_expr(
                         derived_name,
@@ -7955,6 +7999,38 @@ fn compare_dense<N: DenseNum>(
 #[cfg(test)]
 mod quoted_failure_tests {
     use super::*;
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config { failure_persistence: None, ..Default::default() })]
+
+        #[test]
+        fn fallbacks_share_their_rules_label(bytes in 1usize..=1024, copies in 2usize..10) {
+            let name = "x".repeat(bytes);
+            let program = Program::default();
+            let mut compiler = DenseCompiler::new(&program, "Household".into()).unwrap();
+            let zero = ScalarExpr::Literal(ScalarValue::Integer(0));
+            let expr = ScalarExpr::If {
+                condition: Box::new(JudgmentExpr::Comparison {
+                    left: zero.clone(), op: ComparisonOp::Eq, right: zero.clone(),
+                }),
+                then_expr: Box::new(zero.clone()),
+                else_expr: Box::new(ScalarExpr::NoMatch {
+                    subject: Box::new(zero.clone()), patterns: vec![zero],
+                }),
+            };
+            let mut label = || {
+                let Ok(CompiledScalarExpr::If { else_expr, .. }) =
+                    compiler.compile_scalar_expr(&name, &expr) else { panic!("expected if") };
+                let Else::NoMatch { labels, .. } = *else_expr else { panic!("expected fallback") };
+                labels.rule
+            };
+            let first = label();
+            proptest::prop_assert_eq!(first.as_ref(), name.as_str());
+            for _ in 1..copies {
+                proptest::prop_assert!(Arc::ptr_eq(&first, &label()));
+            }
+        }
+    }
 
     /// The value the error recorded for `row` quotes, rendered.
     fn reported_value(errors: &RowErrors, row: usize) -> String {

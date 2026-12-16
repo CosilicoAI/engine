@@ -8,6 +8,7 @@
 //! it for programs using that construct without changing published artifacts.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -409,7 +410,7 @@ pub(crate) fn derive_from_model(
     rule_names.sort();
     for name in &rule_names {
         let derived = &program.derived[*name];
-        let flow = Flow::Rule(derived.name.clone());
+        let flow = Flow::Rule(Arc::from(derived.name.as_str()));
         for semantics in std::iter::once(&derived.semantics)
             .chain(derived.versions.iter().map(|version| &version.semantics))
         {
@@ -487,7 +488,7 @@ pub(crate) fn derive_from_model(
     let kinds = rule_kinds(program, &collector.references);
     let flow_kinds = |flow: &Flow| -> BTreeSet<String> {
         match flow {
-            Flow::Rule(rule) => kinds.get(rule).cloned().unwrap_or_default(),
+            Flow::Rule(rule) => kinds.get(rule.as_ref()).cloned().unwrap_or_default(),
             Flow::Kind(kind) => kind.iter().cloned().collect(),
         }
     };
@@ -670,8 +671,17 @@ fn slot_elections<'a>(
 /// (`None` when the relation declares no kinds, so nothing evaluates it).
 #[derive(Clone, Debug)]
 enum Flow {
-    Rule(String),
+    Rule(Arc<str>),
     Kind(Option<String>),
+}
+
+#[test]
+fn cloned_flows_share_the_rule_name() {
+    let flow = Flow::Rule("owner".into());
+    let (Flow::Rule(name), Flow::Rule(copy)) = (&flow, flow.clone()) else {
+        unreachable!()
+    };
+    assert_eq!(name.as_ptr(), copy.as_ptr());
 }
 
 /// Inside a derived relation's predicate, a referenced rule runs on the
@@ -1131,7 +1141,7 @@ fn rule_kinds(
         let mut changed = false;
         for (rule, flow) in references {
             let added = match flow {
-                Flow::Rule(from) => kinds.get(from).cloned().unwrap_or_default(),
+                Flow::Rule(from) => kinds.get(from.as_ref()).cloned().unwrap_or_default(),
                 Flow::Kind(kind) => kind.iter().cloned().collect(),
             };
             if let Some(target) = kinds.get_mut(rule) {

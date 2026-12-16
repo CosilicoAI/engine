@@ -16,7 +16,7 @@ use crate::spec::{
     DerivedSemanticsSpec, IndexedParameterSpec, InputDeclarationSpec, InputElection,
     JudgmentExprSpec, ParameterVersionSpec, ProgramSpec, RelatedValueRefSpec,
     RelationDerivationSpec, RelationPathStepSpec, RelationSpec, ScalarExprSpec, ScalarValueSpec,
-    UnitSpec,
+    UnitSpec, check_input_slot, check_name,
 };
 
 /// The only content roots admitted directly below a jurisdiction directory.
@@ -36,6 +36,8 @@ pub const RULESPEC_ATOMIC_ROOTS: [&str; 4] = ["legislation", "policies", "regula
 
 #[derive(Debug, Error)]
 pub enum RuleSpecError {
+    #[error(transparent)]
+    Spec(#[from] crate::spec::SpecError),
     #[error("invalid selected-year input: {0}")]
     SelectedYearInput(String),
     #[error(
@@ -718,11 +720,22 @@ pub struct ModuleMetadata {
 }
 
 impl ModuleMetadata {
+    pub(crate) fn check_names(&self) -> Result<(), crate::spec::SpecError> {
+        for interpretation in &self.interpretations {
+            check_name("interpretation id", &interpretation.id)?;
+            for alternative in &interpretation.alternatives {
+                check_name("alternative id", &alternative.id)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Validate the shape of declared metadata. `path` names the module for
     /// error reporting: the file path for filesystem loads, the canonical
     /// target for source-backed loads, or the module id / `<memory>` for
     /// in-memory strings.
     pub(crate) fn validate(&self, path: &str) -> Result<(), RuleSpecError> {
+        self.check_names()?;
         if let Some(verification) = self.source_verification.as_ref()
             && !is_canonical_corpus_citation_path(&verification.corpus_citation_path)
         {
@@ -1567,15 +1580,11 @@ fn is_canonical_corpus_jurisdiction(value: &str) -> bool {
 /// `(origin, slot, election)`: an election some module declares.
 type DeclaredElection<'a> = (Option<&'a str>, String, InputElection);
 
-/// The elections one module's `inputs:` block declares. The block is a list of entries with `name`, or
-/// a mapping from name to entry. Every key but `election` stays inert and
-/// unvalidated: a block with no `election` anywhere yields nothing, whatever
-/// its shape.
-fn declared_elections<'a>(
-    origin: Option<&'a str>,
+/// Both the list and mapping forms of an inputs block.
+fn input_entries(
     block: &serde_yaml::Value,
-) -> Result<Vec<DeclaredElection<'a>>, RuleSpecError> {
-    let entries: Vec<(Option<&serde_yaml::Value>, &serde_yaml::Value)> = match block {
+) -> Vec<(Option<&serde_yaml::Value>, &serde_yaml::Value)> {
+    match block {
         serde_yaml::Value::Sequence(items) => {
             items.iter().map(|item| (item.get("name"), item)).collect()
         }
@@ -1583,10 +1592,17 @@ fn declared_elections<'a>(
             .iter()
             .map(|(name, entry)| (Some(name), entry))
             .collect(),
-        _ => return Ok(Vec::new()),
-    };
+        _ => Vec::new(),
+    }
+}
+
+/// The elections one module's `inputs:` block declares.
+fn declared_elections<'a>(
+    origin: Option<&'a str>,
+    block: &serde_yaml::Value,
+) -> Result<Vec<DeclaredElection<'a>>, RuleSpecError> {
     let mut elections = Vec::new();
-    for (index, (name, entry)) in entries.into_iter().enumerate() {
+    for (index, (name, entry)) in input_entries(block).into_iter().enumerate() {
         let Some(election) = entry.get("election") else {
             continue;
         };
@@ -2918,10 +2934,89 @@ impl RulesDocument {
         Ok(())
     }
 
+    // Check the merged declarations before lowering or substituting names.
+    fn check_names(&self) -> Result<(), RuleSpecError> {
+        if let Some(module) = &self.module {
+            module.check_names()?;
+        }
+        for unit in &self.units {
+            check_name("unit", &unit.name)?;
+        }
+        for rule in &self.rules {
+            let (kind, id_kind) = match rule.kind {
+                Some(RuleKind::Parameter) => ("parameter", "parameter id"),
+                Some(
+                    RuleKind::DataRelation | RuleKind::DerivedRelation | RuleKind::SourceRelation,
+                ) => ("relation", "relation id"),
+                _ => ("rule", "rule id"),
+            };
+            check_name(kind, &rule.name)?;
+            if matches!(
+                rule.kind,
+                Some(RuleKind::DataRelation | RuleKind::DerivedRelation)
+            ) {
+                check_name(id_kind, &rule.canonical_relation_id())?;
+            } else if let Some(id) = rule.canonical_rule_id() {
+                check_name(id_kind, &id)?;
+            }
+            check_name("entity", rule.entity.as_deref().unwrap_or_default())?;
+            check_name("unit", rule.unit.as_deref().unwrap_or_default())?;
+            if let Some(slot) = &rule.indexed_by {
+                check_input_slot(rule.origin_target.as_deref(), slot)?;
+            }
+            if let Some(data) = &rule.data_relation {
+                for entity in &data.arguments {
+                    check_name("entity", entity)?;
+                }
+            }
+            if let Some(d) = &rule.derived_relation {
+                check_name(
+                    "source relation",
+                    d.source_relation.as_deref().unwrap_or_default(),
+                )?;
+                for step in d.source_path.iter().flatten() {
+                    check_name("source relation", &step.relation)?;
+                }
+                check_name(
+                    "relation alias",
+                    d.member_relation.as_deref().unwrap_or_default(),
+                )?;
+                for entity in d.entity.iter().chain(&d.slot_entities) {
+                    check_name("entity", entity)?;
+                }
+            }
+        }
+        for (origin, block) in std::iter::once((&self.input_origin, &self.inputs)).chain(
+            self.imported_input_declarations
+                .iter()
+                .map(|(origin, block)| (origin, block)),
+        ) {
+            for (name, entry) in input_entries(block) {
+                if let Some(slot) = name.and_then(serde_yaml::Value::as_str) {
+                    check_input_slot(origin.as_deref(), slot)?;
+                }
+                for field in ["entity", "unit"] {
+                    if let Some(value) = entry.get(field).and_then(serde_yaml::Value::as_str) {
+                        check_name(field, value)?;
+                    }
+                }
+                if let Some(actor) = entry
+                    .get("election")
+                    .and_then(|e| e.get("actor"))
+                    .and_then(serde_yaml::Value::as_str)
+                {
+                    check_name("entity", actor)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn to_program_spec_with_options(
         &self,
         options: RuleSpecLoweringOptions,
     ) -> Result<RuleSpecLoweringOutcome, RuleSpecError> {
+        self.check_names()?;
         let mut diagnostics = self.compatibility_diagnostics()?;
         if !self.relations.is_empty() {
             return Err(RuleSpecError::TopLevelRelationsUnsupported);
@@ -3063,6 +3158,8 @@ impl RulesDocument {
         append_missing_units(&mut program, &self.units);
         apply_source_relation_sets(&mut program, &self.rules)?;
         rewrite_filtered_entity_member_aliases(&mut program);
+        // Resolved names can be longer than the spellings counted in the formula.
+        program.check_expressions()?;
         let defaulted_slots = self
             .rules
             .iter()

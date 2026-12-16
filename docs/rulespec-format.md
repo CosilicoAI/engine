@@ -633,6 +633,12 @@ reports its kind, not its date.
 
 ## Nesting depth and size
 
+A declared name or id takes at most 1,024 UTF-8 bytes (`spec::MAX_NAME_BYTES`).
+This includes rule, relation, parameter, unit, entity and input names,
+relation aliases and input slots. A name that includes a module path must
+fit as a whole. The error gives the kind of declaration and up to the first
+64 bytes of the name, ending on a whole character.
+
 A formula nests at most 128 levels (`rulespec::MAX_FORMULA_DEPTH`). A deeper
 one does not compile: `formula nests more than 128 levels deep; split it into
 named rules`. The bound covers a `derived_relation` predicate too.
@@ -687,13 +693,17 @@ operands counts `n` copies of each operand. Both limits include all copies.
 RuleSpec allows 99,995 nodes per formula (`spec::MAX_FORMULA_SIZE`).
 That leaves five nodes for a request pin, which wraps the original in
 `if 0 == 0 then <literal> else <original>`. The pinned value must still
-fit the byte limit. Programs supplied directly or through JSON use the
-full node allowance, including any pin.
+fit the byte limit together with the original expression. The engine checks
+the last pin for each rule against the rule and every dated version before
+copying the value. Programs supplied directly or through JSON use the full
+node allowance, including any pin.
 
-An error names the rule or relation and the limit exceeded. For example,
-a formula over the byte limit reports
-``the formula of `name` expands to more than 6400000 payload bytes; split it into named rules``.
-A dated version's error names its owning rule.
+The error names the rule or relation and gives the expanded size and limit.
+A dated version's error names its owning rule. For example, `exactly_one`
+on 159 Boolean inputs gives
+``the formula of `name` expands to 101,125 nodes; the limit is 99,995; split it into named rules``.
+The byte error gives the number of payload bytes and the limit of 6,400,000.
+When the counter reaches its largest value, the error says `at least`.
 
 Dense execution uses the last arm of a `match` without a wildcard to
 determine the fallback column type. It compiles that arm once for both

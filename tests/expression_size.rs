@@ -199,22 +199,80 @@ fn rulespec(dtype: &str, formula: &str) -> String {
 fn assert_too_large(error: impl std::fmt::Display, context: &str) {
     let message = error.to_string();
     assert!(
-        message.contains(&format!(
-            "expands to more than {MAX_EXPRESSION_SIZE} expression nodes"
-        )),
+        message
+            .contains("expands to at least 18,446,744,073,709,551,615 nodes; the limit is 100,000"),
         "{context}: expected the size error, got: {message}"
     );
 }
 
 /// Require the error from formula lowering, before conversion sees the tree.
-fn assert_refused_by_lowering(error: impl std::fmt::Display) {
+fn assert_refused_by_lowering(nodes: &str, error: impl std::fmt::Display) {
     let message = error.to_string();
     assert!(
         message.contains(&format!(
-            "the formula of `deep` expands to more than {MAX_FORMULA_SIZE} expression nodes"
+            "the formula of `deep` expands to {nodes} nodes; the limit is 99,995; split it into named rules"
         )),
         "expected the lowering to refuse it, got: {message}"
     );
+}
+
+#[test]
+fn json_bounds_declared_names_and_inferred_input_slots() {
+    for bytes in [1024, 1025] {
+        for kind in ["relation", "rule", "input", "input slot", "input id"] {
+            let name = "x".repeat(bytes);
+            let mut program = json!({
+                "derived": [{"name":"d", "entity":"Household", "dtype":"integer",
+                    "semantics":"scalar", "expr":{"kind":"input", "name":"x"}}],
+            });
+            match kind {
+                "relation" => program["relations"] = json!([{"name":name, "arity":2}]),
+                "rule" => program["derived"][0]["name"] = json!(name),
+                "input" => {
+                    program["input_declarations"] = json!([{
+                        "input":name, "election":{"actor":"Person","provision":"us/statutes/1"}
+                    }])
+                }
+                "input id" => {
+                    program["derived"][0]["id"] = json!("us/statutes/example#d");
+                    let prefix = "us/statutes/example#input.";
+                    program["derived"][0]["expr"]["name"] = json!(&name[prefix.len()..]);
+                }
+                _ => program["derived"][0]["expr"]["name"] = json!(name),
+            }
+            let spec: ProgramSpec = serde_json::from_value(program).unwrap();
+            let result = spec.check_expressions();
+            if bytes == 1024 {
+                result.unwrap();
+            } else {
+                let message = result.unwrap_err().to_string();
+                assert!(
+                    message.contains(kind) && message.contains("1024"),
+                    "{message}"
+                );
+            }
+        }
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config { failure_persistence: None, ..Default::default() })]
+
+    #[test]
+    fn name_errors_stop_at_a_utf8_boundary(ascii in 60usize..68, extra in 0usize..16) {
+        let name = format!("{}💡{}", "a".repeat(ascii), "z".repeat(960 + extra));
+        let spec: ProgramSpec = serde_json::from_value(json!({
+            "relations": [{"name":name, "arity":2}]
+        })).unwrap();
+        let result = spec.check_expressions();
+        proptest::prop_assert_eq!(result.is_ok(), name.len() <= 1024);
+        if let Err(error) = result {
+            let end = (0..=64).rev().find(|&i| name.is_char_boundary(i)).unwrap();
+            let message = error.to_string();
+            proptest::prop_assert!(message.contains(&name[..end]));
+            proptest::prop_assert!(!message.contains(&name[..end + name[end..].chars().next().unwrap().len_utf8()]));
+        }
+    }
 }
 
 fn period() -> Value {
@@ -251,6 +309,7 @@ fn formula_exactly_one_40_deep() {
         formula = format!("exactly_one({formula}, flag)");
     }
     assert_refused_by_lowering(
+        "15,393,162,788,853",
         CompiledProgramArtifact::from_rulespec_str(&rulespec("Judgment", &formula))
             .expect_err("refused"),
     );
@@ -323,30 +382,32 @@ fn expanded_text() {
         }]}))
         .expect("program deserializes")
     };
-    let refused = |spec: ProgramSpec| {
+    let refused = |spec: ProgramSpec, bytes: &str| {
         let error = spec.to_program().expect_err("oversized text").to_string();
         assert_eq!(
             error,
-            "the expression of derived rule `deep` expands to more than 6400000 payload bytes"
+            format!(
+                "the expression of derived rule `deep` expands to {bytes} payload bytes; the limit is 6,400,000"
+            )
         );
     };
     // Expanding this one literal would exceed the RSS threshold.
-    refused(program(&"x".repeat(1024 * 1024), 0));
+    refused(program(&"x".repeat(1024 * 1024), 0), "2,147,483,648");
     let text = "é".repeat(1562);
     assert_eq!(text.len() * 2048 + 2048, 6_400_000);
     for tail in [2047, 2048] {
         CompiledProgramArtifact::compile(program(&text, tail)).expect("within the byte limit");
     }
-    refused(program(&text, 2049));
+    refused(program(&text, 2049), "6,400,001");
 }
 
 fn match_text() {
-    let refused = |dtype: &str, formula: &str| {
+    let refused = |dtype: &str, formula: &str, bytes: &str| {
         let error = CompiledProgramArtifact::from_rulespec_str(&rulespec(dtype, formula))
             .expect_err("oversized match")
             .to_string();
         assert!(
-            error.contains("the formula of `deep` expands to more than 6400000 payload bytes"),
+            error.contains(&format!("the formula of `deep` expands to {bytes} payload bytes; the limit is 6,400,000; split it into named rules")),
             "{error}"
         );
     };
@@ -356,7 +417,11 @@ fn match_text() {
     for _ in 0..11 {
         subject = format!("(match {subject}: 'a' => 'a' 'b' => 'b' _ => '')");
     }
-    refused("Integer", &format!("match {subject}: _ => 0"));
+    refused(
+        "Integer",
+        &format!("match {subject}: _ => 0"),
+        "2,147,491,836",
+    );
 
     // Without a wildcard both subject and pattern occur in the comparison
     // and fallback. Use binary gates to reach the limit from a short formula.
@@ -371,7 +436,7 @@ fn match_text() {
         CompiledProgramArtifact::from_rulespec_str(&rulespec("Judgment", &formula(tail)))
             .expect("within the byte limit");
     }
-    refused("Judgment", &formula(2049));
+    refused("Judgment", &formula(2049), "6,400,001");
 }
 
 /// Each level has ten concrete arms and a wildcard. Lowering must refuse
@@ -385,6 +450,7 @@ fn formula_match_subjects_nested() {
         formula = format!("(match {formula}:{arms} _ => 0)");
     }
     assert_refused_by_lowering(
+        "555,555,551",
         CompiledProgramArtifact::from_rulespec_str(&rulespec("Integer", &formula))
             .expect_err("refused"),
     );
@@ -429,9 +495,9 @@ rules:
         .expect_err("refused")
         .to_string();
     assert!(
-        error.contains(&format!(
-            "the formula of `snap_unit` expands to more than {MAX_FORMULA_SIZE} expression nodes"
-        )),
+        error.contains(
+            "the formula of `snap_unit` expands to 555,555,553 nodes; the limit is 99,995"
+        ),
         "expected the lowering to refuse the predicate, got: {error}"
     );
 }
@@ -488,6 +554,7 @@ fn formula_at_the_size_bound() {
         );
     }
     assert_refused_by_lowering(
+        "99,996",
         CompiledProgramArtifact::from_rulespec_str(&rulespec("Integer", &max_of(MAX_FORMULA_SIZE)))
             .expect_err("one node past the bound is refused"),
     );
@@ -514,6 +581,7 @@ fn exactly_one_near_the_size_bound() {
         );
     }
     assert_refused_by_lowering(
+        "101,125",
         CompiledProgramArtifact::from_rulespec_str(&rulespec("Judgment", &exactly_one(159)))
             .expect_err("159 operands are refused"),
     );
@@ -527,6 +595,7 @@ fn formula_match_with_only_a_wildcard() {
         subject = format!("(match {subject}: 0 => 0 1 => 0 _ => 0)");
     }
     assert_refused_by_lowering(
+        "10,995,116,277,752",
         CompiledProgramArtifact::from_rulespec_str(&rulespec(
             "Integer",
             &format!("match {subject}: _ => 0"),

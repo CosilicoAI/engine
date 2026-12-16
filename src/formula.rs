@@ -2185,20 +2185,11 @@ fn check_lowered_size(
     } else {
         size.scalar(expr)
     };
-    let total = kept + size.dropped;
-    if total.nodes > crate::spec::MAX_FORMULA_SIZE {
-        return Err(FormulaError::lower(format!(
-            "the formula of `{name}` expands to more than {} expression nodes; split it into named rules",
-            crate::spec::MAX_FORMULA_SIZE
-        )));
-    }
-    if total.bytes > crate::spec::MAX_EXPRESSION_BYTES {
-        return Err(FormulaError::lower(format!(
-            "the formula of `{name}` expands to more than {} payload bytes; split it into named rules",
-            crate::spec::MAX_EXPRESSION_BYTES
-        )));
-    }
-    Ok(())
+    (kept + size.dropped)
+        .check(crate::spec::MAX_FORMULA_SIZE, || {
+            format!("the formula of `{name}`")
+        })
+        .map_err(|error| FormulaError::lower(format!("{error}; split it into named rules")))
 }
 
 fn lower_to_scalar(e: &Expr, ctx: &LowerCtx) -> Result<ScalarExprSpec, FormulaError> {
@@ -4453,9 +4444,7 @@ mod depth_tests {
             check_lowered_size(&parsed, &ctx, false, "f")
                 .expect_err("refused")
                 .to_string(),
-            format!(
-                "formula lower error: the formula of `f` expands to more than {max} expression nodes; split it into named rules"
-            )
+            "formula lower error: the formula of `f` expands to 10,995,116,277,752 nodes; the limit is 99,995; split it into named rules"
         );
     }
 

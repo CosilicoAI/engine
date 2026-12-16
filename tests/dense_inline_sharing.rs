@@ -1291,3 +1291,141 @@ fn deferring_at_any_threshold_leaves_the_read_counts_of_the_program() {
         deferred_after_reads.get()
     );
 }
+
+fn last_arm(value: Value) -> Value {
+    if_then_else(
+        compare(integer(0), "eq", integer(0)),
+        value,
+        json!({"kind":"no_match", "subject":integer(0), "patterns":[integer(0)]}),
+    )
+}
+
+fn only_member(rule: &str) -> Value {
+    json!({"kind":"single_related", "relation":"member", "current_slot":0, "related_slot":1,
+           "value":derived(rule)})
+}
+
+/// The live read of y returns Float. For no rows its unused text branch
+/// wins instead. Sharing y's live column lets the match combine two numeric
+/// columns as Decimal, which calendar_years_to_months accepts.
+#[test]
+fn fallback_reads_match_explain_on_each_axis() {
+    for axis in ["related", "root", "current", "judgment"] {
+        let current = axis == "current";
+        let owner = if current { "Household" } else { "Person" };
+        let always = compare(integer(0), "eq", integer(0));
+        let months = |years: Value| json!({"kind":"calendar_years_to_months", "years":years});
+        let mut relations = vec![member()];
+        let mut rules = Vec::new();
+        let arm = if axis == "judgment" {
+            rules.push(judgment_rule("j", owner, always));
+            if_then_else(derived("j"), integer(3), integer(4))
+        } else {
+            rules.push(scalar_rule(
+                "y",
+                owner,
+                if_then_else(
+                    always,
+                    input("years"),
+                    json!({"kind":"literal", "value":{"kind":"text", "value":"unused"}}),
+                ),
+            ));
+            if axis == "root" {
+                only_member("y")
+            } else {
+                derived("y")
+            }
+        };
+        let m = last_arm(arm);
+        let output = if axis == "root" {
+            months(m)
+        } else {
+            rules.push(scalar_rule("m", owner, m));
+            if current {
+                // A relation's predicate projects m from the current record.
+                relations.push(derived_relation(
+                    "selected",
+                    "member",
+                    compare(months(derived("m")), "eq", integer(36)),
+                ));
+                count("selected", None)
+            } else {
+                months(only_member("m"))
+            }
+        };
+        rules.push(scalar_rule("out", "Household", output));
+        let program = program(relations, rules);
+        let mut inputs = Vec::new();
+        let mut root = HashMap::new();
+        let mut related = HashMap::new();
+        if axis != "judgment" {
+            let id = if current { "h" } else { "p" };
+            inputs.push(json!({"name":"years", "entity":owner, "entity_id":id,
+                "interval":interval(), "value":{"kind":"decimal","value":"3.0"}}));
+            let columns = if current { &mut root } else { &mut related };
+            columns.insert("years".to_string(), DenseColumn::Float(vec![3.0]));
+        }
+        let request: ExecutionRequest = serde_json::from_value(json!({
+            "mode":"explain", "program":program,
+            "dataset":{"inputs":inputs, "relations":[{"name":"member","tuple":["h","p"],"interval":interval()}]},
+            "queries":[{"entity_id":"h","period":period(),"outputs":["out"]}]
+        })).unwrap();
+        let generic = execute_request(request).unwrap();
+        let OutputValue::Scalar {
+            value: ScalarValueSpec::Integer { value },
+            ..
+        } = &generic.results[0].outputs["out"]
+        else {
+            panic!("{axis}: expected integer")
+        };
+        assert_eq!(*value, if current { 1 } else { 36 }, "{axis}");
+
+        let compiled = compile_dense(&program).unwrap();
+        let key = compiled.relations()[0].key.clone();
+        let batch = DenseBatchSpec {
+            row_count: 1,
+            inputs: root,
+            relations: HashMap::from([(
+                key,
+                DenseRelationBatchSpec {
+                    offsets: vec![0, 1],
+                    inputs: related,
+                    related_row_count: Some(1),
+                    ..Default::default()
+                },
+            )]),
+        };
+        let period: PeriodSpec = serde_json::from_value(period()).unwrap();
+        let result = compiled
+            .execute(&period.to_model().unwrap(), batch, &["out".into()])
+            .unwrap();
+        let DenseOutputValue::Scalar(DenseColumn::Integer(values)) = &result.outputs["out"] else {
+            panic!("{axis}: expected integer column")
+        };
+        assert_eq!(values, &[*value], "{axis}");
+        // A judgment has a stable dtype, so also check its cache decision.
+        assert_eq!(
+            read_counts(&compiled),
+            if axis == "root" { vec![2] } else { vec![1, 2] },
+            "{axis}"
+        );
+    }
+}
+
+proptest! {
+    #![proptest_config(Config { cases: 16, failure_persistence: None, ..Config::default() })]
+
+    #[test]
+    fn nested_fallback_reads_are_bounded_and_rolled_back(depth in 1usize..17, threshold in 1usize..=2) {
+        let nested = (0..depth).fold(only_member("y"), |arm, _| last_arm(arm));
+        let spec = with_reads_of_fresh_scalars(program(vec![member()], vec![
+            scalar_rule("y", "Person", integer(3)),
+            scalar_rule("out", "Household", nested),
+        ]), &["out"]);
+        let counts = |limit| axiom_rules_engine::depth::with_suspend_depth(limit, || {
+            read_counts(&compile_dense(&spec).unwrap())
+        });
+        prop_assert_eq!(counts(usize::MAX), vec![2]);
+        prop_assert_eq!(counts(threshold), vec![2]);
+    }
+}
