@@ -416,8 +416,93 @@ fn a_pin_adds_pin_nodes_to_a_rule() {
     }
 }
 
+#[test]
+fn oversized_decimal_pin_leaves_all_three_versions_unchanged() {
+    let base = DerivedSemanticsSpec::Scalar { expr: integer(0) };
+    let mut program = ProgramSpec {
+        derived: vec![scalar("a", 1), rule("b", base.clone(), vec![base; 3])],
+        ..ProgramSpec::default()
+    };
+    let before = serde_json::to_value(&program).unwrap();
+    let large = RulePin {
+        rule: "b".into(),
+        value: ScalarValueSpec::Decimal {
+            value: "x".repeat(crate::spec::MAX_EXPRESSION_BYTES as usize + 1),
+        },
+    };
+    let error = apply_pins(&mut program, &[pin("a", 3), large]).unwrap_err();
+    assert!(matches!(
+        error,
+        ApiError::Spec(crate::spec::SpecError::ExpressionPayloadTooLarge {
+            measured: 6_400_001,
+            ..
+        })
+    ));
+    assert_eq!(serde_json::to_value(&program).unwrap(), before);
+}
+
 proptest! {
     #![proptest_config(Config { cases: 8, failure_persistence: None, ..Config::default() })]
+
+    #[test]
+    fn invalid_decimals_refuse_the_whole_rewrite(versions in 0usize..9, digits in 1usize..32) {
+        let base = DerivedSemanticsSpec::Scalar { expr: integer(0) };
+        let mut program = ProgramSpec {
+            derived: vec![scalar("a", 1), rule("b", base.clone(), vec![base; versions])],
+            ..ProgramSpec::default()
+        };
+        let before = serde_json::to_value(&program).unwrap();
+        let bad = RulePin {
+            rule: "b".into(),
+            value: ScalarValueSpec::Decimal { value: format!("x{}", "0".repeat(digits)) },
+        };
+        let expected = bad.value.check_literal().unwrap_err().to_string();
+        let pins = [pin("a", 3), bad, pin("b", 7)];
+        for end in [2, 3] {
+            let error = apply_pins(&mut program, &pins[..end]).unwrap_err();
+            prop_assert_eq!(&error.to_string(), &expected);
+            prop_assert_eq!(&serde_json::to_value(&program).unwrap(), &before);
+        }
+    }
+
+    #[test]
+    fn pin_depth_includes_the_wrapper(value in any::<i64>(), versions in 1usize..5) {
+        use crate::spec::{MAX_EXPRESSION_DEPTH, SpecError};
+
+        for depth in [130, 131] {
+            for dated in [false, true] {
+                let expr = (1..depth).fold(integer(value), |expr, _| ScalarExprSpec::Ceil {
+                    value: Box::new(expr),
+                });
+                let shallow = DerivedSemanticsSpec::Scalar { expr: integer(0) };
+                let mut base = DerivedSemanticsSpec::Scalar { expr };
+                let mut dates = vec![shallow; versions];
+                if dated {
+                    std::mem::swap(&mut base, &mut dates[versions - 1]);
+                }
+                let mut program = ProgramSpec {
+                    derived: vec![scalar("a", 1), rule("b", base, dates)],
+                    ..ProgramSpec::default()
+                };
+                program.check_expressions().unwrap();
+                let before = serde_json::to_vec(&program).unwrap();
+                let result = apply_pins(&mut program, &[pin("a", 3), pin("b", 7)]);
+                if depth == MAX_EXPRESSION_DEPTH {
+                    assert!(matches!(result, Err(ApiError::Spec(SpecError::ExpressionTooDeep {
+                        max: MAX_EXPRESSION_DEPTH, ..
+                    }))));
+                    prop_assert_eq!(serde_json::to_vec(&program).unwrap(), before);
+                } else {
+                    result.unwrap();
+                    program.check_expressions().unwrap();
+                    let b = &program.derived[1];
+                    let pinned = if dated { &b.versions[versions - 1].semantics } else { &b.semantics };
+                    let DerivedSemanticsSpec::Scalar { expr } = pinned else { unreachable!() };
+                    prop_assert!(expr.deeper_than(MAX_EXPRESSION_DEPTH - 1));
+                }
+            }
+        }
+    }
 
     #[test]
     fn refused_text_pin_leaves_every_version_unchanged(versions in 3usize..9, excess in 1usize..32) {

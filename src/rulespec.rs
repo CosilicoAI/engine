@@ -1903,6 +1903,18 @@ fn load_rulespec_document_from_source(
     Ok(combined)
 }
 
+pub(crate) fn module_target_for_error(target: &str) -> String {
+    if target.len() > crate::spec::MAX_NAME_BYTES {
+        format!(
+            "{}… ({} bytes)",
+            crate::spec::name_prefix(target),
+            target.len()
+        )
+    } else {
+        target.to_string()
+    }
+}
+
 /// Validate an exact canonical atomic module target.
 ///
 /// Canonical targets have the form `<jurisdiction>:<atomic-root>/<path>` with
@@ -1910,6 +1922,7 @@ fn load_rulespec_document_from_source(
 /// segments, or redundant separators. Its successful return is byte-for-byte
 /// equal to `target`.
 pub fn validate_module_target(target: &str) -> Result<String, RuleSpecError> {
+    check_name("module target", target)?;
     let invalid = || RuleSpecError::InvalidModuleTarget {
         target: target.to_string(),
     };
@@ -1957,7 +1970,7 @@ pub fn validate_module_target(target: &str) -> Result<String, RuleSpecError> {
 pub fn resolve_import_target(importer_target: &str, import: &str) -> Result<String, RuleSpecError> {
     let unresolved = || RuleSpecError::UnresolvedImport {
         path: importer_target.to_string(),
-        target: import.to_string(),
+        target: module_target_for_error(import),
     };
     validate_module_target(importer_target)?;
     let mut parts = import.split('#');
@@ -4311,13 +4324,20 @@ fn apply_source_relation_sets(
     program: &mut ProgramSpec,
     rules: &[RuleDefinition],
 ) -> Result<(), RuleSpecError> {
-    for rule in rules {
-        let Some(source_relation) = rule.source_relation.as_ref() else {
-            continue;
-        };
-        if source_relation.relation_type.as_ref() != Some(&SourceRelationType::Sets) {
-            continue;
-        }
+    let mut sets = rules
+        .iter()
+        .filter_map(|rule| {
+            let source = rule.source_relation.as_ref()?;
+            (source.relation_type == Some(SourceRelationType::Sets)).then_some((rule, source))
+        })
+        .peekable();
+    if sets.peek().is_none() {
+        return Ok(());
+    }
+    // Resolution can lengthen names. Check all sources before the first
+    // assignment, even when the oversized source belongs to a later set.
+    program.check_expressions()?;
+    for (rule, source_relation) in sets {
         let Some(target_ref) = source_relation
             .target
             .as_deref()
@@ -5711,6 +5731,90 @@ fn scalar_value_from_yaml<E: serde::de::Error>(
         other => Err(serde::de::Error::custom(format!(
             "expected scalar parameter value, got {other:?}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod set_tests {
+    use super::*;
+    use crate::spec::{ComparisonOpSpec, DerivedVersionSpec};
+    use proptest::prelude::*;
+
+    // The lowered form of four nested ten-arm matches over len(r), with
+    // the resolved relation id in each of the 10,000 subject reads.
+    fn nested_matches(relation: String) -> ScalarExprSpec {
+        let integer = |value| ScalarExprSpec::Literal {
+            value: ScalarValueSpec::Integer { value },
+        };
+        let mut expr = ScalarExprSpec::CountRelated {
+            relation,
+            current_slot: 1,
+            related_slot: 0,
+            where_clause: None,
+        };
+        for _ in 0..4 {
+            let subject = expr;
+            expr = integer(0);
+            for n in (1..=10).rev() {
+                expr = ScalarExprSpec::If {
+                    condition: Box::new(JudgmentExprSpec::Comparison {
+                        left: Box::new(subject.clone()),
+                        op: ComparisonOpSpec::Eq,
+                        right: Box::new(integer(n)),
+                    }),
+                    then_expr: Box::new(integer(n)),
+                    else_expr: Box::new(expr),
+                };
+            }
+        }
+        expr
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 4, failure_persistence: None, ..Default::default() })]
+
+        #[test]
+        fn oversized_resolved_source_leaves_all_set_targets_unchanged(
+            initial in 1i64..100, dated_only in any::<bool>(),
+        ) {
+            let origin = format!("us:policies/{}", "x".repeat(641 - "us:policies/#relation.r".len()));
+            let rule = |name: &str, value: i64| serde_json::json!({
+                "id": format!("{origin}#{name}"), "name": name, "entity": "Household",
+                "dtype": "integer", "semantics": "scalar",
+                "expr": {"kind":"literal", "value":{"kind":"integer", "value":value}}
+            });
+            let mut program: ProgramSpec = serde_json::from_value(serde_json::json!({
+                "derived": [rule("first", initial), rule("second", 0), rule("large", 0)]
+            })).unwrap();
+            let expr = nested_matches(format!("{origin}#relation.r"));
+            prop_assert_eq!(expr.runtime_size().nodes, 55_551);
+            let source = &mut program.derived[2];
+            if !dated_only {
+                source.semantics = DerivedSemanticsSpec::Scalar { expr: expr.clone() };
+            }
+            source.versions.push(DerivedVersionSpec {
+                effective_from: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+                effective_to: None,
+                semantics: DerivedSemanticsSpec::Scalar { expr },
+            });
+            let set = |target: &str, value: &str| RuleDefinition {
+                source_relation: Some(SourceRelationRef {
+                    relation_type: Some(SourceRelationType::Sets),
+                    target: Some(format!("{origin}#{target}")),
+                    value: Some(format!("{origin}#{value}")),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            // Even the earlier, small assignment must not happen.
+            let sets = [set("first", "second"), set("second", "large")];
+            let before = serde_json::to_value(&program.derived[..2]).unwrap();
+            let error = apply_source_relation_sets(&mut program, &sets).unwrap_err();
+            assert!(matches!(error, RuleSpecError::Spec(crate::spec::SpecError::ExpressionPayloadTooLarge {
+                measured: 6_410_000, ..
+            })));
+            prop_assert_eq!(serde_json::to_value(&program.derived[..2]).unwrap(), before);
+        }
     }
 }
 

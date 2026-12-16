@@ -1989,7 +1989,8 @@ impl<'a> LoweringSize<'a> {
         use ExpressionSize as Size;
         let one = Size::nodes(1);
         match e {
-            Expr::LitInt(_) | Expr::LitFloat(_) | Expr::LitBool(_) => one,
+            Expr::LitInt(_) | Expr::LitBool(_) => one,
+            Expr::LitFloat(d) => one + Size::text(&d.normalize().to_string()),
             Expr::LitStr(text) => one + Size::text(text),
             Expr::Var(name) => match name.as_str() {
                 "period_start" | "period_end" => one,

@@ -337,33 +337,22 @@ fn validate_assessment_dates(queries: &[ExecutionQuery]) -> Result<(), ApiError>
     Ok(())
 }
 
-pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, ApiError> {
-    execute_program(request, &[])
-}
-
-/// Execute `request`, whose program has had `pins` applied by [`apply_pins`].
-fn execute_program(
-    request: ExecutionRequest,
-    pins: &[RulePin],
-) -> Result<ExecutionResponse, ApiError> {
-    // Check inline and pinned expressions before traversing the program.
-    request.program.check_expressions()?;
-    validate_assessment_dates(&request.queries)?;
+fn validate_before_conversion(
+    program: &ProgramSpec,
+    queries: &[ExecutionQuery],
+) -> Result<(), ApiError> {
+    program.check_expressions()?;
+    validate_assessment_dates(queries)?;
     // Compiled artifacts are checked when loaded; a raw ProgramSpec is checked
     // here, before any evaluator recurses through its dependency graph.
-    crate::compile::validate_dependency_graph(&request.program)
-        .map_err(|error| ApiError::InvalidProgram(Box::new(error)))?;
+    crate::compile::validate_dependency_graph(program)
+        .map_err(|error| ApiError::InvalidProgram(Box::new(error)))
+}
+
+pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, ApiError> {
+    validate_before_conversion(&request.program, &request.queries)?;
     let requested_mode = request.mode.clone();
-    // When each pin wrapped the one before it, converting a pinned rule's
-    // expression converted its pins' literals first, the latest first. Only a
-    // rule's last pin is in the program now, so every pin's literal is checked
-    // at that same point, and a request fails with the error it did before.
-    let program = request.program.to_program_with(|rule| {
-        pins.iter()
-            .rev()
-            .filter(|pin| pin.rule == rule)
-            .try_for_each(|pin| pin.value.check_literal())
-    })?;
+    let program = request.program.to_program()?;
     // A request can carry a raw program that never went through the compiler
     // or the artifact loader, so it faces the same mandatory relation typing.
     crate::relation_typing::check_program(&program).map_err(ApiError::RelationTyping)?;
@@ -661,17 +650,33 @@ pub fn execute_compiled_request(
     let mut program = artifact.program;
     // Check caller-built artifacts before pinning copies an expression.
     program.check_expressions()?;
-    apply_pins(&mut program, &request.pins)?;
-    execute_program(
-        ExecutionRequest {
-            relation_binding: request.relation_binding,
-            mode: request.mode,
-            program,
-            dataset: request.dataset,
-            queries: request.queries,
-        },
-        &request.pins,
-    )
+    if let Err(error) = apply_pins(&mut program, &request.pins) {
+        if matches!(
+            error,
+            ApiError::Spec(crate::spec::SpecError::InvalidDecimal { .. })
+        ) {
+            // Preserve the first error a request used to report: dates and
+            // dependencies, then rules in program order, latest pin first.
+            // The rejected pins have left the program untouched.
+            validate_before_conversion(&program, &request.queries)?;
+            program.to_program_with(|rule| {
+                request
+                    .pins
+                    .iter()
+                    .rev()
+                    .filter(|pin| pin.rule == rule)
+                    .try_for_each(|pin| pin.value.check_literal())
+            })?;
+        }
+        return Err(error);
+    }
+    execute_request(ExecutionRequest {
+        relation_binding: request.relation_binding,
+        mode: request.mode,
+        program,
+        dataset: request.dataset,
+        queries: request.queries,
+    })
 }
 
 /// Rewrite each pinned rule so it evaluates to the caller's literal.
@@ -696,8 +701,7 @@ pub fn execute_compiled_request(
 /// but a request with many pins on one rule built an expression as deep as
 /// the pins were many, from flat JSON, and overflowed the stack. Every pin
 /// still names a scalar rule the program has, checked here in request order,
-/// and every pin's literal is still checked, where the program is converted
-/// (see [`execute_program`]).
+/// and every pin's literal is checked before any rewrite.
 fn apply_pins(program: &mut ProgramSpec, pins: &[RulePin]) -> Result<(), ApiError> {
     if pins.is_empty() {
         return Ok(());
@@ -724,6 +728,7 @@ fn apply_pins(program: &mut ProgramSpec, pins: &[RulePin]) -> Result<(), ApiErro
     // A size refusal must precede all rewrites. For an unknown or judgment
     // rule, keep the existing behavior of applying the valid prefix.
     let mut pending = Vec::new();
+    let mut prefix_len = 0;
     let mut result = Ok(());
     for (index, pin) in pins.iter().enumerate() {
         let Some(position) = positions[pin.rule.as_str()] else {
@@ -744,9 +749,27 @@ fn apply_pins(program: &mut ProgramSpec, pins: &[RulePin]) -> Result<(), ApiErro
             });
             break;
         }
+        prefix_len = index + 1;
         if last_pin[pin.rule.as_str()] == index {
-            rule.check_pin(&pin.value)?;
             pending.push((position, pin));
+        }
+    }
+    // A bad rule name or judgment still takes precedence over the depth
+    // error that used to surface only after wrapping the valid prefix.
+    for &(position, pin) in &pending {
+        if let Err(error) = program.derived[position].check_pin(&pin.value) {
+            if matches!(error, crate::spec::SpecError::ExpressionTooDeep { .. }) {
+                result?;
+            }
+            return Err(error.into());
+        }
+    }
+    // Superseded decimals must also parse. Check sizes first so an oversized
+    // final pin never has to be copied into a decimal error.
+    for pin in pins[..prefix_len].iter().rev() {
+        if let Err(error) = pin.value.check_literal() {
+            result?;
+            return Err(error.into());
         }
     }
     for (position, pin) in pending {

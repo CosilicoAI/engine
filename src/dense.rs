@@ -2392,6 +2392,11 @@ struct DenseCompiler<'a> {
     /// those the unwound rules made themselves, are taken back, since the
     /// retry makes them again (see [`Self::compile_tasks`]).
     inline_reads: Vec<(InlineTable, usize)>,
+    /// Positions of first reads not yet covered by a fallback. An inner
+    /// match leaves earlier reads pending for its enclosing arm.
+    pending_fallback_reads: Vec<usize>,
+    #[cfg(test)]
+    fallback_scans: usize,
     /// Expression levels evaluated since compiling last reported them (see
     /// [`crate::depth::count_visits`]).
     visits: usize,
@@ -2458,6 +2463,9 @@ impl<'a> DenseCompiler<'a> {
             related_inline_judgments: Vec::new(),
             inline_index: HashMap::new(),
             inline_reads: Vec::new(),
+            pending_fallback_reads: Vec::new(),
+            #[cfg(test)]
+            fallback_scans: 0,
             visits: 0,
         })
     }
@@ -2615,6 +2623,7 @@ impl<'a> DenseCompiler<'a> {
                 // relations they registered, whose reads were kept when each
                 // body was recorded and each predicate compiled: take back the
                 // former, so a body counts the reads of the compiled program.
+                self.pending_fallback_reads.clear();
                 for (table, index) in std::mem::take(&mut self.inline_reads) {
                     *self.inline_references(table, index) -= 1;
                 }
@@ -2641,7 +2650,7 @@ impl<'a> DenseCompiler<'a> {
         let compiled = self.compile_rule_formula(name);
         if compiled.is_ok() {
             // The rule is compiled for good, and keeps the reads it made.
-            self.inline_reads.truncate(reads);
+            self.finish_inline_reads(reads);
         }
         compiled
     }
@@ -2783,8 +2792,25 @@ impl<'a> DenseCompiler<'a> {
 
     /// Record a read of the body at `index`.
     fn read_inline(&mut self, table: InlineTable, index: usize) {
-        *self.inline_references(table, index) += 1;
+        let references = self.inline_references(table, index);
+        *references += 1;
+        if *references == 1 {
+            self.pending_fallback_reads.push(self.inline_reads.len());
+        }
         self.inline_reads.push((table, index));
+    }
+
+    /// A completed rule, body or predicate keeps its own reads. They no
+    /// longer participate in either rollback or an enclosing fallback.
+    fn finish_inline_reads(&mut self, start: usize) {
+        self.inline_reads.truncate(start);
+        while self
+            .pending_fallback_reads
+            .last()
+            .is_some_and(|&pos| pos >= start)
+        {
+            self.pending_fallback_reads.pop();
+        }
     }
 
     /// The last arm also supplies the fallback's column type. Preserve
@@ -2793,7 +2819,11 @@ impl<'a> DenseCompiler<'a> {
     /// fallbacks then add at most one extra record per body. Use the normal
     /// log so a deferred task takes the extra read back too.
     fn record_fallback_reads(&mut self, start: usize) {
-        for position in start..self.inline_reads.len() {
+        while let Some(position) = self.pending_fallback_reads.pop_if(|pos| *pos >= start) {
+            #[cfg(test)]
+            {
+                self.fallback_scans += 1;
+            }
             let (table, index) = self.inline_reads[position];
             if *self.inline_references(table, index) < 2 {
                 self.read_inline(table, index);
@@ -2842,7 +2872,7 @@ impl<'a> DenseCompiler<'a> {
         // the reads its compile made, as a finished rule does (see
         // `compile_rule`). A deferral that unwinds its reader takes back only
         // the reader's own read of it, which the retry makes again.
-        self.inline_reads.truncate(reads);
+        self.finish_inline_reads(reads);
         let table_entries = bodies(self);
         let index = table_entries.len();
         table_entries.push(InlineBody {
@@ -4048,7 +4078,7 @@ impl<'a> DenseCompiler<'a> {
             // The relation stays registered, so a retry after a deferral finds
             // it and does not compile its predicate again: the predicate keeps
             // the reads it made, as a recorded body does.
-            self.inline_reads.truncate(reads);
+            self.finish_inline_reads(reads);
             parent = Some(index);
         }
         Ok(parent.expect("the chain compiled at least one link"))
@@ -7999,6 +8029,38 @@ fn compare_dense<N: DenseNum>(
 #[cfg(test)]
 mod quoted_failure_tests {
     use super::*;
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config { cases: 16, failure_persistence: None, ..Default::default() })]
+
+        #[test]
+        fn nested_fallbacks_scan_each_first_read_once(before in proptest::collection::vec(proptest::bool::ANY, 32)) {
+            for levels in [8, 16, 32] {
+                let program = Program::default();
+                let mut compiler = DenseCompiler::new(&program, "Household".into()).unwrap();
+                let mut starts = Vec::new();
+                // Each last arm reads one distinct body, before or after its inner match.
+                for (index, &early) in before.iter().take(levels).enumerate() {
+                    compiler.inline_scalars.push(InlineBody {
+                        body: CompiledScalarExpr::PeriodStart, references: 0, height: 1,
+                    });
+                    starts.push(compiler.inline_reads.len());
+                    if early {
+                        compiler.read_inline(InlineTable::Scalars, index);
+                    }
+                }
+                for (index, start) in starts.into_iter().enumerate().rev() {
+                    if !before[index] {
+                        compiler.read_inline(InlineTable::Scalars, index);
+                    }
+                    compiler.record_fallback_reads(start);
+                }
+                proptest::prop_assert_eq!(compiler.fallback_scans, levels);
+                proptest::prop_assert_eq!(compiler.inline_reads.len(), 2 * levels);
+                proptest::prop_assert!(compiler.inline_scalars.iter().all(|body| body.references == 2));
+            }
+        }
+    }
 
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config { failure_persistence: None, ..Default::default() })]

@@ -247,15 +247,19 @@ pub const MAX_EXPRESSION_SIZE: u64 = 100_000;
 /// Bound the names that resolution can substitute after a formula was measured.
 pub const MAX_NAME_BYTES: usize = 1_024;
 
+pub(crate) fn name_prefix(name: &str) -> &str {
+    let mut end = 64.min(name.len());
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
 pub(crate) fn check_name(kind: &'static str, name: &str) -> Result<(), SpecError> {
     if name.len() > MAX_NAME_BYTES {
-        let mut end = 64;
-        while !name.is_char_boundary(end) {
-            end -= 1;
-        }
         return Err(SpecError::NameTooLong {
             kind,
-            prefix: name[..end].to_string(),
+            prefix: name_prefix(name).to_string(),
         });
     }
     Ok(())
@@ -1251,6 +1255,13 @@ impl DerivedSpec {
             .chain(self.versions.iter().map(|version| &version.semantics))
         {
             let original = Expression::Semantics(semantics);
+            // The original becomes the else branch, one level below the if.
+            if original.deeper_than(MAX_EXPRESSION_DEPTH - 1) {
+                return Err(SpecError::ExpressionTooDeep {
+                    location: original.location(&self.name),
+                    max: MAX_EXPRESSION_DEPTH,
+                });
+            }
             (original.runtime_size(self.id.as_deref())? + wrapper)
                 .check(MAX_EXPRESSION_SIZE, || original.location(&self.name))?;
         }
@@ -1581,7 +1592,11 @@ impl ScalarValueSpec {
 
     /// Whether this value converts, as a literal in a program would.
     pub(crate) fn check_literal(&self) -> Result<(), SpecError> {
-        self.to_model().map(|_| ())
+        // Only a decimal can fail conversion. Don't clone text to check it.
+        if matches!(self, Self::Decimal { .. }) {
+            self.to_model()?;
+        }
+        Ok(())
     }
 
     fn to_model(&self) -> Result<ScalarValue, SpecError> {
@@ -1925,8 +1940,9 @@ impl ExpressionSize {
 
     fn literal(value: &ScalarValueSpec) -> Self {
         match value {
-            ScalarValueSpec::Text { value } => Self::text(value),
-            // Decimals are fixed-size values after conversion.
+            ScalarValueSpec::Text { value } | ScalarValueSpec::Decimal { value } => {
+                Self::text(value)
+            }
             _ => Self::default(),
         }
     }

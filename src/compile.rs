@@ -914,7 +914,7 @@ impl CompiledProgramArtifact {
             crate::rulespec::RuleSpecLoweringOptions::default(),
         )
         .map_err(|error| CompileError::RuleSpec {
-            path: root_target.to_string(),
+            path: crate::rulespec::module_target_for_error(root_target),
             error,
         })?;
         Self::compile_rulespec_outcome(outcome, root_target, options)
