@@ -237,7 +237,11 @@ members from composition without changing `snap_household_member`.
 A rule pin (`CompiledExecutionRequest.pins`) rewrites the pinned rule to
 `if 0 == 0 then <literal> else <original formula>`. Under the reference
 semantics the original formula is never evaluated, so a pinned rule never needs
-the inputs its original formula reads. This holds in every mode.
+the inputs its original formula reads. This holds in every mode. A rule pinned
+more than once takes its last pin and is rewritten once, however many pins name
+it. The rewrite makes the rule's expression one level deeper, or three levels
+deep if it was shallower than two (see
+[nesting depth](rulespec-format.md#nesting-depth)).
 
 For reads through terms, explain records evaluated dependencies at the term's
 id. A skipped rule read through `anchor` or `candidate` is also recorded at
@@ -574,7 +578,12 @@ times what recursion costs (each bounded there at three times, whatever the
 member count).
 
 Rule deferral happens only at rule references, so one rule's own expression
-nesting is still recursed through. Inlined dense expressions have no rule
+nesting is still recursed through. The parser limits a formula to
+`rulespec::MAX_FORMULA_DEPTH` (128) levels, the release threshold. The
+engine checks the resulting program against `spec::MAX_EXPRESSION_DEPTH`
+(131), allowing for lowering and a pin (see
+[the format reference](rulespec-format.md#nesting-depth)). A hand-built
+`Program` is not bounded this way. Inlined dense expressions have no rule
 references, which is why dense bounds them (see above). Dense computes a rule
 it has never computed even when no row reaches it (to fix the rule's dtype),
 so it defers that computation too: a deep chain behind an untaken branch, or
