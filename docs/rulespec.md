@@ -111,40 +111,38 @@ rules:
 
 ### Relation names a module does not declare
 
-A formula reads a relation by its short name. For example, if
-`us:statutes/7/2012/j` declares `member_of_household`, a module that imports
-it can write `len(member_of_household)`. The dataset supplies tuples under
-the declaration's legal id, `us:statutes/7/2012/j#relation.member_of_household`.
+Suppose the fictional module `us:policies/example/roster` declares
+`member_of_household` with `arguments` of `[Person, Household]`. A household
+rule importing that module can use `len(member_of_household)` to count
+tuples under `us:policies/example/roster#relation.member_of_household`.
 
-1. The reading module's own declaration takes precedence.
-2. Otherwise the name must identify exactly one declaration in the modules
-   it imports, directly or transitively. Reaching the same declaration
-   through several imports still counts once.
-3. If neither step selects a declaration, compilation refuses the read.
+A full legal id containing `#relation.` always keeps its meaning. For a
+short name, the first matching group wins, in this order.
 
-This rule covers aggregates such as `len`, `count_where`, `sum`, `sum_where`,
-`min`, `max`, `only` and `only_related`, membership tests, relation atoms,
-`exists` generators, and a derived relation's `source_relation` and path
-steps. On a filtered entity, its `member_relation` alias names the derived
-relation unless the reading module declares that name itself.
+1. The reading module's own declaration.
+2. Its own `member_relation` aliases for the rule's entity.
+3. Aliases for that entity in direct or transitive imports.
+4. Declarations in direct or transitive imports.
 
-A composition root follows the same rule. Its declarations keep their bare
-names. A module the root imports cannot pick up the root's tuples just
-because its formula uses the same short name.
+Several paths to the same relation count once. Different targets in the
+winning group give `[ambiguous_relation_reference]` only when a formula
+reads the name. The error lists the targets. Rename a competing alias,
+declare the name locally or narrow the imports.
 
-Lowering reports all scope errors together. Each names the reading rule or
-derived relation and the short name.
+This applies to aggregates, membership tests, atoms and `exists` generators.
+A derived relation's source, path and predicate skip both alias groups.
+A composition root's own declarations keep their bare names. A reader
+cannot borrow a root or sibling declaration or alias outside its imports.
+If those are the only matches, `[relation_not_imported]` names the reader
+and the targets. Import the declaring module or declare the name locally.
 
-- `[ambiguous_relation_reference]` lists every matching declaration in the
-  module's imports. Declare the relation locally or narrow the imports to
-  one declaration.
-- `[relation_not_imported]` lists every declaration found elsewhere when
-  the module and its imports supply none. Import the declaring module or
-  declare the relation in the module that reads it.
-
-If no module declares the name, an aggregate keeps its synthesized relation
-and compilation fails with `[untyped_relation]`. A declaration without
-`arguments` also leaves a data relation untyped.
+When the program supplies no match, an ordinary count such as `len(missing)`
+keeps an inferred relation without slot kinds. Relation typing reports
+`[untyped_relation]`, as it does for a count over a local declaration
+without `arguments`. Some reads fail earlier. A relation counted only in a
+derived relation's predicate gives `UnknownRelationDependency`. For
+`only_related`, a missing relation leaves no related entity against which
+to check the Boolean input, so lowering reports `OnlyRelatedInput`.
 
 Earlier engines could bind atoms, `exists` and aggregates using an imported
 rule to a single declaration anywhere in the program. Other aggregates could
@@ -214,8 +212,8 @@ CompiledProgramArtifact::from_rulespec_str_with_options(
 )
 ```
 
-A shape-failing declaration leaves the relation untyped, so executing it is
-still an `untyped_relation` error.
+A shape-failing declaration leaves the relation untyped. If the read reaches
+relation typing, it gives `untyped_relation`.
 
 #### Binding policy
 
@@ -1120,8 +1118,8 @@ Five things are not checked:
   Such a relation can still be a derived relation's `source_relation`. A
   parameter's or rule's name must already be one identifier or path;
 - a derived relation's `member_relation` alias (`members` in the SNAP
-  example above): in rules of its filtered entity it names that derived
-  relation. It is a scoped name, not a declaration;
+  example above) follows the [relation scope rules](#relation-names-a-module-does-not-declare)
+  when a formula reads it on that filtered entity;
 - undeclared names, including the inputs an `inputs:` block describes. Its
   entries are not declarations in the sense of this section: inputs are
   inferred from reads, and an entry does not change which declaration or

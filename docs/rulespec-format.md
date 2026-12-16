@@ -446,10 +446,9 @@ rules:
 Relation entity typing is mandatory. Every relation an aggregate or
 membership test executes must have one entity kind per tuple slot, in tuple
 order: a `data_relation` declares them with `arguments`, and a
-`derived_relation` inherits its source's. Compiling a program that executes an untyped relation
-fails with `untyped_relation`, because the engine cannot check dataset tuples
-against slots it knows nothing about, and a tuple stored in the other
-orientation would aggregate nothing.
+`derived_relation` inherits its source's. The typing check reports
+`untyped_relation` for an executed relation without slot kinds. A tuple
+stored in the other orientation would aggregate nothing.
 
 For a two-slot relation, aggregates use the slot whose kind is the enclosing
 rule's `entity` as the current entity and the other slot as the related
@@ -469,17 +468,23 @@ An aggregate over a `derived_relation` uses the derivation's `current_slot` and
 `related_slot`. A derived relation takes its source's slot kinds; if it
 declares `slot_entities`, they must match the source's.
 
-A relation short name reads the module's own declaration, then the unique
-declaration among its direct or transitive imports. For example, a module
-that imports `us:statutes/7/2012/j` can use `len(member_of_household)` to
-count tuples under `us:statutes/7/2012/j#relation.member_of_household`.
+A legal id containing `#relation.` is final. A short name reads a local
+declaration first, then a local `member_relation` alias for the rule's
+entity, then such an alias in direct or transitive imports, then an
+imported declaration. Derived relation bodies skip the alias steps.
 
-Without a local declaration, multiple imported declarations give
-`[ambiguous_relation_reference]`. Declarations found only outside the
-module's imports give `[relation_not_imported]`, even when the only one
-is a composition root's bare declaration. Both errors identify the reader,
-the short name and the relevant declarations. An aggregate with no
-declaration anywhere still fails with `[untyped_relation]`. See
+Suppose the fictional module `us:policies/example/roster` declares
+`member_of_household` with `arguments` of `[Person, Household]`. A household
+rule importing that module can use `len(member_of_household)` to count
+tuples under `us:policies/example/roster#relation.member_of_household`.
+
+Two different targets at the winning step give
+`[ambiguous_relation_reference]` on use. Matches only outside the module
+and its imports give `[relation_not_imported]`. Both errors name the reader
+and targets. With no match, `len(missing)` in a rule gives
+`[untyped_relation]`. A count used only in a derived relation's predicate
+can fail earlier with `UnknownRelationDependency`. An undeclared relation
+in `only_related` fails the input owner check (`OnlyRelatedInput`). See
 [relation names a module does not declare](rulespec.md#relation-names-a-module-does-not-declare).
 
 The explicit format-2 compatibility loader still enforces relation typing.
