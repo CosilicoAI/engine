@@ -458,7 +458,7 @@ fn a_root_derivation_cannot_merge_into_an_imported_data_relation() {
 }
 
 #[test]
-fn a_root_filter_cannot_borrow_an_imports_boolean_input() {
+fn filter_boolean_inputs_follow_the_catalog_owner() {
     let mut doc: RulesDocument = serde_yaml::from_str(FILTERED).unwrap();
     doc.rules.truncate(2);
     doc.rules[1].versions[0].formula = Some("only_related(r, flag) == true".into());
@@ -481,22 +481,34 @@ fn a_root_filter_cannot_borrow_an_imports_boolean_input() {
         doc.rules[1].name = id.clone();
         assert_short_name_required(&doc, &id);
 
-        for name in ["selected".to_string(), format!("{module}#selected")] {
-            let mut root = doc.clone();
-            root.rules[1].name = name.clone();
-            let error = root.to_program_spec().unwrap_err();
+        // A literal '#' with a nonempty fragment keeps the historical
+        // module owner for both only_related and the input catalog.
+        let mut root_flag = doc.clone();
+        root_flag.imported_input_declarations.clear();
+        root_flag.inputs = inputs.clone();
+        for (name, request, allowed, denied) in [
+            ("selected".to_string(), "flag".to_string(), &root_flag, &doc),
+            (
+                format!("{module}#selected"),
+                format!("{module}#input.flag"),
+                &doc,
+                &root_flag,
+            ),
+        ] {
+            let lower = |document: &RulesDocument| {
+                let mut filter = document.clone();
+                filter.rules[1].name = name.clone();
+                filter.to_program_spec()
+            };
+            let error = lower(denied).unwrap_err();
             let RuleSpecError::OnlyRelatedInput { citing, input, .. } = error else {
                 panic!("expected a missing input, got {error}");
             };
-            prop_assert_eq!(citing, name);
+            prop_assert_eq!(&citing, &name);
             prop_assert_eq!(input, "flag");
-            root.imported_input_declarations.clear();
-            root.inputs = inputs.clone();
-            let program = root
-                .to_program_spec()
-                .expect("the root declares its own flag");
+            let program = lower(allowed).expect("the owner declares flag");
             let catalog = program.to_program().unwrap().input_catalog();
-            prop_assert_eq!(&catalog["flag"], &["flag"]);
+            prop_assert_eq!(&catalog["flag"], &[request]);
         }
         // The same filter declared by the import really does own its flag.
         doc.rules[1].name = "selected".into();

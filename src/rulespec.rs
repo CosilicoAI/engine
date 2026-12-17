@@ -2926,10 +2926,11 @@ impl RulesDocument {
     /// This runs over the import-merged closure, before anything is lowered.
     ///
     /// Parameters and derived rules are classed as lowering reads them, so an
-    /// entity-free rule with a literal value is a parameter here. Duplicates
-    /// of one kind are left to the checks that already handle them:
-    /// compatible parameters merge, and a second rule or relation of a name
-    /// fails to compile. A source relation is a provenance record that no
+    /// entity-free rule with a literal value is a parameter here. Later checks
+    /// merge compatible parameters and reject duplicate rules. Relation
+    /// declarations with the same ID merge, keeping the first derivation.
+    /// Arity must match, and any supplied slot kinds must agree in
+    /// tuple order. A source relation is a provenance record that no
     /// formula reads by name, so it is not checked. Nor is an `inputs:`
     /// entry: inputs are inferred from reads, the entry only describes one,
     /// and `input_declarations` refuses an election on a slot no formula of

@@ -925,7 +925,7 @@ impl Program {
             let mut slots = HashSet::new();
             collect_input_slots_from_judgment_expr(&derivation.predicate, &mut slots);
             for slot in slots {
-                let request_name = relation_owner(&relation.name).map_or_else(
+                let request_name = public_rule_target(&relation.name).map_or_else(
                     || slot.to_string(),
                     |target| format!("{target}#input.{slot}"),
                 );
@@ -982,12 +982,6 @@ impl<'a> PublicReference<'a> {
 fn public_rule_target(id: &str) -> Option<&str> {
     let (target, fragment) = id.split_once('#')?;
     (!fragment.is_empty()).then_some(target)
-}
-
-/// A root relation may contain a literal `#`. Only the reserved relation
-/// marker separates a module target from its local name.
-pub(crate) fn relation_owner(name: &str) -> Option<&str> {
-    name.split_once("#relation.").map(|(target, _)| target)
 }
 
 fn collect_input_slots_from_semantics<'a>(

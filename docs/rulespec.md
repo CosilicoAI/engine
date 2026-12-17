@@ -218,8 +218,10 @@ CompiledProgramArtifact::from_rulespec_str_with_options(
 )
 ```
 
-A shape-failing declaration leaves the relation untyped. If the read reaches
-relation typing, it gives `untyped_relation`.
+A declaration with a malformed argument label contributes no slot kinds.
+Another declaration of the same id can still supply them. If the relation
+remains untyped and a read reaches relation typing, the check reports
+`untyped_relation`.
 
 #### Binding policy
 
