@@ -109,6 +109,52 @@ rules:
       arguments: [Person, Household]
 ```
 
+### Relation names a module does not declare
+
+Suppose the fictional module `us:policies/example/roster` declares
+`member_of_household` with `arguments` of `[Person, Household]`. A household
+rule importing that module can use `len(member_of_household)` to count
+tuples under `us:policies/example/roster#relation.member_of_household`.
+
+A full legal id keeps its meaning. A reference containing `#relation.`
+must have a canonical module target before it and a nonempty relation name
+without whitespace, control characters or another `#` after it. Otherwise
+lowering reports `[invalid_relation_id]`.
+
+For a short name, the first matching group wins, in this order.
+
+1. The reading module's own declaration.
+2. Its own `member_relation` aliases for the rule's entity.
+3. Aliases for that entity in direct or transitive imports.
+4. Declarations in direct or transitive imports.
+
+Several paths to the same relation count once. If the winning group has
+different targets, lowering reports `[ambiguous_relation_reference]` only
+when a formula or a derived relation's source, path step or predicate
+reads the name. The error lists the targets. Rename a competing alias,
+declare the name locally or narrow the imports.
+
+This applies to aggregates, membership tests, atoms and `exists` generators.
+A derived relation's source, path and predicate skip both alias groups.
+A member alias uses its filter's arity and traversal slots. A composition
+root's own declarations keep their bare names. A reader
+cannot borrow a root or sibling declaration or alias outside its imports.
+If those are the only matches, `[relation_not_imported]` names the reader
+and the targets. Import the declaring module or declare the name locally.
+
+When the program supplies no match, an ordinary count such as `len(missing)`
+keeps an inferred relation without slot kinds. Relation typing reports
+`[untyped_relation]`, as it does for a count over a local declaration
+without `arguments`. Some reads fail earlier. A relation counted only in a
+derived relation's predicate gives `UnknownRelationDependency`. For
+`only_related`, a missing relation leaves no related entity against which
+to check the Boolean input, so lowering reports `OnlyRelatedInput`.
+
+Earlier engines could bind atoms, `exists` and aggregates using an imported
+rule to a single declaration anywhere in the program. Other aggregates could
+keep a separate bare relation or read the composition root's tuples.
+Recompile from RuleSpec after checking the reading module's imports.
+
 ### Relation entity typing
 
 Entity ids are opaque strings, and an aggregate reads a relation by looking
@@ -172,8 +218,10 @@ CompiledProgramArtifact::from_rulespec_str_with_options(
 )
 ```
 
-A shape-failing declaration leaves the relation untyped, so executing it is
-still an `untyped_relation` error.
+A declaration with a malformed argument label contributes no slot kinds.
+Another declaration of the same id can still supply them. If the relation
+remains untyped and a read reaches relation typing, the check reports
+`untyped_relation`.
 
 #### Binding policy
 
@@ -1040,6 +1088,12 @@ same way are left to the existing checks: compatible duplicate parameters
 merge with a diagnostic (an error in strict mode), and a rule declared twice
 is an error.
 
+Relations are scoped by module, so two modules may each declare a relation of
+one name. A read of that name binds to one of them, or is refused, as
+[Relation names a module does not declare](#relation-names-a-module-does-not-declare)
+describes. Declarations of the same relation id must agree on arity.
+If more than one supplies slot kinds, the kinds must match in tuple order.
+
 **A reserved name** (`reserved_declaration_name`). A bare `period_start` or
 `period_end` means the start or end date of the period being computed: a
 scalar read returns the date, and a judgment read is refused. In a derived
@@ -1064,7 +1118,12 @@ predicates; inside one, a bare or qualified read was refused and
 a declaration's name reaches every importer's predicates. Renaming the
 declaration keeps every route, with the same lowering.
 
-Five things are not checked:
+The marker `#relation.` is reserved for references. A `data_relation`,
+`derived_relation` or `member_relation` alias containing it gives
+`[reserved_declaration_name]`. Use a short name so the declaration cannot
+take another module's legal id.
+
+The bare-name checks have five exceptions:
 
 - `source_relation` records: formulas never read their names, which are
   cited by `#` id;
@@ -1073,8 +1132,8 @@ Five things are not checked:
   Such a relation can still be a derived relation's `source_relation`. A
   parameter's or rule's name must already be one identifier or path;
 - a derived relation's `member_relation` alias (`members` in the SNAP
-  example above): in rules of its filtered entity it names that derived
-  relation. It is a scoped name, not a declaration;
+  example above) follows the [relation scope rules](#relation-names-a-module-does-not-declare)
+  when a formula reads it on that filtered entity;
 - undeclared names, including the inputs an `inputs:` block describes. Its
   entries are not declarations in the sense of this section: inputs are
   inferred from reads, and an entry does not change which declaration or
