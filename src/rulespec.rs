@@ -3132,20 +3132,9 @@ impl RulesDocument {
                 .retain(|relation| used.contains(&relation.name));
             append_missing_relations(&mut program, &explicit_relations)?;
         }
-        let defaulted_slots = self
-            .rules
-            .iter()
-            .filter(|rule| matches!(rule.kind, Some(RuleKind::DerivedRelation)))
-            .filter(|rule| {
-                rule.derived_relation.as_ref().is_some_and(|derived| {
-                    derived.current_slot.is_none() || derived.related_slot.is_none()
-                })
-            })
-            .map(|rule| rule.canonical_relation_id())
-            .collect::<HashSet<_>>();
         crate::relation_direction::resolve(
             &mut program,
-            &defaulted_slots,
+            &scope.defaulted_slots,
             &self.inputs,
             self.input_origin.as_deref(),
             &self.imported_input_declarations,
@@ -3294,7 +3283,9 @@ impl RulesDocument {
         };
         let mut diagnostics = Vec::new();
 
-        for rule in &self.rules {
+        // Keep each declaration's kinds on its own schema until the merge
+        // checks declarations with the same canonical ID for conflicts.
+        for (rule, relation) in relations {
             if !matches!(rule.kind, Some(RuleKind::DataRelation)) {
                 continue;
             }
@@ -3364,11 +3355,6 @@ impl RulesDocument {
                 });
             }
 
-            let relation_name = rule.canonical_relation_id();
-            let (_, relation) = relations
-                .iter_mut()
-                .find(|(_, relation)| relation.name == relation_name)
-                .expect("every data relation rule was lowered before validation");
             relation.slot_entities = data_relation.arguments.clone();
         }
         Ok(diagnostics)
@@ -3830,7 +3816,14 @@ impl RuleDefinition {
         let source_relation = derived_relation
             .source_relation
             .as_deref()
-            .map(str::trim)
+            // Scope resolution validates full IDs verbatim, like path steps.
+            .map(|source| {
+                if source.contains("#relation.") {
+                    source
+                } else {
+                    source.trim()
+                }
+            })
             .filter(|source| !source.is_empty())
             .map(str::to_string);
         if derived_relation.source_relation.is_some() && derived_relation.source_path.is_some() {
@@ -4513,6 +4506,7 @@ struct RelationBinding<'a> {
 struct RelationScope<'a> {
     names: HashMap<&'a str, Vec<RelationBinding<'a>>>,
     closures: HashMap<Option<&'a str>, BTreeSet<&'a str>>,
+    defaulted_slots: HashSet<String>,
 }
 
 enum RelationResolution {
@@ -4526,6 +4520,7 @@ impl<'a> RelationScope<'a> {
     fn new(document: &'a RulesDocument, relations: &[(&'a RuleDefinition, RelationSpec)]) -> Self {
         let mut names = HashMap::<&str, Vec<RelationBinding<'_>>>::new();
         let mut derivations = HashSet::new();
+        let mut defaulted_slots = HashSet::new();
         for &(rule, ref relation) in relations {
             // append_missing_relations keeps the first derivation for each
             // canonical id, even when that derivation has no member alias.
@@ -4538,12 +4533,16 @@ impl<'a> RelationScope<'a> {
             });
             if matches!(rule.kind, Some(RuleKind::DerivedRelation))
                 && let Some(filter) = &rule.derived_relation
-                && let (Some(entity), Some(alias)) = (&filter.entity, &filter.member_relation)
             {
-                names.entry(alias).or_default().push(RelationBinding {
-                    rule,
-                    alias_for: Some(entity),
-                });
+                if filter.current_slot.is_none() || filter.related_slot.is_none() {
+                    defaulted_slots.insert(relation.name.clone());
+                }
+                if let (Some(entity), Some(alias)) = (&filter.entity, &filter.member_relation) {
+                    names.entry(alias).or_default().push(RelationBinding {
+                        rule,
+                        alias_for: Some(entity),
+                    });
+                }
             }
         }
         let mut direct = HashMap::<Option<&str>, BTreeSet<&str>>::new();
@@ -4566,7 +4565,11 @@ impl<'a> RelationScope<'a> {
             }
             closures.insert(*module, closure);
         }
-        Self { names, closures }
+        Self {
+            names,
+            closures,
+            defaulted_slots,
+        }
     }
 
     /// Derived relation bodies have no rule entity and cannot see aliases.
@@ -4772,6 +4775,11 @@ fn rewrite_relation_references(
     if let Some(error) = arity_conflict {
         return Err(error);
     }
+    // Direct reads have passed their arity checks. A placeholder from a
+    // different module's read must not constrain a filter reached by alias.
+    program
+        .relations
+        .retain(|relation| !declared.contains_key(&relation.name));
     Ok(())
 }
 

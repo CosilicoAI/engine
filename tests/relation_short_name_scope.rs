@@ -561,13 +561,13 @@ fn sources_and_path_steps_require_valid_relation_ids() {
     let mut doc: RulesDocument = serde_yaml::from_str(E5).unwrap();
     doc.rules
         .retain(|rule| matches!(rule.name.as_str(), "roster" | "by_source" | "by_path"));
-    let read = |id: &str| {
+    let read = |source: &str, step: &str| {
         let mut doc = doc.clone();
         doc.rules[1]
             .derived_relation
             .as_mut()
             .unwrap()
-            .source_relation = Some(id.into());
+            .source_relation = Some(source.into());
         let path = doc.rules[2]
             .derived_relation
             .as_mut()
@@ -575,12 +575,20 @@ fn sources_and_path_steps_require_valid_relation_ids() {
             .source_path
             .as_mut()
             .unwrap();
-        path[1].relation = id.into();
+        path[1].relation = step.into();
         doc.to_program_spec()
     };
+    let program = read(" roster ", "roster").unwrap();
+    let source = program
+        .relations
+        .iter()
+        .find(|r| r.name == "by_source")
+        .unwrap();
+    let body = source.derivation.as_ref().unwrap();
+    assert_eq!(body.source_relation.as_deref(), Some("roster"));
     let check = |target: &str| {
         let valid = format!("{target}#relation.member-of");
-        let program = read(&valid).unwrap();
+        let program = read(&valid, &valid).unwrap();
         for relation in program
             .relations
             .iter()
@@ -594,8 +602,10 @@ fn sources_and_path_steps_require_valid_relation_ids() {
             format!("{target}#relation."),
             format!("{target}#relation.two words"),
             format!("{target}#relation.members#relation.extra"),
+            format!("{target}#relation.roster "),
+            format!(" {target}#relation.roster"),
         ] {
-            let message = read(&id).unwrap_err().to_string();
+            let message = read(&id, &id).unwrap_err().to_string();
             for reader in ["by_source", "by_path"] {
                 let prefix = format!("[invalid_relation_id] `{reader}` reads relation `{id}`");
                 prop_assert!(message.contains(&prefix), "{}", message);
@@ -1136,6 +1146,22 @@ rules:
         formula: len(member_of_household)
 "#;
 
+fn count_traversal(semantics: &DerivedSemanticsSpec) -> (&str, usize, usize) {
+    let DerivedSemanticsSpec::Scalar {
+        expr:
+            ScalarExprSpec::CountRelated {
+                relation,
+                current_slot,
+                related_slot,
+                ..
+            },
+    } = semantics
+    else {
+        panic!("expected a count, got {semantics:?}");
+    };
+    (relation, *current_slot, *related_slot)
+}
+
 #[test]
 fn member_aliases_use_the_filters_arity_and_traversal() {
     let check = |current_slot: usize| {
@@ -1143,7 +1169,7 @@ fn member_aliases_use_the_filters_arity_and_traversal() {
         let mut slots = vec!["Person".to_string(), "Household".to_string()];
         slots.resize(arity, "Region".into());
         slots.swap(1, current_slot);
-        for imported in [false, true] {
+        for (imported, binary_namesake) in [(false, false), (true, false), (false, true)] {
             let mut doc: RulesDocument = serde_yaml::from_str(FILTERED).unwrap();
             let source = doc.rules[0].data_relation.as_mut().unwrap();
             source.arity = Some(arity);
@@ -1162,25 +1188,30 @@ fn member_aliases_use_the_filters_arity_and_traversal() {
             } else {
                 "selected"
             };
+            if binary_namesake {
+                // The import's len(selected) infers a binary schema before
+                // its read binds to the import's own declaration.
+                let mut other = rules_from(E1, E1_TARGET);
+                other[0].name = "selected".into();
+                other[1].versions[0].formula = Some("len(selected)".into());
+                doc.rules.extend(other);
+                doc.module_imports.push((None, vec![E1_TARGET.into()]));
+            }
             let artifact = compile_document(&doc).unwrap();
             let program = &artifact.program;
-            let DerivedSemanticsSpec::Scalar {
-                expr:
-                    ScalarExprSpec::CountRelated {
-                        relation,
-                        current_slot: current,
-                        related_slot: related,
-                        ..
-                    },
-            } = &program.derived[0].semantics
-            else {
-                panic!("expected a count");
-            };
-            prop_assert_eq!(relation, target);
-            prop_assert_eq!((*current, *related), (current_slot, 0));
-            prop_assert_eq!(program.relations.len(), 2);
+            prop_assert_eq!(
+                count_traversal(&program.derived[0].semantics),
+                (target, current_slot, 0)
+            );
+            prop_assert_eq!(program.relations.len(), 2 + usize::from(binary_namesake));
             let selected = program.relations.iter().find(|r| r.name == target).unwrap();
             prop_assert_eq!(selected.arity, arity);
+            if binary_namesake {
+                let id = "us:policies/e1#relation.selected";
+                prop_assert_eq!(count_traversal(&program.derived[1].semantics), (id, 1, 0));
+                let binary = program.relations.iter().find(|r| r.name == id).unwrap();
+                prop_assert_eq!(binary.arity, 2);
+            }
 
             doc.rules[2].versions[0].formula = Some("len(selected)".into());
             let error = doc.to_program_spec().unwrap_err();
@@ -1371,6 +1402,80 @@ fn only_the_retained_derivation_can_supply_a_member_alias() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn duplicate_data_relations_must_agree_on_slot_kinds_in_either_order() {
+    let mut root: RulesDocument = serde_yaml::from_str(E1).unwrap();
+    let mut roster = root.rules.remove(0);
+    roster.name = "roster".into();
+    root.rules[0].versions[0].formula = Some("len(roster)".into());
+    let mut reversed = roster.clone();
+    reversed.data_relation.as_mut().unwrap().arguments.reverse();
+
+    let check = |copies: usize| {
+        for (first, second) in [(&roster, &reversed), (&reversed, &roster)] {
+            let mut doc = root.clone();
+            doc.rules.extend(std::iter::repeat_n(first.clone(), copies));
+            let program = doc.to_program_spec().expect("matching declarations merge");
+            let kinds = &first.data_relation.as_ref().unwrap().arguments;
+            prop_assert_eq!(&program.relations[0].slot_entities, kinds);
+
+            doc.rules.push(second.clone());
+            let error = doc.to_program_spec().unwrap_err();
+            let RuleSpecError::RelationSlotEntitiesConflict {
+                name,
+                existing,
+                new,
+            } = error
+            else {
+                panic!("expected conflicting slot kinds, got {error}");
+            };
+            prop_assert_eq!(name, "roster");
+            prop_assert_eq!(&existing, kinds);
+            prop_assert_eq!(&new, &second.data_relation.as_ref().unwrap().arguments);
+        }
+        Ok(())
+    };
+    check(1).unwrap();
+    runner(8, 11).run(&(1usize..=5), check).unwrap();
+}
+
+#[test]
+fn only_the_retained_derivation_can_default_traversal_slots() {
+    let mut root: RulesDocument = serde_yaml::from_str(FILTERED).unwrap();
+    root.rules[0].data_relation.as_mut().unwrap().arguments[1] = "Person".into();
+    root.rules[1].versions[0].formula = Some("true".into());
+    let filter = root.rules[1].derived_relation.as_mut().unwrap();
+    filter.slot_entities[1] = "Person".into();
+    let defaulted = root.rules[1].clone();
+    let check = |copies: usize| {
+        for (current, related) in [(0, 1), (1, 0)] {
+            let mut doc = root.clone();
+            let filter = doc.rules[1].derived_relation.as_mut().unwrap();
+            filter.current_slot = Some(current);
+            filter.related_slot = Some(related);
+            doc.rules
+                .extend(std::iter::repeat_n(defaulted.clone(), copies));
+            let program = doc.to_program_spec().unwrap();
+            prop_assert_eq!(
+                count_traversal(&program.derived[0].semantics),
+                ("selected", current, related)
+            );
+
+            doc.rules.swap(1, root.rules.len());
+            prop_assert!(
+                matches!(
+                    doc.to_program_spec(),
+                    Err(RuleSpecError::AmbiguousDerivedRelationSlots { .. })
+                ),
+                "a retained same-kind filter must specify both slots"
+            );
+        }
+        Ok(())
+    };
+    check(1).unwrap();
+    runner(8, 12).run(&(1usize..=5), check).unwrap();
 }
 
 #[test]

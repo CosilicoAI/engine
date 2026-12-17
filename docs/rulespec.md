@@ -128,8 +128,9 @@ For a short name, the first matching group wins, in this order.
 3. Aliases for that entity in direct or transitive imports.
 4. Declarations in direct or transitive imports.
 
-Several paths to the same relation count once. Different targets in the
-winning group give `[ambiguous_relation_reference]` only when a formula
+Several paths to the same relation count once. If the winning group has
+different targets, lowering reports `[ambiguous_relation_reference]` only
+when a formula or a derived relation's source, path step or predicate
 reads the name. The error lists the targets. Rename a competing alias,
 declare the name locally or narrow the imports.
 
@@ -1088,7 +1089,8 @@ is an error.
 Relations are scoped by module, so two modules may each declare a relation of
 one name. A read of that name binds to one of them, or is refused, as
 [Relation names a module does not declare](#relation-names-a-module-does-not-declare)
-describes.
+describes. Declarations of the same relation id must agree on arity.
+If more than one supplies slot kinds, the kinds must match in tuple order.
 
 **A reserved name** (`reserved_declaration_name`). A bare `period_start` or
 `period_end` means the start or end date of the period being computed: a
