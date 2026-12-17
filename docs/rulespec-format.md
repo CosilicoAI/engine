@@ -446,10 +446,9 @@ rules:
 Relation entity typing is mandatory. Every relation an aggregate or
 membership test executes must have one entity kind per tuple slot, in tuple
 order: a `data_relation` declares them with `arguments`, and a
-`derived_relation` inherits its source's. Compiling a program that executes an untyped relation
-fails with `untyped_relation`, because the engine cannot check dataset tuples
-against slots it knows nothing about, and a tuple stored in the other
-orientation would aggregate nothing.
+`derived_relation` inherits its source's. The typing check reports
+`untyped_relation` for an executed relation without slot kinds. A tuple
+stored in the other orientation would aggregate nothing.
 
 For a two-slot relation, aggregates use the slot whose kind is the enclosing
 rule's `entity` as the current entity and the other slot as the related
@@ -469,13 +468,27 @@ An aggregate over a `derived_relation` uses the derivation's `current_slot` and
 `related_slot`. A derived relation takes its source's slot kinds; if it
 declares `slot_entities`, they must match the source's.
 
-A relation name a module aggregates without declaring it (a composition
-root, or a module relying on an import) is that module's own relation,
-separate from any same-named declaration in its imports, and it has no
-declared kinds: executing it is an `untyped_relation` error whose message
-names those declarations. Declare the relation, typed, in the module that
-aggregates it, or aggregate the imported relation through the module that
-declares it (see axiom-rules-engine#226 on aliasing).
+Only references may contain `#relation.`. Declare relations and member
+aliases with short names. A full id requires a canonical module target and
+a nonempty relation name without whitespace, control characters or another
+`#`. A valid id is final. A short name reads a local
+declaration first, then a local `member_relation` alias for the rule's
+entity, then such an alias in direct or transitive imports, then an
+imported declaration. Derived relation bodies skip the alias steps.
+
+Suppose the fictional module `us:policies/example/roster` declares
+`member_of_household` with `arguments` of `[Person, Household]`. A household
+rule importing that module can use `len(member_of_household)` to count
+tuples under `us:policies/example/roster#relation.member_of_household`.
+
+Two different targets at the winning step give
+`[ambiguous_relation_reference]` on use. Matches only outside the module
+and its imports give `[relation_not_imported]`. Both errors name the reader
+and targets. With no match, `len(missing)` in a rule gives
+`[untyped_relation]`. A count used only in a derived relation's predicate
+can fail earlier with `UnknownRelationDependency`. An undeclared relation
+in `only_related` fails the input owner check (`OnlyRelatedInput`). See
+[relation names a module does not declare](rulespec.md#relation-names-a-module-does-not-declare).
 
 The explicit format-2 compatibility loader still enforces relation typing.
 An old compiled artifact that executes an untyped relation fails with a

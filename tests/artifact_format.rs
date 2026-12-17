@@ -3,7 +3,11 @@
 //! closes and requires the format's keys, checks the identities' shapes, and
 //! refuses any `program.interface` other than the one it derives.
 
-use axiom_rules_engine::compile::{ARTIFACT_FORMAT_VERSION, CompiledProgramArtifact, EngineBuild};
+use std::collections::BTreeMap;
+
+use axiom_rules_engine::compile::{
+    ARTIFACT_FORMAT_VERSION, CompiledInputCatalogEntry, CompiledProgramArtifact, EngineBuild,
+};
 use axiom_rules_engine::spec::{InputDeclarationSpec, InputElection};
 use serde_json::{Value, json};
 
@@ -137,6 +141,77 @@ fn as_format_2(artifact: &CompiledProgramArtifact) -> Value {
         .unwrap()
         .remove("interface");
     value
+}
+
+const WEIGHT_ID: &str = "us:policies/e1#input.weight";
+
+fn stored_weight_filter() -> CompiledProgramArtifact {
+    let program = json!({
+        "relations": [
+            {"name": "roster", "arity": 2, "slot_entities": ["Person", "Household"]},
+            {"name": "us:policies/e1#selected", "arity": 2, "derivation": {
+                "source_relation": "roster", "current_slot": 1, "related_slot": 0,
+                "predicate": {
+                    "kind": "comparison", "op": "gt",
+                    "left": {"kind": "input", "name": "weight"},
+                    "right": {"kind": "literal", "value": {"kind": "integer", "value": 0}}
+                }
+            }}
+        ]
+    });
+    let mut artifact = CompiledProgramArtifact::compile(serde_json::from_value(program).unwrap())
+        .expect("the filter compiles");
+    // Pin both fields to the historical values independently of today's compiler.
+    artifact.metadata.input_catalog = vec![CompiledInputCatalogEntry {
+        slot: "weight".into(),
+        canonical_request_name: WEIGHT_ID.into(),
+        request_names: vec![WEIGHT_ID.into()],
+    }];
+    artifact.interface.as_mut().unwrap().inputs[0].legal_id = WEIGHT_ID.into();
+    artifact
+}
+
+#[test]
+fn a_filter_with_a_literal_hash_keeps_its_input_owner() {
+    let catalog = stored_weight_filter()
+        .program
+        .to_program()
+        .unwrap()
+        .input_catalog();
+    assert_eq!(
+        catalog,
+        BTreeMap::from([("weight".to_string(), vec![WEIGHT_ID.to_string()])])
+    );
+}
+
+#[test]
+fn format_3_preserves_the_stored_filter_catalog_and_interface() {
+    let wire = serde_json::to_string(&stored_weight_filter()).unwrap();
+    let loaded =
+        CompiledProgramArtifact::from_json_str(&wire).expect("metadata and interface match");
+    assert_eq!(serde_json::to_string(&loaded).unwrap(), wire);
+}
+
+#[test]
+fn format_2_reconstructs_the_stored_filter_catalog_byte_for_byte() {
+    let artifact = stored_weight_filter();
+    let mut projection = as_format_2(&artifact);
+    let stored = projection.to_string();
+    projection["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("input_catalog")
+        .expect("the stored catalog is present");
+    let rebuilt = legacy(&projection.to_string()).expect("absent catalog is reconstructed");
+    assert_eq!(
+        rebuilt.metadata.input_catalog,
+        artifact.metadata.input_catalog
+    );
+    let loaded = legacy(&stored).expect("the historical catalog is accepted");
+    assert_eq!(
+        serde_json::to_vec(&rebuilt).unwrap(),
+        serde_json::to_vec(&loaded).unwrap()
+    );
 }
 
 /// A mismatch names the older side, both formats, the artifact's engine and

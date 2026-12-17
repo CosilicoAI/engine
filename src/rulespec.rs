@@ -14,9 +14,9 @@ use crate::source::ModuleSource;
 
 use crate::spec::{
     DerivedSemanticsSpec, IndexedParameterSpec, InputDeclarationSpec, InputElection,
-    JudgmentExprSpec, ParameterVersionSpec, ProgramSpec, RelatedValueRefSpec,
-    RelationDerivationSpec, RelationPathStepSpec, RelationSpec, ScalarExprSpec, ScalarValueSpec,
-    UnitSpec, bounded_for_error, check_input_slot, check_name,
+    JudgmentExprSpec, ParameterVersionSpec, ProgramSpec, RelationDerivationSpec,
+    RelationPathStepSpec, RelationSpec, ScalarExprSpec, ScalarValueSpec, UnitSpec,
+    bounded_for_error, check_input_slot, check_name,
 };
 
 /// The only content roots admitted directly below a jurisdiction directory.
@@ -455,6 +455,11 @@ pub enum RuleSpecError {
         existing: Vec<String>,
         new: Vec<String>,
     },
+    /// All relation references that cannot be bound in the modules that read them.
+    #[error("{}", format_relation_references(references))]
+    RelationReferences {
+        references: Vec<RelationReferenceError>,
+    },
     #[error(
         "`{citing}` aggregates relation `{relation}` from entity `{entity}`, but every slot of the relation ({slot_entities:?}) holds `{entity}`, so the aggregation direction is ambiguous. Wrap the relation in a `derived_relation` whose explicit `current_slot` and `related_slot` say which side the rule aggregates from"
     )]
@@ -491,6 +496,60 @@ pub enum RuleSpecError {
     PluralCorpusCitationPaths { path: String },
     #[error("strict RuleSpec validation failed:\n{0}")]
     StrictDiagnostics(RuleSpecDiagnosticReport),
+}
+
+/// One refused read, with the declarations relevant to its diagnostic.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RelationReferenceError {
+    /// The rule or derived relation that reads the name.
+    pub citing: String,
+    pub relation: String,
+    pub code: RelationReferenceCode,
+    /// The competing targets, or those found outside the reader's scope.
+    pub declarations: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RelationReferenceCode {
+    Ambiguous,
+    NotImported,
+    InvalidId,
+}
+
+impl fmt::Display for RelationReferenceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let declarations = self
+            .declarations
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let Self {
+            citing, relation, ..
+        } = self;
+        match self.code {
+            RelationReferenceCode::Ambiguous => write!(
+                formatter,
+                "[ambiguous_relation_reference] `{citing}` reads relation `{relation}`. Matching relations are {declarations}. Use distinct aliases, declare `{relation}` locally, or narrow the imports."
+            ),
+            RelationReferenceCode::NotImported => write!(
+                formatter,
+                "[relation_not_imported] `{citing}` reads relation `{relation}`, which neither its module nor its imports declare. The program declares {declarations}. Import the declaring module or declare `{relation}` in the module that reads it."
+            ),
+            RelationReferenceCode::InvalidId => write!(
+                formatter,
+                "[invalid_relation_id] `{citing}` reads relation `{relation}`. Use a short name or a canonical module target followed by `#relation.` and a relation name."
+            ),
+        }
+    }
+}
+
+fn format_relation_references(references: &[RelationReferenceError]) -> String {
+    references
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// An error in the generated module names no rule.
@@ -675,6 +734,14 @@ pub struct RulesDocument {
     #[serde(skip)]
     #[doc(hidden)]
     pub input_origin: Option<String>,
+    /// The canonical targets each loaded module imports directly, keyed by
+    /// the module's origin (`None` for an originless composition root).
+    /// Lowering resolves a relation short name a module does not declare in
+    /// that module's own import closure. A missing entry means no imports,
+    /// including in a document assembled through the Rust API.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub module_imports: Vec<(Option<String>, Vec<String>)>,
     #[serde(default)]
     pub format: Option<String>,
     #[serde(default)]
@@ -1740,6 +1807,7 @@ pub fn load_composed_rulespec_file_with_options(
     let module_source = crate::source::FsModuleSource::from_validated_roots(roots.clone());
     let mut context = SourceLoadContext::default();
     let mut combined = RulesDocument::default();
+    let mut import_targets = Vec::with_capacity(document.imports.len());
 
     for import in &document.imports {
         let target = canonical_composed_dependency(path, import, "import")?;
@@ -1750,8 +1818,11 @@ pub fn load_composed_rulespec_file_with_options(
             ModuleSurface::Composed,
         )?;
         combined = merge_rules_documents(combined, imported);
+        import_targets.push(target);
     }
-    combined = merge_rules_documents(combined, document.without_imports());
+    let mut document = document.without_imports();
+    document.module_imports.push((None, import_targets));
+    combined = merge_rules_documents(combined, document);
     let mut outcome = combined.to_program_spec_with_options(options)?;
     let mut modules = vec![(None, text_sha256(&source))];
     modules.extend(
@@ -1889,15 +1960,21 @@ fn load_rulespec_document_from_source(
     }
     document.assign_origin_target(Some(target.to_string()));
     let mut combined = RulesDocument::default();
+    let mut import_targets = Vec::with_capacity(document.imports.len());
 
     for import in &document.imports {
         let import_target = resolve_import_target(target, import)?;
         let imported =
             load_rulespec_document_from_source(&import_target, source, context, surface)?;
         combined = merge_rules_documents(combined, imported);
+        import_targets.push(import_target);
     }
 
-    combined = merge_rules_documents(combined, document.without_imports());
+    let mut document = document.without_imports();
+    document
+        .module_imports
+        .push((Some(target.to_string()), import_targets));
+    combined = merge_rules_documents(combined, document);
     context.loaded.insert(target.to_string());
     context.stack.pop();
     Ok(combined)
@@ -1993,6 +2070,7 @@ fn merge_rules_documents(mut base: RulesDocument, extension: RulesDocument) -> R
         .push((extension.input_origin, extension.inputs));
     base.imported_input_declarations
         .extend(extension.imported_input_declarations);
+    base.module_imports.extend(extension.module_imports);
     base.units.extend(extension.units);
     base.relations.extend(extension.relations);
     base.rules.extend(extension.rules);
@@ -2876,10 +2954,11 @@ impl RulesDocument {
     /// This runs over the import-merged closure, before anything is lowered.
     ///
     /// Parameters and derived rules are classed as lowering reads them, so an
-    /// entity-free rule with a literal value is a parameter here. Duplicates
-    /// of one kind are left to the checks that already handle them:
-    /// compatible parameters merge, and a second rule or relation of a name
-    /// fails to compile. A source relation is a provenance record that no
+    /// entity-free rule with a literal value is a parameter here. Later checks
+    /// merge compatible parameters and reject duplicate rules. Relation
+    /// declarations with the same ID merge, keeping the first derivation.
+    /// Arity must match, and any supplied slot kinds must agree in
+    /// tuple order. A source relation is a provenance record that no
     /// formula reads by name, so it is not checked. Nor is an `inputs:`
     /// entry: inputs are inferred from reads, the entry only describes one,
     /// and `input_declarations` refuses an election on a slot no formula of
@@ -3038,8 +3117,8 @@ impl RulesDocument {
         let mut formula_source = String::new();
         self.write_header(&mut formula_source);
 
+        // Keep each declaration's origin for binding its own reads.
         let mut explicit_relations = Vec::new();
-        let mut relation_rewrites = HashMap::new();
         let mut table_parameters = Vec::new();
         let mut table_parameter_names = HashSet::new();
         // The names a predicate reads as rules, as rule lowering does: every
@@ -3114,15 +3193,7 @@ impl RulesDocument {
                 RuleKind::DataRelation => {
                     rule.reject_top_level_arity()?;
                     let relation = rule.to_data_relation_spec()?;
-                    if relation.name != rule.name {
-                        if let Some(origin_target) = rule.origin_target.as_deref() {
-                            relation_rewrites.insert(
-                                (origin_target.to_string(), rule.name.clone()),
-                                relation.name.clone(),
-                            );
-                        }
-                    }
-                    explicit_relations.push(relation);
+                    explicit_relations.push((rule, relation));
                 }
                 RuleKind::DerivedRelation => {
                     rule.reject_top_level_arity()?;
@@ -3131,15 +3202,7 @@ impl RulesDocument {
                         &relation_predicate_names,
                         &predicate_parameter_names,
                     )?;
-                    if relation.name != rule.name {
-                        if let Some(origin_target) = rule.origin_target.as_deref() {
-                            relation_rewrites.insert(
-                                (origin_target.to_string(), rule.name.clone()),
-                                relation.name.clone(),
-                            );
-                        }
-                    }
-                    explicit_relations.push(relation);
+                    explicit_relations.push((rule, relation));
                 }
                 RuleKind::SourceRelation => {
                     rule.reject_top_level_arity()?;
@@ -3161,33 +3224,29 @@ impl RulesDocument {
         }
         diagnostics
             .extend(self.validate_data_relation_arguments(&mut explicit_relations, &program)?);
-        self.apply_rule_ids(&mut program);
-        // Derived relation bodies must be present when their local source and
-        // predicate references are resolved against the declaring module.
-        append_missing_relations(&mut program, &explicit_relations)?;
-        rewrite_relation_references(&mut program, &relation_rewrites, &explicit_relations)?;
+        self.apply_rule_ids(&mut program, &parameter_classes);
+        // Bind reads before an inferred short name can merge with a bare
+        // declaration at the root and take its arity or its tuples.
+        let scope = RelationScope::new(self, &explicit_relations);
+        rewrite_relation_references(&mut program, &scope, &mut explicit_relations)?;
         append_missing_units(&mut program, &self.units);
         apply_source_relation_sets(&mut program, &self.rules)?;
-        check_filtered_entity_member_aliases(&program)?;
-        rewrite_filtered_entity_member_aliases(&mut program);
         // Resolved names can be longer than the spellings counted in the
         // formula. This also charges each selected-year read the id binding
         // gives it below.
         program.check_expressions()?;
-        let defaulted_slots = self
-            .rules
-            .iter()
-            .filter(|rule| matches!(rule.kind, Some(RuleKind::DerivedRelation)))
-            .filter(|rule| {
-                rule.derived_relation.as_ref().is_some_and(|derived| {
-                    derived.current_slot.is_none() || derived.related_slot.is_none()
-                })
-            })
-            .map(|rule| rule.canonical_relation_id())
-            .collect::<HashSet<_>>();
+        // Only inferred relations are present so far. Keep the ones still
+        // read under their short names, then add every declaration.
+        if !explicit_relations.is_empty() {
+            let used = used_relation_names(&program);
+            program
+                .relations
+                .retain(|relation| used.contains(&relation.name));
+            append_missing_relations(&mut program, &explicit_relations)?;
+        }
         crate::relation_direction::resolve(
             &mut program,
-            &defaulted_slots,
+            &scope.defaulted_slots,
             &self.inputs,
             self.input_origin.as_deref(),
             &self.imported_input_declarations,
@@ -3306,7 +3365,7 @@ impl RulesDocument {
 
     fn validate_data_relation_arguments(
         &self,
-        relations: &mut [RelationSpec],
+        relations: &mut [(&RuleDefinition, RelationSpec)],
         lowered_program: &ProgramSpec,
     ) -> Result<Vec<RuleSpecDiagnostic>, RuleSpecError> {
         // The engine deliberately has no global entity-kind registry. The
@@ -3336,7 +3395,9 @@ impl RulesDocument {
         };
         let mut diagnostics = Vec::new();
 
-        for rule in &self.rules {
+        // Keep each declaration's kinds on its own schema until the merge
+        // checks declarations with the same canonical ID for conflicts.
+        for (rule, relation) in relations {
             if !matches!(rule.kind, Some(RuleKind::DataRelation)) {
                 continue;
             }
@@ -3406,18 +3467,19 @@ impl RulesDocument {
                 });
             }
 
-            let relation_name = rule.canonical_relation_id();
-            let relation = relations
-                .iter_mut()
-                .find(|relation| relation.name == relation_name)
-                .expect("every data relation rule was lowered before validation");
             relation.slot_entities = data_relation.arguments.clone();
         }
         Ok(diagnostics)
     }
 
-    fn apply_rule_ids(&self, program: &mut ProgramSpec) {
-        for rule in &self.rules {
+    fn apply_rule_ids(&self, program: &mut ProgramSpec, classes: &[Option<bool>]) {
+        for (rule, class) in self.rules.iter().zip(classes) {
+            // validate_declaration_names already separates parameters and
+            // derived rules by lowered kind. Provenance records may share
+            // either name, but have no executable to label.
+            if class.is_none() {
+                continue;
+            }
             // A rule's declared `rounding:` mode rides onto the lowered derived
             // spec here (after the formula round-trip), mirroring how ids are
             // reattached by name. The mode is validated against the unit later
@@ -3805,7 +3867,22 @@ impl RuleDefinition {
         })
     }
 
+    // Check the literal spelling before canonicalization. Otherwise a root
+    // can give its own declaration the id (and owner) of an imported one.
+    fn validate_relation_name(&self, name: &str, kind: &'static str) -> Result<(), RuleSpecError> {
+        if name.contains("#relation.") {
+            return Err(RuleSpecError::ReservedDeclarationName {
+                kind,
+                name: name.to_string(),
+                path: self.source_path(),
+                reason: "only references can use `#relation.` and declarations must use a short name",
+            });
+        }
+        Ok(())
+    }
+
     fn to_data_relation_spec(&self) -> Result<RelationSpec, RuleSpecError> {
+        self.validate_relation_name(&self.name, "a data relation")?;
         let data_relation =
             self.data_relation
                 .as_ref()
@@ -3833,11 +3910,15 @@ impl RuleDefinition {
         relation_predicate_names: &HashSet<String>,
         parameter_names: &HashSet<String>,
     ) -> Result<RelationSpec, RuleSpecError> {
+        self.validate_relation_name(&self.name, "a derived relation")?;
         let derived_relation = self.derived_relation.as_ref().ok_or_else(|| {
             RuleSpecError::MissingDerivedRelation {
                 name: self.name.clone(),
             }
         })?;
+        if let Some(alias) = &derived_relation.member_relation {
+            self.validate_relation_name(alias, "a `member_relation` alias")?;
+        }
         // Keep the legacy missing-arity refusal and its ordering unchanged.
         if derived_relation.source_path.is_none() && derived_relation.arity.is_none() {
             return Err(RuleSpecError::MissingDerivedRelationArity {
@@ -3847,7 +3928,14 @@ impl RuleDefinition {
         let source_relation = derived_relation
             .source_relation
             .as_deref()
-            .map(str::trim)
+            // Scope resolution validates full IDs verbatim, like path steps.
+            .map(|source| {
+                if source.contains("#relation.") {
+                    source
+                } else {
+                    source.trim()
+                }
+            })
             .filter(|source| !source.is_empty())
             .map(str::to_string);
         if derived_relation.source_relation.is_some() && derived_relation.source_path.is_some() {
@@ -4287,9 +4375,9 @@ fn append_missing_units(program: &mut ProgramSpec, units: &[UnitSpec]) {
 
 fn append_missing_relations(
     program: &mut ProgramSpec,
-    relations: &[RelationSpec],
+    relations: &[(&RuleDefinition, RelationSpec)],
 ) -> Result<(), RuleSpecError> {
-    for relation in relations {
+    for (_, relation) in relations {
         if let Some(existing) = program
             .relations
             .iter_mut()
@@ -4539,383 +4627,291 @@ fn find_set_binding(program: &ProgramSpec, reference: &str) -> Option<SetBinding
         })
 }
 
-/// Replacing an alias lengthens every read of it. Refuse a rule that would
-/// outgrow the expression limits before any rule is rewritten.
-fn check_filtered_entity_member_aliases(program: &ProgramSpec) -> Result<(), RuleSpecError> {
-    let aliases = program.member_aliases();
-    if !aliases.is_empty() {
-        program.check_expressions_with(&aliases)?;
-    }
-    Ok(())
+/// A declaration can supply its own name and an alias restricted to
+/// formulas on one filtered entity.
+struct RelationBinding<'a> {
+    rule: &'a RuleDefinition,
+    alias_for: Option<&'a str>,
 }
 
-fn rewrite_filtered_entity_member_aliases(program: &mut ProgramSpec) {
-    let aliases = program
-        .relations
-        .iter()
-        .filter_map(|relation| {
-            let derivation = relation.derivation.as_ref()?;
-            Some((
-                derivation.entity.as_ref()?.clone(),
-                derivation.member_relation.as_ref()?.clone(),
-                relation.name.clone(),
-            ))
-        })
-        .collect::<Vec<(String, String, String)>>();
-    if aliases.is_empty() {
-        return;
-    }
+struct RelationScope<'a> {
+    names: HashMap<&'a str, Vec<RelationBinding<'a>>>,
+    closures: HashMap<Option<&'a str>, BTreeSet<&'a str>>,
+    defaulted_slots: HashSet<String>,
+}
 
-    for derived in &mut program.derived {
-        for (entity, alias, relation_name) in &aliases {
-            if &derived.entity != entity {
+enum RelationResolution {
+    Keep,
+    Bind(String),
+    Alias(String),
+    Refuse(RelationReferenceCode, Vec<String>),
+}
+
+impl<'a> RelationScope<'a> {
+    fn new(document: &'a RulesDocument, relations: &[(&'a RuleDefinition, RelationSpec)]) -> Self {
+        let mut names = HashMap::<&str, Vec<RelationBinding<'_>>>::new();
+        let mut derivations = HashSet::new();
+        let mut defaulted_slots = HashSet::new();
+        for &(rule, ref relation) in relations {
+            // append_missing_relations keeps the first derivation for each
+            // canonical id, even when that derivation has no member alias.
+            if relation.derivation.is_some() && !derivations.insert(relation.name.as_str()) {
                 continue;
             }
-            match &mut derived.semantics {
-                DerivedSemanticsSpec::Scalar { expr } => {
-                    rewrite_relation_alias_in_scalar(expr, alias, relation_name);
+            names.entry(&rule.name).or_default().push(RelationBinding {
+                rule,
+                alias_for: None,
+            });
+            if matches!(rule.kind, Some(RuleKind::DerivedRelation))
+                && let Some(filter) = &rule.derived_relation
+            {
+                if filter.current_slot.is_none() || filter.related_slot.is_none() {
+                    defaulted_slots.insert(relation.name.clone());
                 }
-                DerivedSemanticsSpec::Judgment { expr } => {
-                    rewrite_relation_alias_in_judgment(expr, alias, relation_name);
+                if let (Some(entity), Some(alias)) = (&filter.entity, &filter.member_relation) {
+                    names.entry(alias).or_default().push(RelationBinding {
+                        rule,
+                        alias_for: Some(entity),
+                    });
                 }
             }
-            for version in &mut derived.versions {
-                match &mut version.semantics {
-                    DerivedSemanticsSpec::Scalar { expr } => {
-                        rewrite_relation_alias_in_scalar(expr, alias, relation_name);
-                    }
-                    DerivedSemanticsSpec::Judgment { expr } => {
-                        rewrite_relation_alias_in_judgment(expr, alias, relation_name);
-                    }
+        }
+        let mut direct = HashMap::<Option<&str>, BTreeSet<&str>>::new();
+        for (module, imports) in &document.module_imports {
+            direct
+                .entry(module.as_deref())
+                .or_default()
+                .extend(imports.iter().map(String::as_str));
+        }
+        let mut closures = HashMap::new();
+        for (module, imports) in &direct {
+            let mut closure = BTreeSet::new();
+            let mut pending = imports.iter().copied().collect::<Vec<_>>();
+            while let Some(import) = pending.pop() {
+                if closure.insert(import)
+                    && let Some(next) = direct.get(&Some(import))
+                {
+                    pending.extend(next.iter().copied());
                 }
             }
+            closures.insert(*module, closure);
+        }
+        Self {
+            names,
+            closures,
+            defaulted_slots,
         }
     }
 
-    let alias_names = aliases
-        .into_iter()
-        .map(|(_, alias, _)| alias)
-        .collect::<HashSet<String>>();
-    let used_relations = used_relation_names(program);
-    program.relations.retain(|relation| {
-        !alias_names.contains(&relation.name) || used_relations.contains(&relation.name)
-    });
-}
-
-fn rewrite_relation_alias_in_scalar(expr: &mut ScalarExprSpec, alias: &str, relation_name: &str) {
-    match expr {
-        ScalarExprSpec::Literal { .. }
-        | ScalarExprSpec::InputForYear { .. }
-        | ScalarExprSpec::Input { .. }
-        | ScalarExprSpec::Derived { .. }
-        | ScalarExprSpec::RoleInput { .. }
-        | ScalarExprSpec::RoleDerived { .. }
-        | ScalarExprSpec::PeriodStart
-        | ScalarExprSpec::PeriodEnd => {}
-        ScalarExprSpec::InputOrElse { default: _, .. } => {}
-        ScalarExprSpec::ParameterLookup { index, .. }
-        | ScalarExprSpec::Ceil { value: index }
-        | ScalarExprSpec::Floor { value: index }
-        | ScalarExprSpec::CalendarYearsToMonths { years: index } => {
-            rewrite_relation_alias_in_scalar(index, alias, relation_name);
+    /// Derived relation bodies have no rule entity and cannot see aliases.
+    fn resolve(
+        &self,
+        module: Option<&str>,
+        entity: Option<&str>,
+        relation: &str,
+    ) -> RelationResolution {
+        use RelationResolution::*;
+        if let Some((target, name)) = relation.split_once("#relation.") {
+            // Relation names can be paths or contain hyphens, even when
+            // they cannot be written as formula identifiers.
+            if validate_module_target(target).is_err()
+                || name.is_empty()
+                || name.contains('#')
+                || name.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Refuse(RelationReferenceCode::InvalidId, Vec::new());
+            }
+            return Keep;
         }
-        ScalarExprSpec::Add { items }
-        | ScalarExprSpec::Max { items }
-        | ScalarExprSpec::Min { items } => {
-            for item in items {
-                rewrite_relation_alias_in_scalar(item, alias, relation_name);
+        let Some(bindings) = self.names.get(relation) else {
+            return Keep;
+        };
+        let imports = self.closures.get(&module);
+        let mut local_aliases = BTreeSet::new();
+        let mut imported_aliases = BTreeSet::new();
+        let mut imported = BTreeSet::new();
+        let mut outside = BTreeSet::new();
+        for binding in bindings {
+            if binding.alias_for.is_some() && binding.alias_for != entity {
+                continue;
+            }
+            let owner = binding.rule.origin_target.as_deref();
+            let name = binding.rule.canonical_relation_id();
+            if owner == module {
+                if binding.alias_for.is_none() {
+                    return Bind(name);
+                }
+                local_aliases.insert(name);
+            } else if owner.is_some_and(|m| imports.is_some_and(|set| set.contains(m))) {
+                if binding.alias_for.is_some() {
+                    imported_aliases.insert(name);
+                } else {
+                    imported.insert(name);
+                }
+            } else {
+                outside.insert(name);
             }
         }
-        ScalarExprSpec::Sub { left, right }
-        | ScalarExprSpec::Mul { left, right }
-        | ScalarExprSpec::Div { left, right } => {
-            rewrite_relation_alias_in_scalar(left, alias, relation_name);
-            rewrite_relation_alias_in_scalar(right, alias, relation_name);
-        }
-        ScalarExprSpec::DateAddDays { date, days } => {
-            rewrite_relation_alias_in_scalar(date, alias, relation_name);
-            rewrite_relation_alias_in_scalar(days, alias, relation_name);
-        }
-        ScalarExprSpec::DateAddMonths { date, months } => {
-            rewrite_relation_alias_in_scalar(date, alias, relation_name);
-            rewrite_relation_alias_in_scalar(months, alias, relation_name);
-        }
-        ScalarExprSpec::DateAddYears { date, years } => {
-            rewrite_relation_alias_in_scalar(date, alias, relation_name);
-            rewrite_relation_alias_in_scalar(years, alias, relation_name);
-        }
-        ScalarExprSpec::DaysBetween { from, to } => {
-            rewrite_relation_alias_in_scalar(from, alias, relation_name);
-            rewrite_relation_alias_in_scalar(to, alias, relation_name);
-        }
-        ScalarExprSpec::OnlyRelated { relation, .. } => {
-            if relation == alias {
-                *relation = relation_name.to_string();
+        // Only the first nonempty group matters. A diamond or a repeated
+        // declaration of the same target is still a single choice.
+        for (mut targets, via_alias) in [
+            (local_aliases, true),
+            (imported_aliases, true),
+            (imported, false),
+        ] {
+            if targets.len() > 1 {
+                return Refuse(
+                    RelationReferenceCode::Ambiguous,
+                    targets.into_iter().collect(),
+                );
+            }
+            if let Some(target) = targets.pop_first() {
+                return if via_alias {
+                    Alias(target)
+                } else {
+                    Bind(target)
+                };
             }
         }
-        ScalarExprSpec::CountRelated {
-            relation,
-            where_clause,
-            ..
-        } => {
-            if relation == alias {
-                *relation = relation_name.to_string();
-            }
-            if let Some(where_clause) = where_clause {
-                rewrite_relation_alias_in_judgment(where_clause, alias, relation_name);
-            }
-        }
-        ScalarExprSpec::SumRelated {
-            relation,
-            where_clause,
-            ..
-        }
-        | ScalarExprSpec::ExtremeRelated {
-            relation,
-            where_clause,
-            ..
-        }
-        | ScalarExprSpec::SingleRelated {
-            relation,
-            where_clause,
-            ..
-        } => {
-            if relation == alias {
-                *relation = relation_name.to_string();
-            }
-            if let Some(where_clause) = where_clause {
-                rewrite_relation_alias_in_judgment(where_clause, alias, relation_name);
-            }
-        }
-        ScalarExprSpec::If {
-            condition,
-            then_expr,
-            else_expr,
-        } => {
-            rewrite_relation_alias_in_judgment(condition, alias, relation_name);
-            rewrite_relation_alias_in_scalar(then_expr, alias, relation_name);
-            rewrite_relation_alias_in_scalar(else_expr, alias, relation_name);
-        }
-        ScalarExprSpec::NoMatch { subject, patterns } => {
-            rewrite_relation_alias_in_scalar(subject, alias, relation_name);
-            for pattern in patterns {
-                rewrite_relation_alias_in_scalar(pattern, alias, relation_name);
-            }
-        }
-        ScalarExprSpec::OverPeriods { value, n, .. } => {
-            rewrite_relation_alias_in_scalar(value, alias, relation_name);
-            if let Some(n) = n {
-                rewrite_relation_alias_in_scalar(n, alias, relation_name);
-            }
+        if !outside.is_empty() {
+            Refuse(
+                RelationReferenceCode::NotImported,
+                outside.into_iter().collect(),
+            )
+        } else {
+            Keep
         }
     }
 }
 
-fn rewrite_relation_alias_in_judgment(
-    expr: &mut JudgmentExprSpec,
-    alias: &str,
-    relation_name: &str,
-) {
-    match expr {
-        JudgmentExprSpec::Comparison { left, right, .. } => {
-            rewrite_relation_alias_in_scalar(left, alias, relation_name);
-            rewrite_relation_alias_in_scalar(right, alias, relation_name);
-        }
-        JudgmentExprSpec::Derived { .. }
-        | JudgmentExprSpec::RoleDerived { .. }
-        | JudgmentExprSpec::SameEntity { .. } => {}
-        JudgmentExprSpec::RelationMember { relation, .. }
-        | JudgmentExprSpec::RelationAtom { relation, .. } => {
-            if relation == alias {
-                *relation = relation_name.to_string();
-            }
-        }
-        JudgmentExprSpec::Exists { relation, body, .. } => {
-            if relation == alias {
-                *relation = relation_name.to_string();
-            }
-            rewrite_relation_alias_in_judgment(body, alias, relation_name);
-        }
-        JudgmentExprSpec::And { items }
-        | JudgmentExprSpec::Or { items }
-        | JudgmentExprSpec::ExactlyOne { items } => {
-            for item in items {
-                rewrite_relation_alias_in_judgment(item, alias, relation_name);
-            }
-        }
-        JudgmentExprSpec::Not { item } => {
-            rewrite_relation_alias_in_judgment(item, alias, relation_name);
-        }
-    }
+/// Which kind of node reads a relation name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelationSite {
+    /// A related aggregation (`len`, `count_where`, `sum`, `min`, `only`, …).
+    /// In a rule's formula, lowering also synthesizes a two-slot relation of
+    /// the name it reads.
+    Aggregation,
+    /// A membership test, atom, `exists` generator, derived relation source
+    /// or path step.
+    Other,
 }
 
+/// Rewrite every relation short name a rule or derived relation reads to
+/// the relation it resolves to in its module ([`RelationScope`]).
 fn rewrite_relation_references(
     program: &mut ProgramSpec,
-    rewrites: &HashMap<(String, String), String>,
-    explicit_relations: &[RelationSpec],
+    scope: &RelationScope<'_>,
+    explicit_relations: &mut [(&RuleDefinition, RelationSpec)],
 ) -> Result<(), RuleSpecError> {
-    if rewrites.is_empty() {
+    if scope.names.is_empty() {
         return Ok(());
     }
-    let inferred_arities: HashMap<String, usize> = program
+    let declared = explicit_relations
+        .iter()
+        .map(|(_, relation)| (relation.name.clone(), relation.arity))
+        .collect::<HashMap<_, _>>();
+    // Check the inferred arity only for reads of a declaration by name.
+    let synthesized = program
         .relations
         .iter()
         .map(|relation| (relation.name.clone(), relation.arity))
-        .collect();
-    let explicit_arities: HashMap<String, usize> = explicit_relations
-        .iter()
-        .map(|relation| (relation.name.clone(), relation.arity))
-        .collect();
-    for ((_, short_name), canonical_name) in rewrites {
-        let Some(inferred_arity) = inferred_arities.get(short_name) else {
-            continue;
-        };
-        let Some(explicit_arity) = explicit_arities.get(canonical_name) else {
-            continue;
-        };
-        if inferred_arity != explicit_arity {
-            return Err(RuleSpecError::RelationArityConflict {
-                name: canonical_name.clone(),
-                existing: *inferred_arity,
-                new: *explicit_arity,
-            });
+        .collect::<HashMap<_, _>>();
+    let mut refused = BTreeSet::new();
+    let mut arity_conflict = None;
+    let mut resolve = |relation: &mut String,
+                       site: RelationSite,
+                       module: Option<&str>,
+                       citing: &str,
+                       entity: Option<&str>| {
+        match scope.resolve(module, entity, relation) {
+            RelationResolution::Keep => {}
+            // The two-slot placeholder describes the alias. The filter
+            // supplies its own arity and traversal slots.
+            RelationResolution::Alias(name) => *relation = name,
+            RelationResolution::Bind(name) => {
+                if entity.is_some()
+                    && site == RelationSite::Aggregation
+                    && let (Some(inferred), Some(declared)) =
+                        (synthesized.get(relation.as_str()), declared.get(&name))
+                    && inferred != declared
+                    && arity_conflict.is_none()
+                {
+                    arity_conflict = Some(RuleSpecError::RelationArityConflict {
+                        name: name.clone(),
+                        existing: *inferred,
+                        new: *declared,
+                    });
+                }
+                *relation = name;
+            }
+            RelationResolution::Refuse(code, declarations) => {
+                refused.insert(RelationReferenceError {
+                    citing: citing.to_string(),
+                    relation: relation.clone(),
+                    code,
+                    declarations,
+                });
+            }
         }
-    }
-    let namespaced_short_names: HashSet<String> = rewrites
-        .keys()
-        .map(|(_, relation)| relation.clone())
-        .collect();
-    let unambiguous_short_rewrites = unambiguous_relation_rewrites(rewrites);
-    let derived_origin_targets = derived_origin_targets(program);
+    };
+
     for derived in &mut program.derived {
-        let Some(origin_target) = derived
-            .id
-            .as_deref()
-            .and_then(|id| id.split_once('#').map(|(target, _)| target))
-        else {
-            continue;
+        let citing = derived.id.as_deref().unwrap_or(&derived.name);
+        let module = citing.split_once('#').map(|(target, _)| target);
+        let mut visit = |relation: &mut String, site: RelationSite| {
+            resolve(relation, site, module, citing, Some(&derived.entity));
         };
-        match &mut derived.semantics {
-            DerivedSemanticsSpec::Scalar { expr } => {
-                rewrite_scalar_relation_references(
-                    expr,
-                    origin_target,
-                    rewrites,
-                    &unambiguous_short_rewrites,
-                    &derived_origin_targets,
-                );
-            }
-            DerivedSemanticsSpec::Judgment { expr } => {
-                rewrite_judgment_relation_references(
-                    expr,
-                    origin_target,
-                    rewrites,
-                    &unambiguous_short_rewrites,
-                    &derived_origin_targets,
-                );
-            }
-        }
-        for version in &mut derived.versions {
-            match &mut version.semantics {
-                DerivedSemanticsSpec::Scalar { expr } => {
-                    rewrite_scalar_relation_references(
-                        expr,
-                        origin_target,
-                        rewrites,
-                        &unambiguous_short_rewrites,
-                        &derived_origin_targets,
-                    );
-                }
+        for semantics in std::iter::once(&mut derived.semantics).chain(
+            derived
+                .versions
+                .iter_mut()
+                .map(|version| &mut version.semantics),
+        ) {
+            match semantics {
+                DerivedSemanticsSpec::Scalar { expr } => visit_scalar_relations(expr, &mut visit),
                 DerivedSemanticsSpec::Judgment { expr } => {
-                    rewrite_judgment_relation_references(
-                        expr,
-                        origin_target,
-                        rewrites,
-                        &unambiguous_short_rewrites,
-                        &derived_origin_targets,
-                    );
+                    visit_judgment_relations(expr, &mut visit);
                 }
             }
         }
     }
-    for relation in &mut program.relations {
-        let Some(origin_target) = relation
-            .name
-            .split_once("#relation.")
-            .map(|(target, _)| target)
-        else {
+    // Like the alias index, resolve only the first derivation per id.
+    // append_missing_relations still checks every declaration's schema.
+    let mut rewritten = HashSet::new();
+    for (rule, relation) in explicit_relations {
+        let Some(derivation) = &mut relation.derivation else {
             continue;
         };
-        if let Some(derivation) = &mut relation.derivation {
-            if let Some(source) = &mut derivation.source_relation {
-                rewrite_relation_name(source, origin_target, rewrites);
-            }
-            for step in derivation.source_path.iter_mut().flatten() {
-                rewrite_relation_name(&mut step.relation, origin_target, rewrites);
-            }
-            rewrite_judgment_relation_references(
-                &mut derivation.predicate,
-                origin_target,
-                rewrites,
-                &unambiguous_short_rewrites,
-                &derived_origin_targets,
-            );
+        let citing = &relation.name;
+        if !rewritten.insert(citing) {
+            continue;
         }
+        let module = rule.origin_target.as_deref();
+        let mut visit = |name: &mut String, site: RelationSite| {
+            resolve(name, site, module, citing, None);
+        };
+        if let Some(source) = &mut derivation.source_relation {
+            visit(source, RelationSite::Other);
+        }
+        for step in derivation.source_path.iter_mut().flatten() {
+            visit(&mut step.relation, RelationSite::Other);
+        }
+        visit_judgment_relations(&mut derivation.predicate, &mut visit);
     }
-    let used_relations = used_relation_names(program);
-    program.relations.retain(|relation| {
-        !namespaced_short_names.contains(&relation.name) || used_relations.contains(&relation.name)
-    });
+    if !refused.is_empty() {
+        return Err(RuleSpecError::RelationReferences {
+            references: refused.into_iter().collect(),
+        });
+    }
+    if let Some(error) = arity_conflict {
+        return Err(error);
+    }
+    // Direct reads have passed their arity checks. A placeholder from a
+    // different module's read must not constrain a filter reached by alias.
+    program
+        .relations
+        .retain(|relation| !declared.contains_key(&relation.name));
     Ok(())
-}
-
-fn unambiguous_relation_rewrites(
-    rewrites: &HashMap<(String, String), String>,
-) -> HashMap<String, String> {
-    let mut candidates: HashMap<String, Option<String>> = HashMap::new();
-    for ((_, short_name), canonical_name) in rewrites {
-        candidates
-            .entry(short_name.clone())
-            .and_modify(|candidate| {
-                if candidate.as_deref() != Some(canonical_name.as_str()) {
-                    *candidate = None;
-                }
-            })
-            .or_insert_with(|| Some(canonical_name.clone()));
-    }
-    candidates
-        .into_iter()
-        .filter_map(|(short_name, canonical_name)| {
-            canonical_name.map(|canonical_name| (short_name, canonical_name))
-        })
-        .collect()
-}
-
-fn derived_origin_targets(program: &ProgramSpec) -> HashMap<String, String> {
-    let mut candidates: HashMap<String, Option<String>> = HashMap::new();
-    for derived in &program.derived {
-        let Some(origin_target) = derived
-            .id
-            .as_deref()
-            .and_then(|id| id.split_once('#').map(|(target, _)| target.to_string()))
-        else {
-            continue;
-        };
-        candidates
-            .entry(derived.name.clone())
-            .and_modify(|candidate| {
-                if candidate.as_ref() != Some(&origin_target) {
-                    *candidate = None;
-                }
-            })
-            .or_insert(Some(origin_target));
-    }
-    candidates
-        .into_iter()
-        .filter_map(|(name, origin_target)| {
-            origin_target.map(|origin_target| (name, origin_target))
-        })
-        .collect()
 }
 
 fn used_relation_names(program: &ProgramSpec) -> HashSet<String> {
@@ -5082,194 +5078,81 @@ fn collect_judgment_relation_names(expr: &JudgmentExprSpec, names: &mut HashSet<
     }
 }
 
-fn rewrite_scalar_relation_references(
+/// Call `visit` on every relation name `expr` reads, with the kind of node
+/// that reads it.
+fn visit_scalar_relations(
     expr: &mut ScalarExprSpec,
-    origin_target: &str,
-    rewrites: &HashMap<(String, String), String>,
-    unambiguous_short_rewrites: &HashMap<String, String>,
-    derived_origin_targets: &HashMap<String, String>,
+    visit: &mut dyn FnMut(&mut String, RelationSite),
 ) {
     match expr {
         ScalarExprSpec::Literal { .. }
-        | ScalarExprSpec::InputForYear { .. }
         | ScalarExprSpec::Input { .. }
+        | ScalarExprSpec::InputForYear { .. }
+        | ScalarExprSpec::InputOrElse { .. }
         | ScalarExprSpec::Derived { .. }
         | ScalarExprSpec::RoleInput { .. }
         | ScalarExprSpec::RoleDerived { .. }
         | ScalarExprSpec::PeriodStart
         | ScalarExprSpec::PeriodEnd => {}
-        ScalarExprSpec::InputOrElse { default: _, .. } => {}
-        ScalarExprSpec::ParameterLookup { index, .. }
-        | ScalarExprSpec::Ceil { value: index }
-        | ScalarExprSpec::Floor { value: index }
-        | ScalarExprSpec::CalendarYearsToMonths { years: index } => {
-            rewrite_scalar_relation_references(
-                index,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
+        ScalarExprSpec::ParameterLookup { index: value, .. }
+        | ScalarExprSpec::Ceil { value }
+        | ScalarExprSpec::Floor { value }
+        | ScalarExprSpec::CalendarYearsToMonths { years: value } => {
+            visit_scalar_relations(value, visit)
         }
         ScalarExprSpec::Add { items }
         | ScalarExprSpec::Max { items }
         | ScalarExprSpec::Min { items } => {
             for item in items {
-                rewrite_scalar_relation_references(
-                    item,
-                    origin_target,
-                    rewrites,
-                    unambiguous_short_rewrites,
-                    derived_origin_targets,
-                );
+                visit_scalar_relations(item, visit);
             }
         }
         ScalarExprSpec::Sub { left, right }
         | ScalarExprSpec::Mul { left, right }
-        | ScalarExprSpec::Div { left, right } => {
-            rewrite_scalar_relation_references(
-                left,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-            rewrite_scalar_relation_references(
-                right,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
+        | ScalarExprSpec::Div { left, right }
+        | ScalarExprSpec::DateAddDays {
+            date: left,
+            days: right,
         }
-        ScalarExprSpec::DateAddDays { date, days } => {
-            rewrite_scalar_relation_references(
-                date,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-            rewrite_scalar_relation_references(
-                days,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
+        | ScalarExprSpec::DateAddMonths {
+            date: left,
+            months: right,
         }
-        ScalarExprSpec::DateAddMonths { date, months } => {
-            rewrite_scalar_relation_references(
-                date,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-            rewrite_scalar_relation_references(
-                months,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
+        | ScalarExprSpec::DateAddYears {
+            date: left,
+            years: right,
         }
-        ScalarExprSpec::DateAddYears { date, years } => {
-            rewrite_scalar_relation_references(
-                date,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-            rewrite_scalar_relation_references(
-                years,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
+        | ScalarExprSpec::DaysBetween {
+            from: left,
+            to: right,
+        } => {
+            visit_scalar_relations(left, visit);
+            visit_scalar_relations(right, visit);
         }
-        ScalarExprSpec::DaysBetween { from, to } => {
-            rewrite_scalar_relation_references(
-                from,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-            rewrite_scalar_relation_references(
-                to,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-        }
-        ScalarExprSpec::OnlyRelated { relation, .. } => {
-            rewrite_relation_name(relation, origin_target, rewrites);
-        }
+        ScalarExprSpec::OnlyRelated { relation, .. } => visit(relation, RelationSite::Aggregation),
         ScalarExprSpec::CountRelated {
             relation,
             where_clause,
             ..
-        } => {
-            if !rewrite_relation_name(relation, origin_target, rewrites)
-                && related_aggregation_uses_imported_derived(
-                    None,
-                    where_clause.as_deref(),
-                    origin_target,
-                    derived_origin_targets,
-                )
-            {
-                rewrite_unambiguous_relation_name(relation, unambiguous_short_rewrites);
-            }
-            if let Some(where_clause) = where_clause {
-                rewrite_judgment_relation_references(
-                    where_clause,
-                    origin_target,
-                    rewrites,
-                    unambiguous_short_rewrites,
-                    derived_origin_targets,
-                );
-            }
         }
-        ScalarExprSpec::SumRelated {
+        | ScalarExprSpec::SumRelated {
             relation,
-            value,
             where_clause,
             ..
         }
         | ScalarExprSpec::ExtremeRelated {
             relation,
-            value,
             where_clause,
             ..
         }
         | ScalarExprSpec::SingleRelated {
             relation,
-            value,
             where_clause,
             ..
         } => {
-            if !rewrite_relation_name(relation, origin_target, rewrites)
-                && related_aggregation_uses_imported_derived(
-                    Some(value),
-                    where_clause.as_deref(),
-                    origin_target,
-                    derived_origin_targets,
-                )
-            {
-                rewrite_unambiguous_relation_name(relation, unambiguous_short_rewrites);
-            }
+            visit(relation, RelationSite::Aggregation);
             if let Some(where_clause) = where_clause {
-                rewrite_judgment_relation_references(
-                    where_clause,
-                    origin_target,
-                    rewrites,
-                    unambiguous_short_rewrites,
-                    derived_origin_targets,
-                );
+                visit_judgment_relations(where_clause, visit);
             }
         }
         ScalarExprSpec::If {
@@ -5277,320 +5160,53 @@ fn rewrite_scalar_relation_references(
             then_expr,
             else_expr,
         } => {
-            rewrite_judgment_relation_references(
-                condition,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-            rewrite_scalar_relation_references(
-                then_expr,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-            rewrite_scalar_relation_references(
-                else_expr,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
+            visit_judgment_relations(condition, visit);
+            visit_scalar_relations(then_expr, visit);
+            visit_scalar_relations(else_expr, visit);
         }
         ScalarExprSpec::NoMatch { subject, patterns } => {
-            rewrite_scalar_relation_references(
-                subject,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
+            visit_scalar_relations(subject, visit);
             for pattern in patterns {
-                rewrite_scalar_relation_references(
-                    pattern,
-                    origin_target,
-                    rewrites,
-                    unambiguous_short_rewrites,
-                    derived_origin_targets,
-                );
+                visit_scalar_relations(pattern, visit);
             }
         }
         ScalarExprSpec::OverPeriods { value, n, .. } => {
-            rewrite_scalar_relation_references(
-                value,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
+            visit_scalar_relations(value, visit);
             if let Some(n) = n {
-                rewrite_scalar_relation_references(
-                    n,
-                    origin_target,
-                    rewrites,
-                    unambiguous_short_rewrites,
-                    derived_origin_targets,
-                );
+                visit_scalar_relations(n, visit);
             }
         }
     }
 }
 
-fn rewrite_judgment_relation_references(
+/// [`visit_scalar_relations`] for a judgment.
+fn visit_judgment_relations(
     expr: &mut JudgmentExprSpec,
-    origin_target: &str,
-    rewrites: &HashMap<(String, String), String>,
-    unambiguous_short_rewrites: &HashMap<String, String>,
-    derived_origin_targets: &HashMap<String, String>,
+    visit: &mut dyn FnMut(&mut String, RelationSite),
 ) {
     match expr {
         JudgmentExprSpec::Comparison { left, right, .. } => {
-            rewrite_scalar_relation_references(
-                left,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-            rewrite_scalar_relation_references(
-                right,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
+            visit_scalar_relations(left, visit);
+            visit_scalar_relations(right, visit);
         }
         JudgmentExprSpec::Derived { .. }
         | JudgmentExprSpec::RoleDerived { .. }
         | JudgmentExprSpec::SameEntity { .. } => {}
-        JudgmentExprSpec::RelationMember { relation, .. } => {
-            rewrite_relation_name(relation, origin_target, rewrites);
-        }
-        JudgmentExprSpec::RelationAtom { relation, .. } => {
-            // Atoms name declared relations, including imported declarations.
-            // Prefer a declaration in the predicate's own module, then an
-            // imported name only when it identifies exactly one relation.
-            if !rewrite_relation_name(relation, origin_target, rewrites) {
-                rewrite_unambiguous_relation_name(relation, unambiguous_short_rewrites);
-            }
-        }
+        JudgmentExprSpec::RelationMember { relation, .. }
+        | JudgmentExprSpec::RelationAtom { relation, .. } => visit(relation, RelationSite::Other),
         JudgmentExprSpec::Exists { relation, body, .. } => {
-            if !rewrite_relation_name(relation, origin_target, rewrites) {
-                rewrite_unambiguous_relation_name(relation, unambiguous_short_rewrites);
-            }
-            rewrite_judgment_relation_references(
-                body,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
+            visit(relation, RelationSite::Other);
+            visit_judgment_relations(body, visit);
         }
         JudgmentExprSpec::And { items }
         | JudgmentExprSpec::Or { items }
         | JudgmentExprSpec::ExactlyOne { items } => {
             for item in items {
-                rewrite_judgment_relation_references(
-                    item,
-                    origin_target,
-                    rewrites,
-                    unambiguous_short_rewrites,
-                    derived_origin_targets,
-                );
+                visit_judgment_relations(item, visit);
             }
         }
-        JudgmentExprSpec::Not { item } => {
-            rewrite_judgment_relation_references(
-                item,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-        }
+        JudgmentExprSpec::Not { item } => visit_judgment_relations(item, visit),
     }
-}
-
-fn rewrite_relation_name(
-    relation: &mut String,
-    origin_target: &str,
-    rewrites: &HashMap<(String, String), String>,
-) -> bool {
-    if let Some(rewrite) = rewrites.get(&(origin_target.to_string(), relation.clone())) {
-        *relation = rewrite.clone();
-        true
-    } else {
-        false
-    }
-}
-
-fn rewrite_unambiguous_relation_name(
-    relation: &mut String,
-    unambiguous_short_rewrites: &HashMap<String, String>,
-) -> bool {
-    if relation.contains("#relation.") {
-        return false;
-    }
-    if let Some(rewrite) = unambiguous_short_rewrites.get(relation) {
-        *relation = rewrite.clone();
-        true
-    } else {
-        false
-    }
-}
-
-fn related_aggregation_uses_imported_derived(
-    value: Option<&RelatedValueRefSpec>,
-    where_clause: Option<&JudgmentExprSpec>,
-    origin_target: &str,
-    derived_origin_targets: &HashMap<String, String>,
-) -> bool {
-    if let Some(RelatedValueRefSpec::Derived { name }) = value {
-        if derived_reference_is_imported(name, origin_target, derived_origin_targets) {
-            return true;
-        }
-    }
-    where_clause
-        .map(|expr| judgment_uses_imported_derived(expr, origin_target, derived_origin_targets))
-        .unwrap_or(false)
-}
-
-fn judgment_uses_imported_derived(
-    expr: &JudgmentExprSpec,
-    origin_target: &str,
-    derived_origin_targets: &HashMap<String, String>,
-) -> bool {
-    match expr {
-        JudgmentExprSpec::Comparison { left, right, .. } => {
-            scalar_uses_imported_derived(left, origin_target, derived_origin_targets)
-                || scalar_uses_imported_derived(right, origin_target, derived_origin_targets)
-        }
-        JudgmentExprSpec::Derived { name } | JudgmentExprSpec::RoleDerived { name, .. } => {
-            derived_reference_is_imported(name, origin_target, derived_origin_targets)
-        }
-        JudgmentExprSpec::RelationMember { .. }
-        | JudgmentExprSpec::RelationAtom { .. }
-        | JudgmentExprSpec::SameEntity { .. } => false,
-        JudgmentExprSpec::And { items }
-        | JudgmentExprSpec::Or { items }
-        | JudgmentExprSpec::ExactlyOne { items } => items.iter().any(|item| {
-            judgment_uses_imported_derived(item, origin_target, derived_origin_targets)
-        }),
-        JudgmentExprSpec::Not { item } | JudgmentExprSpec::Exists { body: item, .. } => {
-            judgment_uses_imported_derived(item, origin_target, derived_origin_targets)
-        }
-    }
-}
-
-fn scalar_uses_imported_derived(
-    expr: &ScalarExprSpec,
-    origin_target: &str,
-    derived_origin_targets: &HashMap<String, String>,
-) -> bool {
-    match expr {
-        ScalarExprSpec::Literal { .. }
-        | ScalarExprSpec::InputForYear { .. }
-        | ScalarExprSpec::Input { .. }
-        | ScalarExprSpec::InputOrElse { .. }
-        | ScalarExprSpec::RoleInput { .. }
-        | ScalarExprSpec::PeriodStart
-        | ScalarExprSpec::PeriodEnd => false,
-        ScalarExprSpec::Derived { name } | ScalarExprSpec::RoleDerived { name, .. } => {
-            derived_reference_is_imported(name, origin_target, derived_origin_targets)
-        }
-        ScalarExprSpec::ParameterLookup { index, .. }
-        | ScalarExprSpec::Ceil { value: index }
-        | ScalarExprSpec::Floor { value: index }
-        | ScalarExprSpec::CalendarYearsToMonths { years: index } => {
-            scalar_uses_imported_derived(index, origin_target, derived_origin_targets)
-        }
-        ScalarExprSpec::Add { items }
-        | ScalarExprSpec::Max { items }
-        | ScalarExprSpec::Min { items } => items
-            .iter()
-            .any(|item| scalar_uses_imported_derived(item, origin_target, derived_origin_targets)),
-        ScalarExprSpec::Sub { left, right }
-        | ScalarExprSpec::Mul { left, right }
-        | ScalarExprSpec::Div { left, right } => {
-            scalar_uses_imported_derived(left, origin_target, derived_origin_targets)
-                || scalar_uses_imported_derived(right, origin_target, derived_origin_targets)
-        }
-        ScalarExprSpec::DateAddDays { date, days } => {
-            scalar_uses_imported_derived(date, origin_target, derived_origin_targets)
-                || scalar_uses_imported_derived(days, origin_target, derived_origin_targets)
-        }
-        ScalarExprSpec::DateAddMonths { date, months } => {
-            scalar_uses_imported_derived(date, origin_target, derived_origin_targets)
-                || scalar_uses_imported_derived(months, origin_target, derived_origin_targets)
-        }
-        ScalarExprSpec::DateAddYears { date, years } => {
-            scalar_uses_imported_derived(date, origin_target, derived_origin_targets)
-                || scalar_uses_imported_derived(years, origin_target, derived_origin_targets)
-        }
-        ScalarExprSpec::DaysBetween { from, to } => {
-            scalar_uses_imported_derived(from, origin_target, derived_origin_targets)
-                || scalar_uses_imported_derived(to, origin_target, derived_origin_targets)
-        }
-        ScalarExprSpec::OnlyRelated { .. } => false,
-        ScalarExprSpec::CountRelated { where_clause, .. } => where_clause
-            .as_deref()
-            .map(|expr| judgment_uses_imported_derived(expr, origin_target, derived_origin_targets))
-            .unwrap_or(false),
-        ScalarExprSpec::SumRelated {
-            value,
-            where_clause,
-            ..
-        }
-        | ScalarExprSpec::ExtremeRelated {
-            value,
-            where_clause,
-            ..
-        }
-        | ScalarExprSpec::SingleRelated {
-            value,
-            where_clause,
-            ..
-        } => related_aggregation_uses_imported_derived(
-            Some(value),
-            where_clause.as_deref(),
-            origin_target,
-            derived_origin_targets,
-        ),
-        ScalarExprSpec::If {
-            condition,
-            then_expr,
-            else_expr,
-        } => {
-            judgment_uses_imported_derived(condition, origin_target, derived_origin_targets)
-                || scalar_uses_imported_derived(then_expr, origin_target, derived_origin_targets)
-                || scalar_uses_imported_derived(else_expr, origin_target, derived_origin_targets)
-        }
-        ScalarExprSpec::NoMatch { subject, patterns } => {
-            scalar_uses_imported_derived(subject, origin_target, derived_origin_targets)
-                || patterns.iter().any(|pattern| {
-                    scalar_uses_imported_derived(pattern, origin_target, derived_origin_targets)
-                })
-        }
-        ScalarExprSpec::OverPeriods { value, n, .. } => {
-            scalar_uses_imported_derived(value, origin_target, derived_origin_targets)
-                || n.as_deref().is_some_and(|n| {
-                    scalar_uses_imported_derived(n, origin_target, derived_origin_targets)
-                })
-        }
-    }
-}
-
-fn derived_reference_is_imported(
-    name: &str,
-    origin_target: &str,
-    derived_origin_targets: &HashMap<String, String>,
-) -> bool {
-    derived_origin_targets
-        .get(name)
-        .map(|derived_origin| derived_origin != origin_target)
-        .unwrap_or(false)
 }
 
 fn write_metadata(out: &mut String, key: &str, value: Option<&str>) {

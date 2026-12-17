@@ -788,14 +788,15 @@ impl<'a> Checker<'a> {
         };
         let arity = schema.arity;
         let Some(kinds) = self.slot_kinds.get(relation).map(<[String]>::to_vec) else {
-            // A short name aggregated by a module that does not declare it is
-            // its own relation, distinct from same-named declarations.
+            // Raw IR and older artifacts can retain an unbound short
+            // name alongside scoped declarations. A root can also declare
+            // its own bare relation without giving it slot kinds.
             let namesakes = self.namesakes(relation);
             let namesakes = if namesakes.is_empty() {
                 String::new()
             } else {
                 format!(
-                    " It is not declared in the module that aggregates it, so it is a separate relation from the same-named {}; declare it there with `arguments`, or aggregate the declared relation through a module that declares it.",
+                    " Tuples supplied under the same-named {} do not reach this relation. If a module declares it locally, type that declaration with `arguments`, or remove the local declaration to read the imported relation.",
                     namesakes.join(", ")
                 )
             };
