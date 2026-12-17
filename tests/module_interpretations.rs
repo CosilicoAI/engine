@@ -638,6 +638,26 @@ fn supplied_null_status_records_are_rejected() {
     }
 }
 
+/// An oversized id, alternative id, affected name, blank field or date is
+/// quoted as its first 64 bytes and its length, not copied whole.
+#[test]
+fn errors_quote_oversized_values_bounded() {
+    let bytes = 120_001;
+    let invalid = || json!(format!("A{}", "a".repeat(bytes - 1)));
+    for (pointer, value) in [
+        ("/id", invalid()),
+        ("/alternatives/0/id", invalid()),
+        ("/affects/0", json!("x".repeat(bytes))),
+        ("/question", json!(" ".repeat(bytes))),
+        ("/ruling/date", json!("2".repeat(bytes))),
+    ] {
+        let mut entry = valid_entry("confirmed");
+        set(&mut entry, pointer, value);
+        let error = load_entry(entry).expect_err("refused").to_string();
+        assert!(error.len() < 400, "{pointer}: {} bytes", error.len());
+    }
+}
+
 #[test]
 fn all_unresolved_affects_names_are_reported_together() {
     assert_loads(valid_entry("open"));

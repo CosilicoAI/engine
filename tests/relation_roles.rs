@@ -178,6 +178,16 @@ proptest! {
         let error = resolve_import_target("us:policies/root", &path).unwrap_err().to_string();
         prop_assert!(error.contains(&path[..offset]) && error.len() < 200);
         prop_assert!(error.contains(&path.len().to_string()));
+
+        // The whole import, fragment included, has the same limit.
+        let fragment = "a".repeat(bytes - "us:policies/root#".len());
+        let import = format!("us:policies/root#{fragment}");
+        let resolved = resolve_import_target("us:policies/root", &import);
+        prop_assert_eq!(resolved.is_ok(), bytes <= MAX_NAME_BYTES);
+        if let Err(error) = resolved {
+            let error = error.to_string();
+            prop_assert!(error.len() < 200 && error.contains(&import.len().to_string()));
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
 use chrono::NaiveDate;
@@ -255,6 +255,16 @@ pub(crate) fn name_prefix(name: &str) -> &str {
     &name[..end]
 }
 
+/// A caller-supplied string as an error quotes it: whole up to
+/// [`MAX_NAME_BYTES`], otherwise its [`name_prefix`] and its length.
+pub(crate) fn bounded_for_error(value: &str) -> String {
+    if value.len() > MAX_NAME_BYTES {
+        format!("{}… ({} bytes)", name_prefix(value), value.len())
+    } else {
+        value.to_string()
+    }
+}
+
 pub(crate) fn check_name(kind: &'static str, name: &str) -> Result<(), SpecError> {
     if name.len() > MAX_NAME_BYTES {
         return Err(SpecError::NameTooLong {
@@ -347,7 +357,10 @@ impl ProgramSpec {
         Ok(())
     }
 
-    fn expressions(&self) -> impl Iterator<Item = (&str, Option<&str>, Expression<'_>)> {
+    /// Each expression with its owner's name, id and, for a rule, entity.
+    fn expressions(
+        &self,
+    ) -> impl Iterator<Item = (&str, Option<&str>, Option<&str>, Expression<'_>)> {
         self.derived
             .iter()
             .flat_map(|derived| {
@@ -357,6 +370,7 @@ impl ProgramSpec {
                         (
                             derived.name.as_str(),
                             derived.id.as_deref(),
+                            Some(derived.entity.as_str()),
                             Expression::Semantics(semantics),
                         )
                     })
@@ -366,16 +380,45 @@ impl ProgramSpec {
                     (
                         relation.name.as_str(),
                         Some(relation.name.as_str()),
+                        None,
                         Expression::Judgment(&derivation.predicate),
                     )
                 })
             }))
     }
 
+    /// The filtered member aliases RuleSpec lowering replaces in rules after
+    /// `sets` has copied them (`rulespec::rewrite_filtered_entity_member_aliases`),
+    /// by entity, with the most bytes a read of each holds while it is
+    /// replaced. Lowering applies the relations in order to every read, so a
+    /// read can pass through several aliases; this follows them from the last
+    /// relation back.
+    pub(crate) fn member_aliases(&self) -> MemberAliases<'_> {
+        let mut aliases = MemberAliases::new();
+        for relation in self.relations.iter().rev() {
+            let Some(derivation) = &relation.derivation else {
+                continue;
+            };
+            let (Some(entity), Some(alias)) = (
+                derivation.entity.as_deref(),
+                derivation.member_relation.as_deref(),
+            ) else {
+                continue;
+            };
+            let entity = aliases.entry(entity).or_default();
+            let later = entity
+                .get(relation.name.as_str())
+                .copied()
+                .unwrap_or(relation.name.len());
+            entity.insert(alias, alias.len().max(later));
+        }
+        aliases
+    }
+
     /// Check depth first. This walk stops at the first level past the limit,
     /// however deep the input is.
     pub fn check_expression_depth(&self) -> Result<(), SpecError> {
-        for (name, _, expression) in self.expressions() {
+        for (name, _, _, expression) in self.expressions() {
             if expression.deeper_than(MAX_EXPRESSION_DEPTH) {
                 return Err(SpecError::ExpressionTooDeep {
                     location: expression.location(name),
@@ -388,11 +431,24 @@ impl ProgramSpec {
 
     /// Check depth before counting the nodes and payload of each expansion.
     pub fn check_expressions(&self) -> Result<(), SpecError> {
+        self.check_expressions_with(&MemberAliases::new())
+    }
+
+    /// [`Self::check_expressions`], counting each rule's reads of a filtered
+    /// member alias as the relation id lowering will replace it with.
+    pub(crate) fn check_resolved_expressions(&self) -> Result<(), SpecError> {
+        self.check_expressions_with(&self.member_aliases())
+    }
+
+    pub(crate) fn check_expressions_with(
+        &self,
+        aliases: &MemberAliases<'_>,
+    ) -> Result<(), SpecError> {
         self.check_names()?;
         self.check_expression_depth()?;
-        for (name, id, expression) in self.expressions() {
+        for (name, id, entity, expression) in self.expressions() {
             expression
-                .runtime_size(id)?
+                .runtime_size(id, entity.and_then(|entity| aliases.get(entity)))?
                 .check(MAX_EXPRESSION_SIZE, || expression.location(name))?;
         }
         Ok(())
@@ -415,7 +471,7 @@ impl ProgramSpec {
             {
                 return Err(SpecError::InvalidSourceSha256 {
                     location: "program.module.source_verification".to_string(),
-                    value: digest.to_string(),
+                    value: bounded_for_error(digest),
                 });
             }
         }
@@ -586,7 +642,7 @@ fn validate_public_rule_id(
     if !valid {
         return Err(SpecError::InvalidPublicRuleId {
             location: location.to_string(),
-            value: value.to_string(),
+            value: bounded_for_error(value),
         });
     }
     Ok(())
@@ -596,7 +652,7 @@ fn validate_citation_path(location: &str, value: &str) -> Result<(), SpecError> 
     if !crate::rulespec::is_canonical_corpus_citation_path(value) {
         return Err(SpecError::InvalidCorpusCitationPath {
             location: location.to_string(),
-            value: value.to_string(),
+            value: bounded_for_error(value),
         });
     }
     Ok(())
@@ -1248,21 +1304,35 @@ pub struct DerivedSpec {
 }
 
 impl DerivedSpec {
-    /// Check the entire pin before making any copies of its value.
-    pub(crate) fn check_pin(&self, value: &ScalarValueSpec) -> Result<(), SpecError> {
-        let wrapper = ExpressionSize::nodes(PIN_NODES) + ExpressionSize::literal(value);
-        for semantics in std::iter::once(&self.semantics)
+    fn all_semantics(&self) -> impl Iterator<Item = &DerivedSemanticsSpec> {
+        std::iter::once(&self.semantics)
             .chain(self.versions.iter().map(|version| &version.semantics))
-        {
+    }
+
+    /// Whether the rule and every version still fit the depth limit once a
+    /// pin wraps them. The original becomes the else branch, one level below
+    /// the `if`.
+    pub(crate) fn check_pin_depth(&self) -> Result<(), SpecError> {
+        for semantics in self.all_semantics() {
             let original = Expression::Semantics(semantics);
-            // The original becomes the else branch, one level below the if.
             if original.deeper_than(MAX_EXPRESSION_DEPTH - 1) {
                 return Err(SpecError::ExpressionTooDeep {
                     location: original.location(&self.name),
                     max: MAX_EXPRESSION_DEPTH,
                 });
             }
-            (original.runtime_size(self.id.as_deref())? + wrapper)
+        }
+        Ok(())
+    }
+
+    /// Check the size of the entire pin before making any copies of its
+    /// value. Callers check [`Self::check_pin_depth`] on every pinned rule
+    /// first, as the depth check of the wrapped program ran first.
+    pub(crate) fn check_pin_size(&self, value: &ScalarValueSpec) -> Result<(), SpecError> {
+        let wrapper = ExpressionSize::nodes(PIN_NODES) + ExpressionSize::literal(value);
+        for semantics in self.all_semantics() {
+            let original = Expression::Semantics(semantics);
+            (original.runtime_size(self.id.as_deref(), None)? + wrapper)
                 .check(MAX_EXPRESSION_SIZE, || original.location(&self.name))?;
         }
         Ok(())
@@ -1475,6 +1545,10 @@ pub enum DerivedSemanticsSpec {
     Judgment { expr: JudgmentExprSpec },
 }
 
+/// For each entity, its rules' filtered member aliases and the most bytes a
+/// read of each holds (see [`ProgramSpec::member_aliases`]).
+pub(crate) type MemberAliases<'a> = HashMap<&'a str, HashMap<&'a str, usize>>;
+
 /// An expression a program holds: a rule's, or a derived relation's predicate.
 enum Expression<'a> {
     Semantics(&'a DerivedSemanticsSpec),
@@ -1497,21 +1571,91 @@ impl Expression<'_> {
         }
     }
 
-    fn runtime_size(&self, id: Option<&str>) -> Result<ExpressionSize, SpecError> {
-        // A read declares an input even without an explicit inputs block.
-        let origin = id.and_then(crate::model::public_rule_target);
-        let mut valid = Ok(());
-        let mut input = |slot: &str| {
-            if valid.is_ok() {
-                valid = check_input_slot(origin, slot);
-            }
+    /// The size once resolution has replaced the names it reads. `aliases`
+    /// are the owning rule's filtered member aliases.
+    fn runtime_size(
+        &self,
+        id: Option<&str>,
+        aliases: Option<&HashMap<&str, usize>>,
+    ) -> Result<ExpressionSize, SpecError> {
+        let mut names = Names {
+            aliases,
+            // Binding qualifies a rule's selected-year reads with its module.
+            module: match self {
+                Self::Semantics(_) => id
+                    .and_then(|id| id.split_once('#'))
+                    .map(|(module, _)| module),
+                Self::Judgment(_) => None,
+            },
+            // A read declares an input even without an explicit inputs block.
+            origin: id.and_then(crate::model::public_rule_target),
+            valid: Ok(()),
         };
         let size = match self {
-            Self::Semantics(DerivedSemanticsSpec::Scalar { expr }) => expr.measure(&mut input),
-            Self::Semantics(DerivedSemanticsSpec::Judgment { expr }) => expr.measure(&mut input),
-            Self::Judgment(expr) => expr.measure(&mut input),
+            Self::Semantics(DerivedSemanticsSpec::Scalar { expr }) => expr.measure(&mut names),
+            Self::Semantics(DerivedSemanticsSpec::Judgment { expr }) => expr.measure(&mut names),
+            Self::Judgment(expr) => expr.measure(&mut names),
         };
-        valid.map(|()| size)
+        names.valid.map(|()| size)
+    }
+}
+
+/// What resolution will do to the names an expression reads, so the count
+/// charges each name at the length it will have.
+struct Names<'a> {
+    /// The filtered member aliases of the rule's entity, each with the most
+    /// bytes a read of it holds while lowering replaces it.
+    aliases: Option<&'a HashMap<&'a str, usize>>,
+    /// The module whose `#input.` id a selected-year read becomes.
+    module: Option<&'a str>,
+    /// The module whose input ids an input slot must fit.
+    origin: Option<&'a str>,
+    valid: Result<(), SpecError>,
+}
+
+impl Default for Names<'_> {
+    /// Names as they are, for expressions no resolution will rewrite.
+    fn default() -> Self {
+        Self {
+            aliases: None,
+            module: None,
+            origin: None,
+            valid: Ok(()),
+        }
+    }
+}
+
+impl Names<'_> {
+    fn input(&mut self, slot: &str) {
+        if self.valid.is_ok() {
+            self.valid = check_input_slot(self.origin, slot);
+        }
+    }
+
+    /// A relation read, as written or as the longest relation id an alias
+    /// becomes on the way to its final relation.
+    fn relation(&self, relation: &str) -> ExpressionSize {
+        ExpressionSize::payload(
+            self.aliases
+                .and_then(|aliases| aliases.get(relation))
+                .copied()
+                .unwrap_or(relation.len()),
+        )
+    }
+
+    /// A selected-year read as `<module>#input.<slot>`, the id binding gives
+    /// it. An id already in that form counts once.
+    fn input_for_year(&mut self, name: &str) -> ExpressionSize {
+        let (slot, prefix) = match name.rsplit_once("#input.") {
+            Some((_, slot)) => (slot, 0),
+            None => (
+                name,
+                self.module
+                    .map_or(0, |module| module.len().saturating_add("#input.".len())),
+            ),
+        };
+        self.input(slot);
+        ExpressionSize::payload(prefix.saturating_add(name.len()))
     }
 }
 
@@ -1599,13 +1743,21 @@ impl ScalarValueSpec {
         Ok(())
     }
 
+    /// [`Self::check_literal`] without building an error.
+    pub(crate) fn converts(&self) -> bool {
+        match self {
+            Self::Decimal { value } => Decimal::from_str(value).is_ok(),
+            _ => true,
+        }
+    }
+
     fn to_model(&self) -> Result<ScalarValue, SpecError> {
         match self {
             Self::Bool { value } => Ok(ScalarValue::Bool(*value)),
             Self::Integer { value } => Ok(ScalarValue::Integer(*value)),
             Self::Decimal { value } => Ok(ScalarValue::Decimal(Decimal::from_str(value).map_err(
                 |_| SpecError::InvalidDecimal {
-                    literal: value.clone(),
+                    literal: bounded_for_error(value),
                 },
             )?)),
             Self::Text { value } => Ok(ScalarValue::Text(value.clone())),
@@ -1932,9 +2084,13 @@ impl ExpressionSize {
     }
 
     pub(crate) fn text(value: &str) -> Self {
+        Self::payload(value.len())
+    }
+
+    fn payload(bytes: usize) -> Self {
         Self {
             nodes: 0,
-            bytes: u64::try_from(value.len()).unwrap_or(u64::MAX),
+            bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
         }
     }
 
@@ -1950,11 +2106,15 @@ impl ExpressionSize {
     /// Charge a fixed two 64-bit words per term on every target so artifact
     /// admission agrees across native and wasm builds.
     pub(crate) fn atom(relation: &str, arity: usize) -> Self {
-        Self::text(relation)
-            + Self {
-                nodes: 1,
-                bytes: u64::try_from(arity).unwrap_or(u64::MAX).saturating_mul(16),
-            }
+        Self::text(relation) + Self::atom_terms(arity)
+    }
+
+    /// A relation atom without its name.
+    fn atom_terms(arity: usize) -> Self {
+        Self {
+            nodes: 1,
+            bytes: u64::try_from(arity).unwrap_or(u64::MAX).saturating_mul(16),
+        }
     }
 
     /// One `or`, n `and`s and n(n-1) `not`s, plus n copies of each operand.
@@ -1991,69 +2151,63 @@ impl ScalarExprSpec {
     /// as literals. Check depth before recursing through the expression.
     #[cfg(test)]
     pub(crate) fn runtime_size(&self) -> ExpressionSize {
-        self.measure(&mut |_| {})
+        self.measure(&mut Names::default())
     }
 
-    fn measure(&self, input: &mut dyn FnMut(&str)) -> ExpressionSize {
+    fn measure(&self, names: &mut Names<'_>) -> ExpressionSize {
         use ExpressionSize as Size;
-        let sum = |items: &[ScalarExprSpec], input: &mut dyn FnMut(&str)| {
-            items.iter().map(|item| item.measure(input)).sum::<Size>()
+        let sum = |items: &[ScalarExprSpec], names: &mut Names<'_>| {
+            items.iter().map(|item| item.measure(names)).sum::<Size>()
         };
-        let related = |value: &RelatedValueRefSpec, input: &mut dyn FnMut(&str)| match value {
+        let related = |value: &RelatedValueRefSpec, names: &mut Names<'_>| match value {
             RelatedValueRefSpec::Input { name } => {
-                input(name);
+                names.input(name);
                 Size::text(name)
             }
             RelatedValueRefSpec::Derived { name } => Size::text(name),
         };
-        let clause = |expr: &Option<Box<JudgmentExprSpec>>, input: &mut dyn FnMut(&str)| {
+        let clause = |expr: &Option<Box<JudgmentExprSpec>>, names: &mut Names<'_>| {
             expr.as_deref()
-                .map(|expr| expr.measure(input))
+                .map(|expr| expr.measure(names))
                 .unwrap_or_default()
         };
         Size::nodes(1)
             + match self {
                 Self::Literal { value } => Size::literal(value),
                 Self::Input { name } | Self::RoleInput { name, .. } => {
-                    input(name);
+                    names.input(name);
                     Size::text(name)
                 }
-                Self::InputForYear { input: name, .. } => {
-                    input(
-                        name.rsplit_once("#input.")
-                            .map_or(name.as_str(), |(_, slot)| slot),
-                    );
-                    Size::text(name)
-                }
+                Self::InputForYear { input, .. } => names.input_for_year(input),
                 Self::Derived { name } | Self::RoleDerived { name, .. } => Size::text(name),
                 Self::InputOrElse { name, default } => {
-                    input(name);
+                    names.input(name);
                     Size::text(name) + Size::literal(default)
                 }
                 Self::PeriodStart | Self::PeriodEnd => Size::default(),
                 Self::ParameterLookup { parameter, index } => {
-                    Size::text(parameter) + index.measure(input)
+                    Size::text(parameter) + index.measure(names)
                 }
                 Self::Add { items } | Self::Max { items } | Self::Min { items } => {
-                    sum(items, input)
+                    sum(items, names)
                 }
                 Self::Sub { left, right }
                 | Self::Mul { left, right }
-                | Self::Div { left, right } => left.measure(input) + right.measure(input),
-                Self::Ceil { value } | Self::Floor { value } => value.measure(input),
-                Self::CalendarYearsToMonths { years } => years.measure(input),
+                | Self::Div { left, right } => left.measure(names) + right.measure(names),
+                Self::Ceil { value } | Self::Floor { value } => value.measure(names),
+                Self::CalendarYearsToMonths { years } => years.measure(names),
                 Self::DateAddDays { date, days: by }
                 | Self::DateAddMonths { date, months: by }
-                | Self::DateAddYears { date, years: by } => date.measure(input) + by.measure(input),
-                Self::DaysBetween { from, to } => from.measure(input) + to.measure(input),
+                | Self::DateAddYears { date, years: by } => date.measure(names) + by.measure(names),
+                Self::DaysBetween { from, to } => from.measure(names) + to.measure(names),
                 Self::OnlyRelated {
                     relation, value, ..
-                } => Size::text(relation) + related(value, input),
+                } => names.relation(relation) + related(value, names),
                 Self::CountRelated {
                     relation,
                     where_clause,
                     ..
-                } => Size::text(relation) + clause(where_clause, input),
+                } => names.relation(relation) + clause(where_clause, names),
                 Self::SumRelated {
                     relation,
                     value,
@@ -2071,19 +2225,19 @@ impl ScalarExprSpec {
                     value,
                     where_clause,
                     ..
-                } => Size::text(relation) + related(value, input) + clause(where_clause, input),
+                } => names.relation(relation) + related(value, names) + clause(where_clause, names),
                 Self::If {
                     condition,
                     then_expr,
                     else_expr,
-                } => condition.measure(input) + then_expr.measure(input) + else_expr.measure(input),
+                } => condition.measure(names) + then_expr.measure(names) + else_expr.measure(names),
                 Self::NoMatch { subject, patterns } => {
-                    subject.measure(input) + sum(patterns, input)
+                    subject.measure(names) + sum(patterns, names)
                 }
                 Self::OverPeriods { value, n, .. } => {
-                    value.measure(input)
+                    value.measure(names)
                         + n.as_deref()
-                            .map(|expr| expr.measure(input))
+                            .map(|expr| expr.measure(names))
                             .unwrap_or_default()
                 }
             }
@@ -2409,33 +2563,34 @@ impl JudgmentExprSpec {
     /// Size after conversion, including the full `exactly_one` expansion.
     #[cfg(test)]
     pub(crate) fn runtime_size(&self) -> ExpressionSize {
-        self.measure(&mut |_| {})
+        self.measure(&mut Names::default())
     }
 
-    fn measure(&self, input: &mut dyn FnMut(&str)) -> ExpressionSize {
+    fn measure(&self, names: &mut Names<'_>) -> ExpressionSize {
         use ExpressionSize as Size;
-        let sum = |items: &[JudgmentExprSpec], input: &mut dyn FnMut(&str)| {
-            items.iter().map(|item| item.measure(input)).sum::<Size>()
+        let sum = |items: &[JudgmentExprSpec], names: &mut Names<'_>| {
+            items.iter().map(|item| item.measure(names)).sum::<Size>()
         };
         let one = Size::nodes(1);
         match self {
-            Self::Derived { name }
-            | Self::RelationMember { relation: name, .. }
-            | Self::RoleDerived { name, .. } => one + Size::text(name),
+            Self::Derived { name } | Self::RoleDerived { name, .. } => one + Size::text(name),
+            Self::RelationMember { relation, .. } => one + names.relation(relation),
             Self::SameEntity { .. } => one,
-            Self::RelationAtom { relation, terms } => Size::atom(relation, terms.len()),
+            Self::RelationAtom { relation, terms } => {
+                names.relation(relation) + Size::atom_terms(terms.len())
+            }
             Self::Exists {
                 relation,
                 terms,
                 body,
                 ..
-            } => Size::atom(relation, terms.len()) + body.measure(input),
+            } => names.relation(relation) + Size::atom_terms(terms.len()) + body.measure(names),
             Self::Comparison { left, right, .. } => {
-                one + left.measure(input) + right.measure(input)
+                one + left.measure(names) + right.measure(names)
             }
-            Self::And { items } | Self::Or { items } => one + sum(items, input),
-            Self::Not { item } => one + item.measure(input),
-            Self::ExactlyOne { items } => sum(items, input).exactly_one(items.len()),
+            Self::And { items } | Self::Or { items } => one + sum(items, names),
+            Self::Not { item } => one + item.measure(names),
+            Self::ExactlyOne { items } => sum(items, names).exactly_one(items.len()),
         }
     }
 

@@ -335,6 +335,27 @@ fn format_3_checks_the_shape_of_its_identities() {
     load(&omitted).expect("an artifact without a RuleSpec source loads");
 }
 
+/// An identity value too long to be valid is quoted by its first 64 bytes
+/// and its length.
+#[test]
+fn identity_errors_quote_a_bounded_value() {
+    let base = serde_json::to_value(compiled()).unwrap();
+    let long = format!("us:policies/{}", "x".repeat(120_000 - "us:policies/".len()));
+    let mut target = base.clone();
+    target["source_closure"]["modules"][0]["target"] = json!(long);
+    let mut digest = base.clone();
+    digest["source_closure"]["modules"][0]["sha256"] = json!("0".repeat(120_000));
+    let mut commit = base.clone();
+    commit["engine_build"] = json!({"commit": "0".repeat(120_000), "dirty": false});
+    for (case, value) in [("target", target), ("digest", digest), ("commit", commit)] {
+        let error = refused(&value, case);
+        assert!(
+            error.len() < 400 && error.contains("120000 bytes"),
+            "{case}: {error}"
+        );
+    }
+}
+
 /// Invariant 5. For every key of every interface object, changing its value,
 /// removing it (nullable keys included) and adding an unknown key are each
 /// refused at load. The keys are enumerated from the emitted block, not

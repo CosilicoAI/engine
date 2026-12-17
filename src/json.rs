@@ -5,8 +5,8 @@
 //! than that. A formula may nest [`MAX_FORMULA_DEPTH`] levels, and its lowered
 //! tree serializes to as many as two levels of JSON for each: a sum is an
 //! object holding its terms in an array. So `compile` wrote artifacts the
-//! loader refused, from a sum of 61 terms or an `elif` chain of 119 branches
-//! up.
+//! loader refused, from a sum of 62 terms, an `and` chain of 61 terms or an
+//! `elif` chain of 119 branches up.
 //!
 //! [`from_str`] reads JSON nested up to [`MAX_JSON_DEPTH`] levels. It counts
 //! how deep the document's brackets nest first, in a loop, and only then

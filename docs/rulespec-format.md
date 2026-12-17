@@ -633,15 +633,18 @@ reports its kind, not its date.
 
 ## Nesting depth and size
 
-Rule, relation, parameter, unit, entity and input names, relation aliases
-and input slots are limited to 1,024 UTF-8 bytes (`spec::MAX_NAME_BYTES`).
-The loader checks each root and imported module target before asking
-`ModuleSource` to load it or attaching it to any rules. The qualified id,
-including the module target, must also fit. The engine checks merged
-declarations before lowering formulas and checks inferred input slots
-when measuring the resulting expressions. Name errors show up to the
-first 64 bytes, ending on a whole character. The compiler includes the
-byte length of an oversized root target or import string.
+Rule, relation, parameter, unit, entity and input names, relation aliases,
+input slots, import strings and source relation references are limited to
+1,024 UTF-8 bytes (`spec::MAX_NAME_BYTES`). The loader checks each root and
+imported module target before asking `ModuleSource` to load it or attaching
+it to any rules. The qualified id, including the module target, must also
+fit. The engine checks merged declarations before lowering formulas and
+checks inferred input slots when measuring the resulting expressions. Name
+errors show up to the first 64 bytes, ending on a whole character. An
+error that quotes a module target, import, corpus citation path,
+interpretation id or field, source digest, public rule id, artifact key,
+engine commit or decimal literal shows one longer than 1,024 bytes as its
+first 64 bytes and its byte length.
 
 A formula nests at most 128 levels (`rulespec::MAX_FORMULA_DEPTH`). A deeper
 one fails with `formula nests more than 128 levels deep; split it into
@@ -693,20 +696,22 @@ that lowering checks and discards. The count for `exactly_one` with n
 operands includes n copies of each operand, even though conversion to the
 runtime program makes those copies later.
 
-Resolution can replace a short name with a longer id. When a module uses
-`sets`, the engine checks the resolved expressions before the first
-assignment copies a rule into a target. The final expression check
-still runs after relation resolution.
+Resolution can replace a short name with a longer id. Lowering replaces a
+read of a filtered member alias with the relation it names, and binding
+qualifies a selected-year input read as `<module>#input.<slot>`. The size
+check charges each such read at that length. It runs before the first
+`sets` assignment copies a rule into a target, again before any alias is
+replaced, and once more after the aliases are replaced.
 
 RuleSpec allows 99,995 nodes per formula (`spec::MAX_FORMULA_SIZE`),
 leaving five nodes for a request pin. A pin wraps the original in
 `if 0 == 0 then <literal> else <original>`. The original must fit in
 130 levels, and the wrapper and original together must fit both size
 limits. Programs supplied directly can use all 100,000 nodes without
-a pin. Before rewriting any rule, the engine checks the last pin against
-the rule and every dated version. Decimal pins must parse even if a
-later pin replaces them. A depth, size or decimal refusal leaves the
-program unchanged.
+a pin. Before rewriting any rule, the engine checks every pin's rule and
+then each rule's last pin against the rule and every dated version: depth
+first, then size, in program order. Decimal pins must parse even if a later
+pin replaces them. Every refusal leaves the program unchanged.
 
 A size error names the rule or relation and gives the expanded size and limit.
 A dated version's error names its owning rule. For example, `exactly_one`
@@ -730,8 +735,8 @@ artifacts, stage-3 aggregation artifacts and requests with inline programs.
 The lifetime artifact reader uses the same limit for its duplicate-key
 check. Neither lifetime request version embeds a program.
 The default serde_json limit of 128 levels used to reject artifacts
-`compile` had just written, including a sum of 61 terms and an `elif`
-chain of 119 branches. A host that reads or writes an artifact with its own
+`compile` had just written, including a sum of 62 terms, an `and` chain
+of 61 terms and an `elif` chain of 119 branches. A host that reads or writes an artifact with its own
 JSON library needs one that allows the same nesting.
 
 ## The lowered expression vocabulary

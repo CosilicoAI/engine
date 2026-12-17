@@ -16,7 +16,7 @@ use crate::spec::{
     DerivedSemanticsSpec, IndexedParameterSpec, InputDeclarationSpec, InputElection,
     JudgmentExprSpec, ParameterVersionSpec, ProgramSpec, RelatedValueRefSpec,
     RelationDerivationSpec, RelationPathStepSpec, RelationSpec, ScalarExprSpec, ScalarValueSpec,
-    UnitSpec, check_input_slot, check_name,
+    UnitSpec, bounded_for_error, check_input_slot, check_name,
 };
 
 /// The only content roots admitted directly below a jurisdiction directory.
@@ -741,7 +741,7 @@ impl ModuleMetadata {
         {
             return Err(RuleSpecError::InvalidCorpusCitationPath {
                 path: path.to_string(),
-                value: verification.corpus_citation_path.clone(),
+                value: bounded_for_error(&verification.corpus_citation_path),
             });
         }
         if let Some(sha) = self
@@ -752,7 +752,7 @@ impl ModuleMetadata {
         {
             return Err(RuleSpecError::InvalidSourceSha256 {
                 path: path.to_string(),
-                value: sha.to_string(),
+                value: bounded_for_error(sha),
             });
         }
         let mut ids = HashSet::new();
@@ -761,7 +761,7 @@ impl ModuleMetadata {
             if !ids.insert(&interpretation.id) {
                 return Err(RuleSpecError::DuplicateInterpretationId {
                     path: path.to_string(),
-                    id: interpretation.id.clone(),
+                    id: bounded_for_error(&interpretation.id),
                 });
             }
         }
@@ -905,7 +905,7 @@ impl Interpretation {
         if !is_interpretation_id(&self.id) {
             return Err(RuleSpecError::InvalidInterpretationId {
                 path: path.to_string(),
-                id: self.id.clone(),
+                id: bounded_for_error(&self.id),
             });
         }
         for (field, value) in [
@@ -923,7 +923,7 @@ impl Interpretation {
             if empty {
                 return Err(RuleSpecError::EmptyInterpretationCollection {
                     path: path.to_string(),
-                    id: self.id.clone(),
+                    id: bounded_for_error(&self.id),
                     field,
                 });
             }
@@ -932,8 +932,8 @@ impl Interpretation {
             if !is_canonical_corpus_citation_path(&text.corpus_citation_path) {
                 return Err(RuleSpecError::InvalidInterpretationCitationPath {
                     path: path.to_string(),
-                    id: self.id.clone(),
-                    value: text.corpus_citation_path.clone(),
+                    id: bounded_for_error(&self.id),
+                    value: bounded_for_error(&text.corpus_citation_path),
                 });
             }
             self.validate_nonblank(path, &format!("texts[{index}].excerpt"), &text.excerpt)?;
@@ -943,15 +943,15 @@ impl Interpretation {
             if !is_interpretation_id(&alternative.id) {
                 return Err(RuleSpecError::InvalidInterpretationAlternativeId {
                     path: path.to_string(),
-                    id: self.id.clone(),
-                    alternative_id: alternative.id.clone(),
+                    id: bounded_for_error(&self.id),
+                    alternative_id: bounded_for_error(&alternative.id),
                 });
             }
             if !alternative_ids.insert(&alternative.id) {
                 return Err(RuleSpecError::DuplicateInterpretationAlternativeId {
                     path: path.to_string(),
-                    id: self.id.clone(),
-                    alternative_id: alternative.id.clone(),
+                    id: bounded_for_error(&self.id),
+                    alternative_id: bounded_for_error(&alternative.id),
                 });
             }
             self.validate_nonblank(
@@ -978,7 +978,7 @@ impl Interpretation {
             if present != required {
                 return Err(RuleSpecError::InvalidInterpretationStatusFields {
                     path: path.to_string(),
-                    id: self.id.clone(),
+                    id: bounded_for_error(&self.id),
                     status: self.status,
                     field,
                     requirement: if required { "required" } else { "forbidden" },
@@ -1005,9 +1005,9 @@ impl Interpretation {
         if value.trim().is_empty() {
             return Err(RuleSpecError::BlankInterpretationField {
                 path: path.to_string(),
-                id: self.id.clone(),
+                id: bounded_for_error(&self.id),
                 field: field.to_string(),
-                value: value.to_string(),
+                value: bounded_for_error(value),
             });
         }
         Ok(())
@@ -1030,9 +1030,9 @@ impl Interpretation {
         if !exact_shape || NaiveDate::parse_from_str(value, "%Y-%m-%d").is_err() {
             return Err(RuleSpecError::InvalidInterpretationDate {
                 path: path.to_string(),
-                id: self.id.clone(),
+                id: bounded_for_error(&self.id),
                 field,
-                value: value.to_string(),
+                value: bounded_for_error(value),
             });
         }
         Ok(())
@@ -1047,9 +1047,9 @@ impl Interpretation {
         if !value.starts_with("https://") {
             return Err(RuleSpecError::InvalidInterpretationRecord {
                 path: path.to_string(),
-                id: self.id.clone(),
+                id: bounded_for_error(&self.id),
                 field,
-                value: value.to_string(),
+                value: bounded_for_error(value),
             });
         }
         Ok(())
@@ -1493,13 +1493,13 @@ fn validate_recursive_corpus_value(
                     let Some(citation_path) = nested.as_str() else {
                         return Err(RuleSpecError::InvalidCorpusCitationPath {
                             path: path.to_string(),
-                            value: format!("{nested:?}"),
+                            value: bounded_for_error(&format!("{nested:?}")),
                         });
                     };
                     if !is_canonical_corpus_citation_path(citation_path) {
                         return Err(RuleSpecError::InvalidCorpusCitationPath {
                             path: path.to_string(),
-                            value: citation_path.to_string(),
+                            value: bounded_for_error(citation_path),
                         });
                     }
                 }
@@ -1507,13 +1507,13 @@ fn validate_recursive_corpus_value(
                     let Some(digest) = nested.as_str() else {
                         return Err(RuleSpecError::InvalidSourceSha256 {
                             path: path.to_string(),
-                            value: format!("{nested:?}"),
+                            value: bounded_for_error(&format!("{nested:?}")),
                         });
                     };
                     if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                         return Err(RuleSpecError::InvalidSourceSha256 {
                             path: path.to_string(),
-                            value: digest.to_string(),
+                            value: bounded_for_error(digest),
                         });
                     }
                 }
@@ -1904,15 +1904,7 @@ fn load_rulespec_document_from_source(
 }
 
 pub(crate) fn module_target_for_error(target: &str) -> String {
-    if target.len() > crate::spec::MAX_NAME_BYTES {
-        format!(
-            "{}… ({} bytes)",
-            crate::spec::name_prefix(target),
-            target.len()
-        )
-    } else {
-        target.to_string()
-    }
+    bounded_for_error(target)
 }
 
 /// Validate an exact canonical atomic module target.
@@ -1973,6 +1965,7 @@ pub fn resolve_import_target(importer_target: &str, import: &str) -> Result<Stri
         target: module_target_for_error(import),
     };
     validate_module_target(importer_target)?;
+    check_name("import", import).map_err(|_| unresolved())?;
     let mut parts = import.split('#');
     let module_target = parts.next().expect("split always yields one part");
     if let Some(fragment) = parts.next()
@@ -2691,18 +2684,23 @@ fn canonical_composed_dependency(
     dependency: &str,
     field: &str,
 ) -> Result<String, RuleSpecError> {
+    let shown = || module_target_for_error(dependency);
     let normalized = validate_module_target(dependency).map_err(|_| {
         invalid_composed_program(
             path,
             format!(
-                "{field} `{dependency}` must be a canonical atomic module target; relative and programs/ targets are forbidden"
+                "{field} `{}` must be a canonical atomic module target; relative and programs/ targets are forbidden",
+                shown()
             ),
         )
     })?;
     if dependency != normalized {
         return Err(invalid_composed_program(
             path,
-            format!("{field} `{dependency}` is not exact canonical form `{normalized}`"),
+            format!(
+                "{field} `{}` is not exact canonical form `{normalized}`",
+                shown()
+            ),
         ));
     }
     Ok(normalized)
@@ -2721,12 +2719,12 @@ impl RulesDocument {
                     .affects
                     .iter()
                     .filter(|name| !names.contains(name.as_str()))
-                    .cloned()
+                    .map(|name| bounded_for_error(name))
                     .collect();
                 if !unresolved.is_empty() {
                     return Err(RuleSpecError::UnresolvedInterpretationAffects {
                         path: path.to_string(),
-                        id: interpretation.id.clone(),
+                        id: bounded_for_error(&interpretation.id),
                         names: unresolved,
                     });
                 }
@@ -3170,8 +3168,11 @@ impl RulesDocument {
         rewrite_relation_references(&mut program, &relation_rewrites, &explicit_relations)?;
         append_missing_units(&mut program, &self.units);
         apply_source_relation_sets(&mut program, &self.rules)?;
+        check_filtered_entity_member_aliases(&program)?;
         rewrite_filtered_entity_member_aliases(&mut program);
-        // Resolved names can be longer than the spellings counted in the formula.
+        // Resolved names can be longer than the spellings counted in the
+        // formula. This also charges each selected-year read the id binding
+        // gives it below.
         program.check_expressions()?;
         let defaulted_slots = self
             .rules
@@ -4057,6 +4058,7 @@ impl RuleDefinition {
         field: &str,
         value: &str,
     ) -> Result<(), RuleSpecError> {
+        check_name("source relation reference", value)?;
         if is_absolute_rulespec_ref(value) {
             return Ok(());
         }
@@ -4072,6 +4074,7 @@ impl RuleDefinition {
         field: &str,
         value: &str,
     ) -> Result<(), RuleSpecError> {
+        check_name("source relation reference", value)?;
         if value.trim().split_once('#').is_some() {
             return Ok(());
         }
@@ -4324,19 +4327,28 @@ fn apply_source_relation_sets(
     program: &mut ProgramSpec,
     rules: &[RuleDefinition],
 ) -> Result<(), RuleSpecError> {
-    let mut sets = rules
+    let sets = rules
         .iter()
         .filter_map(|rule| {
             let source = rule.source_relation.as_ref()?;
             (source.relation_type == Some(SourceRelationType::Sets)).then_some((rule, source))
         })
-        .peekable();
-    if sets.peek().is_none() {
+        .collect::<Vec<_>>();
+    if sets.is_empty() {
         return Ok(());
     }
-    // Resolution can lengthen names. Check all sources before the first
-    // assignment, even when the oversized source belongs to a later set.
-    program.check_expressions()?;
+    for (_, source_relation) in &sets {
+        for reference in [&source_relation.target, &source_relation.value] {
+            check_name(
+                "source relation reference",
+                reference.as_deref().unwrap_or_default().trim(),
+            )?;
+        }
+    }
+    // Resolution can lengthen names. Check all sources at their resolved
+    // size before the first assignment, even when the oversized source
+    // belongs to a later set.
+    program.check_resolved_expressions()?;
     for (rule, source_relation) in sets {
         let Some(target_ref) = source_relation
             .target
@@ -4525,6 +4537,16 @@ fn find_set_binding(program: &ProgramSpec, reference: &str) -> Option<SetBinding
             kind: SetBindingKind::Derived,
             index,
         })
+}
+
+/// Replacing an alias lengthens every read of it. Refuse a rule that would
+/// outgrow the expression limits before any rule is rewritten.
+fn check_filtered_entity_member_aliases(program: &ProgramSpec) -> Result<(), RuleSpecError> {
+    let aliases = program.member_aliases();
+    if !aliases.is_empty() {
+        program.check_expressions_with(&aliases)?;
+    }
+    Ok(())
 }
 
 fn rewrite_filtered_entity_member_aliases(program: &mut ProgramSpec) {
@@ -5737,7 +5759,7 @@ fn scalar_value_from_yaml<E: serde::de::Error>(
 #[cfg(test)]
 mod set_tests {
     use super::*;
-    use crate::spec::{ComparisonOpSpec, DerivedVersionSpec};
+    use crate::spec::{ComparisonOpSpec, DerivedVersionSpec, MAX_EXPRESSION_BYTES, SpecError};
     use proptest::prelude::*;
 
     // The lowered form of four nested ten-arm matches over len(r), with
@@ -5770,6 +5792,244 @@ mod set_tests {
         expr
     }
 
+    fn set_program(origin: &str, initial: i64) -> ProgramSpec {
+        let rule = |name: &str, value: i64| {
+            serde_json::json!({
+                "id": format!("{origin}#{name}"), "name": name, "entity": "Household",
+                "dtype": "integer", "semantics": "scalar",
+                "expr": {"kind":"literal", "value":{"kind":"integer", "value":value}}
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "derived": [rule("first", initial), rule("second", 0), rule("large", 0)]
+        }))
+        .unwrap()
+    }
+
+    fn set(origin: &str, target: &str, value: &str) -> RuleDefinition {
+        RuleDefinition {
+            source_relation: Some(SourceRelationRef {
+                relation_type: Some(SourceRelationType::Sets),
+                target: Some(format!("{origin}#{target}")),
+                value: Some(format!("{origin}#{value}")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn filtered(entity: &str, alias: &str, name: String) -> RelationSpec {
+        RelationSpec {
+            name,
+            arity: 2,
+            slot_entities: vec![],
+            derivation: Some(RelationDerivationSpec {
+                source_relation: Some("members".into()),
+                source_path: None,
+                current_slot: 1,
+                related_slot: 0,
+                entity: Some(entity.into()),
+                member_relation: Some(alias.into()),
+                slot_entities: vec![],
+                predicate: JudgmentExprSpec::Derived {
+                    name: "eligible".into(),
+                },
+            }),
+        }
+    }
+
+    /// Give rule `large` `expr`, as its own semantics and a dated version.
+    fn with_large(program: &mut ProgramSpec, expr: ScalarExprSpec) {
+        let source = &mut program.derived[2];
+        source.semantics = DerivedSemanticsSpec::Scalar { expr };
+        source.versions.push(DerivedVersionSpec {
+            effective_from: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            effective_to: None,
+            semantics: source.semantics.clone(),
+        });
+    }
+
+    /// Set `first` and `second` to `large`. A refusal at `refused` payload
+    /// bytes leaves both targets as they were.
+    fn assert_sets(program: &mut ProgramSpec, origin: &str, refused: Option<u64>) {
+        let sets = [
+            set(origin, "first", "large"),
+            set(origin, "second", "large"),
+        ];
+        let before = serde_json::to_value(&program.derived[..2]).unwrap();
+        let result = apply_source_relation_sets(program, &sets);
+        match refused {
+            Some(bytes) => {
+                assert!(
+                    matches!(&result, Err(RuleSpecError::Spec(SpecError::ExpressionPayloadTooLarge {
+                        measured, ..
+                    })) if *measured == bytes),
+                    "{result:?}"
+                );
+                assert_eq!(serde_json::to_value(&program.derived[..2]).unwrap(), before);
+            }
+            None => {
+                result.unwrap();
+                assert_eq!(program.derived[0].versions.len(), 1);
+                assert_eq!(program.derived[1].versions.len(), 1);
+            }
+        }
+    }
+
+    fn relation_id(origin: &str, bytes: usize) -> String {
+        let id = format!("{origin}#relation.");
+        format!("{id}{}", "x".repeat(bytes - id.len()))
+    }
+
+    /// A Household rule reads alias `r` 10,000 times and `sets` copies it
+    /// into two targets. `r` becomes a `bytes`-byte relation id, directly or
+    /// through alias `s`. A Person alias never applies to the rule, and a
+    /// later alias for `r` finds the read already holding the id.
+    fn check_alias_set(bytes: usize, chained: bool, later: bool) {
+        let origin = "us:policies/root";
+        let mut program = set_program(origin, 1);
+        program
+            .relations
+            .push(filtered("Person", "r", "y".repeat(900)));
+        if chained {
+            program
+                .relations
+                .push(filtered("Household", "r", "s".into()));
+        }
+        let alias = if chained { "s" } else { "r" };
+        program
+            .relations
+            .push(filtered("Household", alias, relation_id(origin, bytes)));
+        if later {
+            program
+                .relations
+                .push(filtered("Household", "r", "short".into()));
+        }
+        with_large(&mut program, nested_matches("r".into()));
+        let charged = bytes as u64 * 10_000;
+        let refused = (charged > MAX_EXPRESSION_BYTES).then_some(charged);
+        // Without `sets`, the same charge refuses before the rewrite.
+        let unchanged = serde_json::to_value(&program).unwrap();
+        match check_filtered_entity_member_aliases(&program) {
+            Ok(()) => assert_eq!(refused, None),
+            Err(error) => assert!(
+                matches!(error, RuleSpecError::Spec(SpecError::ExpressionPayloadTooLarge {
+                    measured, ..
+                }) if Some(measured) == refused)
+            ),
+        }
+        assert_eq!(serde_json::to_value(&program).unwrap(), unchanged);
+        assert_sets(&mut program, origin, refused);
+        if refused.is_none() {
+            rewrite_filtered_entity_member_aliases(&mut program);
+            program.check_expressions().unwrap();
+        }
+    }
+
+    #[test]
+    fn unresolved_alias_is_charged_before_either_assignment() {
+        for chained in [false, true] {
+            for later in [false, true] {
+                check_alias_set(640, chained, later);
+                check_alias_set(641, chained, later);
+            }
+        }
+    }
+
+    /// The first alias that matches decides, so a later, longer relation
+    /// for the same alias costs nothing.
+    #[test]
+    fn an_alias_is_charged_at_the_relation_it_becomes() {
+        let origin = "us:policies/root";
+        let mut program = set_program(origin, 1);
+        program
+            .relations
+            .push(filtered("Household", "r", "short".into()));
+        program
+            .relations
+            .push(filtered("Household", "r", relation_id(origin, 1_000)));
+        with_large(&mut program, nested_matches("r".into()));
+        assert_sets(&mut program, origin, None);
+        rewrite_filtered_entity_member_aliases(&mut program);
+        program.check_expressions().unwrap();
+    }
+
+    /// `max` of 10,000 `input_for_year(…, 2025)` reads of `input`.
+    fn year_reads(input: &str) -> ScalarExprSpec {
+        ScalarExprSpec::Max {
+            items: vec![
+                ScalarExprSpec::InputForYear {
+                    input: input.into(),
+                    year: 2025,
+                };
+                10_000
+            ],
+        }
+    }
+
+    /// Binding turns each read of `x` into `<module>#input.x`. Both the final
+    /// check, which runs before binding, and `sets` charge that id, and an id
+    /// already in that form counts once.
+    #[test]
+    fn selected_year_reads_are_charged_their_qualified_id() {
+        for bytes in [640, 641] {
+            let origin = format!(
+                "us:policies/{}",
+                "x".repeat(bytes - "us:policies/#input.x".len())
+            );
+            let charged = bytes as u64 * 10_000;
+            let refused = (charged > MAX_EXPRESSION_BYTES).then_some(charged);
+            for input in ["x".to_string(), format!("{origin}#input.x")] {
+                let mut program = set_program(&origin, 1);
+                with_large(&mut program, year_reads(&input));
+                match program.check_expressions() {
+                    Ok(()) => assert_eq!(refused, None),
+                    Err(error) => assert!(
+                        matches!(error, SpecError::ExpressionPayloadTooLarge { measured, .. }
+                            if Some(measured) == refused)
+                    ),
+                }
+                assert_sets(&mut program, &origin, refused);
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_set_references_are_refused_before_use() {
+        let origin = "us:policies/root";
+        let mut program = set_program(origin, 1);
+        let long = "x".repeat(120_000);
+        let before = serde_json::to_value(&program).unwrap();
+        for sets in [
+            [set(origin, "first", "large"), set(origin, &long, "large")],
+            [set(origin, "first", "large"), set(origin, "second", &long)],
+        ] {
+            let messages = [
+                apply_source_relation_sets(&mut program, &sets).unwrap_err(),
+                sets[1].validate_source_relation().unwrap_err(),
+            ]
+            .map(|error| error.to_string());
+            for message in messages {
+                assert!(message.contains("source relation reference") && message.len() < 200);
+            }
+            assert_eq!(serde_json::to_value(&program).unwrap(), before);
+        }
+    }
+
+    #[cfg(feature = "fs")]
+    #[test]
+    fn composed_dependency_errors_quote_a_bounded_target() {
+        let target = format!("us:policies/{}", "x".repeat(120_000 - "us:policies/".len()));
+        let message =
+            canonical_composed_dependency(Path::new("composition.yaml"), &target, "import")
+                .unwrap_err()
+                .to_string();
+        assert!(
+            message.len() < 300 && message.contains("120000 bytes"),
+            "{message}"
+        );
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig { cases: 4, failure_persistence: None, ..Default::default() })]
 
@@ -5778,14 +6038,7 @@ mod set_tests {
             initial in 1i64..100, dated_only in any::<bool>(),
         ) {
             let origin = format!("us:policies/{}", "x".repeat(641 - "us:policies/#relation.r".len()));
-            let rule = |name: &str, value: i64| serde_json::json!({
-                "id": format!("{origin}#{name}"), "name": name, "entity": "Household",
-                "dtype": "integer", "semantics": "scalar",
-                "expr": {"kind":"literal", "value":{"kind":"integer", "value":value}}
-            });
-            let mut program: ProgramSpec = serde_json::from_value(serde_json::json!({
-                "derived": [rule("first", initial), rule("second", 0), rule("large", 0)]
-            })).unwrap();
+            let mut program = set_program(&origin, initial);
             let expr = nested_matches(format!("{origin}#relation.r"));
             prop_assert_eq!(expr.runtime_size().nodes, 55_551);
             let source = &mut program.derived[2];
@@ -5797,23 +6050,52 @@ mod set_tests {
                 effective_to: None,
                 semantics: DerivedSemanticsSpec::Scalar { expr },
             });
-            let set = |target: &str, value: &str| RuleDefinition {
-                source_relation: Some(SourceRelationRef {
-                    relation_type: Some(SourceRelationType::Sets),
-                    target: Some(format!("{origin}#{target}")),
-                    value: Some(format!("{origin}#{value}")),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
             // Even the earlier, small assignment must not happen.
-            let sets = [set("first", "second"), set("second", "large")];
+            let sets = [set(&origin, "first", "second"), set(&origin, "second", "large")];
             let before = serde_json::to_value(&program.derived[..2]).unwrap();
             let error = apply_source_relation_sets(&mut program, &sets).unwrap_err();
             assert!(matches!(error, RuleSpecError::Spec(crate::spec::SpecError::ExpressionPayloadTooLarge {
                 measured: 6_410_000, ..
             })));
             prop_assert_eq!(serde_json::to_value(&program.derived[..2]).unwrap(), before);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 64, failure_persistence: None, ..Default::default() })]
+
+        /// The charge before rewriting refuses exactly what the final check
+        /// refuses after it, at the same size, whatever the order, entities,
+        /// chains and repeats of the aliases.
+        #[test]
+        fn alias_charges_match_the_rewritten_rules(
+            relations in proptest::collection::vec(
+                (any::<bool>(), 0usize..3, 0usize..3, proptest::option::of(600usize..760)),
+                0..8,
+            ),
+        ) {
+            let aliases = ["r", "s", "t"];
+            let origin = "us:policies/root";
+            let mut program = set_program(origin, 0);
+            for (household, alias, next, bytes) in relations {
+                let name = bytes.map_or(aliases[next].to_string(), |bytes| relation_id(origin, bytes));
+                let entity = if household { "Household" } else { "Person" };
+                program.relations.push(filtered(entity, aliases[alias], name));
+            }
+            let count = |relation: &str| ScalarExprSpec::CountRelated {
+                relation: relation.into(),
+                current_slot: 1,
+                related_slot: 0,
+                where_clause: None,
+            };
+            program.derived[2].semantics = DerivedSemanticsSpec::Scalar {
+                expr: ScalarExprSpec::Max {
+                    items: (0..10_000).map(|index| count(aliases[index % 2])).collect(),
+                },
+            };
+            let charged = check_filtered_entity_member_aliases(&program).map_err(|error| error.to_string());
+            rewrite_filtered_entity_member_aliases(&mut program);
+            prop_assert_eq!(charged, program.check_expressions().map_err(|error| error.to_string()));
         }
     }
 }

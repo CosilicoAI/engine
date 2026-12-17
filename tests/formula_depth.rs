@@ -1032,6 +1032,36 @@ fn a_rule_pinned_many_times_takes_its_last_pin_and_is_wrapped_once() {
     );
 }
 
+/// A superseded pin's invalid decimal is reported once, by a request, as a
+/// bounded prefix of the literal and its length.
+#[test]
+fn a_superseded_invalid_decimal_pin_is_quoted_bounded() {
+    let bytes = 6_400_001;
+    let request: CompiledExecutionRequest = serde_json::from_value(json!({
+        "mode": "explain",
+        "dataset": dataset(&[("x", integer(1))]),
+        "queries": queries(),
+        "pins": [
+            {"rule": "deep", "value": {"kind": "decimal", "value": "x".repeat(bytes)}},
+            {"rule": "deep", "value": integer(7)},
+        ],
+    }))
+    .expect("request deserializes");
+    let artifact = CompiledProgramArtifact::from_rulespec_str(&rulespec("Integer", "x + 1"))
+        .expect("the rule compiles");
+    let error = execute_compiled_request(artifact, request)
+        .expect_err("the superseded literal is invalid")
+        .to_string();
+    assert!(
+        error.len() < 200
+            && error.starts_with("invalid decimal literal `xxx")
+            && error.contains(&format!("({bytes} bytes)")),
+        "{} bytes: {}",
+        error.len(),
+        error.get(..200).unwrap_or(&error)
+    );
+}
+
 // --- Programs read from JSON -------------------------------------------------
 
 fn lit(value: Value) -> Value {

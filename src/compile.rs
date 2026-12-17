@@ -301,7 +301,8 @@ impl EngineBuild {
             && !is_lower_hex(commit, 40)
         {
             return Err(format!(
-                "engine_build.commit `{commit}` is not 40 lowercase hex digits"
+                "engine_build.commit `{}` is not 40 lowercase hex digits",
+                crate::spec::bounded_for_error(commit)
             ));
         }
         if self.commit.is_none() && self.dirty.is_some() {
@@ -394,13 +395,14 @@ impl SourceClosure {
                 && crate::rulespec::validate_module_target(target).is_err()
             {
                 return Err(format!(
-                    "source_closure lists `{target}`, which is not a canonical module target"
+                    "source_closure lists `{}`, which is not a canonical module target",
+                    crate::rulespec::module_target_for_error(target)
                 ));
             }
             if !is_lower_hex(&module.sha256, 64) {
                 return Err(format!(
                     "source_closure digest `{}` is not 64 lowercase hex digits",
-                    module.sha256
+                    crate::spec::bounded_for_error(&module.sha256)
                 ));
             }
         }
@@ -1384,7 +1386,8 @@ fn validate_format_3_shape(value: &serde_json::Value, path: &str) -> Result<(), 
         return Err(invalid_artifact_contract(
             path,
             format!(
-                "unknown top-level key `{key}`; format 3 has only {}",
+                "unknown top-level key `{}`; format 3 has only {}",
+                crate::spec::bounded_for_error(key),
                 FORMAT_3_KEYS
                     .iter()
                     .map(|key| format!("`{key}`"))
@@ -1528,7 +1531,10 @@ fn validate_raw_provenance_value(
                 if !crate::rulespec::is_canonical_corpus_citation_path(citation_path) {
                     return Err(invalid_artifact_contract(
                         path,
-                        format!("non-canonical corpus_citation_path `{citation_path}`"),
+                        format!(
+                            "non-canonical corpus_citation_path `{}`",
+                            crate::spec::bounded_for_error(citation_path)
+                        ),
                     ));
                 }
             }
@@ -1542,7 +1548,10 @@ fn validate_raw_provenance_value(
                 if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                     return Err(invalid_artifact_contract(
                         path,
-                        format!("invalid source_sha256 `{digest}`"),
+                        format!(
+                            "invalid source_sha256 `{}`",
+                            crate::spec::bounded_for_error(digest)
+                        ),
                     ));
                 }
             }
