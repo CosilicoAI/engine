@@ -116,8 +116,12 @@ Suppose the fictional module `us:policies/example/roster` declares
 rule importing that module can use `len(member_of_household)` to count
 tuples under `us:policies/example/roster#relation.member_of_household`.
 
-A full legal id containing `#relation.` always keeps its meaning. For a
-short name, the first matching group wins, in this order.
+A full legal id keeps its meaning. A reference containing `#relation.`
+must have a canonical module target before it and a nonempty relation name
+without whitespace, control characters or another `#` after it. Otherwise
+lowering reports `[invalid_relation_id]`.
+
+For a short name, the first matching group wins, in this order.
 
 1. The reading module's own declaration.
 2. Its own `member_relation` aliases for the rule's entity.
@@ -131,7 +135,8 @@ declare the name locally or narrow the imports.
 
 This applies to aggregates, membership tests, atoms and `exists` generators.
 A derived relation's source, path and predicate skip both alias groups.
-A composition root's own declarations keep their bare names. A reader
+A member alias uses its filter's arity and traversal slots. A composition
+root's own declarations keep their bare names. A reader
 cannot borrow a root or sibling declaration or alias outside its imports.
 If those are the only matches, `[relation_not_imported]` names the reader
 and the targets. Import the declaring module or declare the name locally.
@@ -1109,7 +1114,12 @@ predicates; inside one, a bare or qualified read was refused and
 a declaration's name reaches every importer's predicates. Renaming the
 declaration keeps every route, with the same lowering.
 
-Five things are not checked:
+The marker `#relation.` is reserved for references. A `data_relation`,
+`derived_relation` or `member_relation` alias containing it gives
+`[reserved_declaration_name]`. Use a short name so the declaration cannot
+take another module's legal id.
+
+The bare-name checks have five exceptions:
 
 - `source_relation` records: formulas never read their names, which are
   cited by `#` id;

@@ -468,7 +468,10 @@ An aggregate over a `derived_relation` uses the derivation's `current_slot` and
 `related_slot`. A derived relation takes its source's slot kinds; if it
 declares `slot_entities`, they must match the source's.
 
-A legal id containing `#relation.` is final. A short name reads a local
+Only references may contain `#relation.`. Declare relations and member
+aliases with short names. A full id requires a canonical module target and
+a nonempty relation name without whitespace, control characters or another
+`#`. A valid id is final. A short name reads a local
 declaration first, then a local `member_relation` alias for the rule's
 entity, then such an alias in direct or transitive imports, then an
 imported declaration. Derived relation bodies skip the alias steps.

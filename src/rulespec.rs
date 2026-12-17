@@ -452,7 +452,7 @@ pub enum RuleSpecError {
         existing: Vec<String>,
         new: Vec<String>,
     },
-    /// All short names that cannot be bound in the modules that read them.
+    /// All relation references that cannot be bound in the modules that read them.
     #[error("{}", format_relation_references(references))]
     RelationReferences {
         references: Vec<RelationReferenceError>,
@@ -510,6 +510,7 @@ pub struct RelationReferenceError {
 pub enum RelationReferenceCode {
     Ambiguous,
     NotImported,
+    InvalidId,
 }
 
 impl fmt::Display for RelationReferenceError {
@@ -531,6 +532,10 @@ impl fmt::Display for RelationReferenceError {
             RelationReferenceCode::NotImported => write!(
                 formatter,
                 "[relation_not_imported] `{citing}` reads relation `{relation}`, which neither its module nor its imports declare. The program declares {declarations}. Import the declaring module or declare `{relation}` in the module that reads it."
+            ),
+            RelationReferenceCode::InvalidId => write!(
+                formatter,
+                "[invalid_relation_id] `{citing}` reads relation `{relation}`. Use a short name or a canonical module target followed by `#relation.` and a relation name."
             ),
         }
     }
@@ -3004,8 +3009,7 @@ impl RulesDocument {
         let mut formula_source = String::new();
         self.write_header(&mut formula_source);
 
-        // Keep each declaration with its lowered relation. An originless
-        // root can give a relation a name that looks like a legal id.
+        // Keep each declaration's origin for binding its own reads.
         let mut explicit_relations = Vec::new();
         let mut table_parameters = Vec::new();
         let mut table_parameter_names = HashSet::new();
@@ -3765,7 +3769,22 @@ impl RuleDefinition {
         })
     }
 
+    // Check the literal spelling before canonicalization. Otherwise a root
+    // can give its own declaration the id (and owner) of an imported one.
+    fn validate_relation_name(&self, name: &str, kind: &'static str) -> Result<(), RuleSpecError> {
+        if name.contains("#relation.") {
+            return Err(RuleSpecError::ReservedDeclarationName {
+                kind,
+                name: name.to_string(),
+                path: self.source_path(),
+                reason: "only references can use `#relation.` and declarations must use a short name",
+            });
+        }
+        Ok(())
+    }
+
     fn to_data_relation_spec(&self) -> Result<RelationSpec, RuleSpecError> {
+        self.validate_relation_name(&self.name, "a data relation")?;
         let data_relation =
             self.data_relation
                 .as_ref()
@@ -3793,11 +3812,15 @@ impl RuleDefinition {
         relation_predicate_names: &HashSet<String>,
         parameter_names: &HashSet<String>,
     ) -> Result<RelationSpec, RuleSpecError> {
+        self.validate_relation_name(&self.name, "a derived relation")?;
         let derived_relation = self.derived_relation.as_ref().ok_or_else(|| {
             RuleSpecError::MissingDerivedRelation {
                 name: self.name.clone(),
             }
         })?;
+        if let Some(alias) = &derived_relation.member_relation {
+            self.validate_relation_name(alias, "a `member_relation` alias")?;
+        }
         // Keep the legacy missing-arity refusal and its ordering unchanged.
         if derived_relation.source_path.is_none() && derived_relation.arity.is_none() {
             return Err(RuleSpecError::MissingDerivedRelationArity {
@@ -4495,6 +4518,7 @@ struct RelationScope<'a> {
 enum RelationResolution {
     Keep,
     Bind(String),
+    Alias(String),
     Refuse(RelationReferenceCode, Vec<String>),
 }
 
@@ -4553,7 +4577,16 @@ impl<'a> RelationScope<'a> {
         relation: &str,
     ) -> RelationResolution {
         use RelationResolution::*;
-        if relation.contains("#relation.") {
+        if let Some((target, name)) = relation.split_once("#relation.") {
+            // Relation names can be paths or contain hyphens, even when
+            // they cannot be written as formula identifiers.
+            if validate_module_target(target).is_err()
+                || name.is_empty()
+                || name.contains('#')
+                || name.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Refuse(RelationReferenceCode::InvalidId, Vec::new());
+            }
             return Keep;
         }
         let Some(bindings) = self.names.get(relation) else {
@@ -4587,7 +4620,11 @@ impl<'a> RelationScope<'a> {
         }
         // Only the first nonempty group matters. A diamond or a repeated
         // declaration of the same target is still a single choice.
-        for mut targets in [local_aliases, imported_aliases, imported] {
+        for (mut targets, via_alias) in [
+            (local_aliases, true),
+            (imported_aliases, true),
+            (imported, false),
+        ] {
             if targets.len() > 1 {
                 return Refuse(
                     RelationReferenceCode::Ambiguous,
@@ -4595,7 +4632,11 @@ impl<'a> RelationScope<'a> {
                 );
             }
             if let Some(target) = targets.pop_first() {
-                return Bind(target);
+                return if via_alias {
+                    Alias(target)
+                } else {
+                    Bind(target)
+                };
             }
         }
         if !outside.is_empty() {
@@ -4635,7 +4676,7 @@ fn rewrite_relation_references(
         .iter()
         .map(|(_, relation)| (relation.name.clone(), relation.arity))
         .collect::<HashMap<_, _>>();
-    // Check the arity inferred for each aggregation against its binding.
+    // Check the inferred arity only for reads of a declaration by name.
     let synthesized = program
         .relations
         .iter()
@@ -4650,6 +4691,9 @@ fn rewrite_relation_references(
                        entity: Option<&str>| {
         match scope.resolve(module, entity, relation) {
             RelationResolution::Keep => {}
+            // The two-slot placeholder describes the alias. The filter
+            // supplies its own arity and traversal slots.
+            RelationResolution::Alias(name) => *relation = name,
             RelationResolution::Bind(name) => {
                 if entity.is_some()
                     && site == RelationSite::Aggregation
@@ -4697,11 +4741,17 @@ fn rewrite_relation_references(
             }
         }
     }
+    // Like the alias index, resolve only the first derivation per id.
+    // append_missing_relations still checks every declaration's schema.
+    let mut rewritten = HashSet::new();
     for (rule, relation) in explicit_relations {
         let Some(derivation) = &mut relation.derivation else {
             continue;
         };
         let citing = &relation.name;
+        if !rewritten.insert(citing) {
+            continue;
+        }
         let module = rule.origin_target.as_deref();
         let mut visit = |name: &mut String, site: RelationSite| {
             resolve(name, site, module, citing, None);

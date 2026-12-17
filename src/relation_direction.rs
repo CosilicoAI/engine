@@ -146,7 +146,7 @@ pub(crate) fn resolve(
             uses_role_judgment: false,
             citing: &citing,
             inputs: declaration_blocks
-                .get(&citing.split_once('#').map(|(origin, _)| origin))
+                .get(&crate::model::relation_owner(&citing))
                 .map(Vec::as_slice)
                 .unwrap_or_default(),
         };

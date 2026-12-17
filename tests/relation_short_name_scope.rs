@@ -12,13 +12,13 @@ use axiom_rules_engine::api::{
 use axiom_rules_engine::compile::{CompileError, CompiledProgramArtifact as Artifact};
 use axiom_rules_engine::relation_typing::RelationTypingCode;
 use axiom_rules_engine::rulespec::{
-    CanonicalRuleSpecRoots, RuleDefinition, RuleKind, RulesDocument, SourceRelationRef,
-    SourceRelationType,
+    CanonicalRuleSpecRoots, RuleDefinition, RuleKind, RuleSpecError, RulesDocument,
+    SourceRelationRef, SourceRelationType,
 };
 use axiom_rules_engine::source::{ModuleSource, SourceError};
 use axiom_rules_engine::spec::{
     DatasetSpec, DerivedSemanticsSpec, IntervalSpec, PeriodKindSpec, PeriodSpec,
-    RelationRecordSpec, ScalarExprSpec, ScalarValueSpec,
+    RelationPathStepSpec, RelationRecordSpec, ScalarExprSpec, ScalarValueSpec,
 };
 
 struct Modules<'a>(&'a [(&'a str, &'a str)]);
@@ -433,6 +433,89 @@ rules:
     }
 }
 
+fn assert_short_name_required(doc: &RulesDocument, name: &str) {
+    let message = doc.to_program_spec().unwrap_err().to_string();
+    assert!(message.contains(&format!("`{name}`")), "{message}");
+    assert!(message.contains("short name"), "{message}");
+}
+
+#[test]
+fn a_root_derivation_cannot_merge_into_an_imported_data_relation() {
+    let mut doc: RulesDocument = serde_yaml::from_str(FILTERED).unwrap();
+    doc.rules.truncate(2);
+    let id = format!("{E1_TARGET}#relation.selected");
+    doc.rules[1].name = id.clone();
+    doc.rules[1].versions[0].formula = Some("true".into());
+    let mut imported = rules_from(E1, E1_TARGET);
+    imported[0].name = "selected".into();
+    imported[1].versions[0].formula = Some("len(selected)".into());
+    let mut roster = imported[0].clone();
+    roster.name = "roster".into();
+    imported.push(roster);
+    doc.rules.splice(..0, imported);
+    doc.module_imports.push((None, vec![E1_TARGET.into()]));
+    assert_short_name_required(&doc, &id);
+}
+
+#[test]
+fn a_root_filter_cannot_borrow_an_imports_boolean_input() {
+    let mut doc: RulesDocument = serde_yaml::from_str(FILTERED).unwrap();
+    doc.rules.truncate(2);
+    doc.rules[1].versions[0].formula = Some("only_related(r, flag) == true".into());
+    let mut r = rules_from(E1B, E2_TARGET).remove(0);
+    r.name = "r".into();
+    doc.rules.push(r);
+    let inputs = serde_yaml::to_value([BTreeMap::from([
+        ("name", "flag"),
+        ("entity", "Household"),
+        ("dtype", "Boolean"),
+    ])])
+    .unwrap();
+    let check = |module: &str| {
+        let mut doc = doc.clone();
+        doc.module_imports
+            .push((None, vec![module.into(), E2_TARGET.into()]));
+        doc.imported_input_declarations
+            .push((Some(module.into()), inputs.clone()));
+        let id = format!("{module}#relation.selected");
+        doc.rules[1].name = id.clone();
+        assert_short_name_required(&doc, &id);
+
+        for name in ["selected".to_string(), format!("{module}#selected")] {
+            let mut root = doc.clone();
+            root.rules[1].name = name.clone();
+            let error = root.to_program_spec().unwrap_err();
+            let RuleSpecError::OnlyRelatedInput { citing, input, .. } = error else {
+                panic!("expected a missing input, got {error}");
+            };
+            prop_assert_eq!(citing, name);
+            prop_assert_eq!(input, "flag");
+            root.imported_input_declarations.clear();
+            root.inputs = inputs.clone();
+            let program = root
+                .to_program_spec()
+                .expect("the root declares its own flag");
+            let catalog = program.to_program().unwrap().input_catalog();
+            prop_assert_eq!(&catalog["flag"], &["flag"]);
+        }
+        // The same filter declared by the import really does own its flag.
+        doc.rules[1].name = "selected".into();
+        for rule in &mut doc.rules[..2] {
+            rule.origin_target = Some(module.into());
+        }
+        doc.module_imports
+            .push((Some(module.into()), vec![E2_TARGET.into()]));
+        let program = doc.to_program_spec().unwrap();
+        let catalog = program.to_program().unwrap().input_catalog();
+        prop_assert_eq!(&catalog["flag"], &[format!("{module}#input.flag")]);
+        Ok(())
+    };
+    check(E1_TARGET).unwrap();
+    runner(8, 10)
+        .run(&any::<u16>(), |n| check(&format!("us:policies/other{n}")))
+        .unwrap();
+}
+
 #[test]
 fn a_qualified_looking_name_does_not_move_a_root_derivation_into_an_import() {
     let mut root: RulesDocument = serde_yaml::from_str(E1B).unwrap();
@@ -442,7 +525,6 @@ fn a_qualified_looking_name_does_not_move_a_root_derivation_into_an_import() {
     let check = |module: &str| {
         let mut doc = root.clone();
         let name = format!("{module}#relation.by_source");
-        doc.rules[1].name = name.clone();
         for imported in [false, true] {
             if imported {
                 doc.rules.extend(rules_from(E1B, E1_TARGET));
@@ -451,16 +533,79 @@ fn a_qualified_looking_name_does_not_move_a_root_derivation_into_an_import() {
                     (Some(module.into()), vec![E1_TARGET.into()]),
                 ];
             }
+            for index in 0..doc.rules.len() {
+                let original = std::mem::replace(&mut doc.rules[index].name, name.clone());
+                assert_short_name_required(&doc, &name);
+                doc.rules[index].name = original;
+            }
             let program = doc.to_program_spec().unwrap();
-            let reader = program.relations.iter().find(|r| r.name == name).unwrap();
+            let reader = program
+                .relations
+                .iter()
+                .find(|r| r.name == "by_source")
+                .unwrap();
             let body = reader.derivation.as_ref().unwrap();
             prop_assert_eq!(body.source_relation.as_deref(), Some("member_of_household"));
         }
         Ok(())
     };
     check(E2_TARGET).unwrap();
+    check("team").unwrap();
     runner(12, 5)
         .run(&any::<u16>(), |n| check(&format!("us:policies/reader{n}")))
+        .unwrap();
+}
+
+#[test]
+fn sources_and_path_steps_require_valid_relation_ids() {
+    let mut doc: RulesDocument = serde_yaml::from_str(E5).unwrap();
+    doc.rules
+        .retain(|rule| matches!(rule.name.as_str(), "roster" | "by_source" | "by_path"));
+    let read = |id: &str| {
+        let mut doc = doc.clone();
+        doc.rules[1]
+            .derived_relation
+            .as_mut()
+            .unwrap()
+            .source_relation = Some(id.into());
+        let path = doc.rules[2]
+            .derived_relation
+            .as_mut()
+            .unwrap()
+            .source_path
+            .as_mut()
+            .unwrap();
+        path[1].relation = id.into();
+        doc.to_program_spec()
+    };
+    let check = |target: &str| {
+        let valid = format!("{target}#relation.member-of");
+        let program = read(&valid).unwrap();
+        for relation in program
+            .relations
+            .iter()
+            .filter_map(|r| r.derivation.as_ref())
+        {
+            prop_assert_eq!(relation.source_relations().last(), Some(valid.as_str()));
+        }
+        for id in [
+            "team#relation.members".to_string(),
+            format!("{target}.yaml#relation.members"),
+            format!("{target}#relation."),
+            format!("{target}#relation.two words"),
+            format!("{target}#relation.members#relation.extra"),
+        ] {
+            let message = read(&id).unwrap_err().to_string();
+            for reader in ["by_source", "by_path"] {
+                let prefix = format!("[invalid_relation_id] `{reader}` reads relation `{id}`");
+                prop_assert!(message.contains(&prefix), "{}", message);
+            }
+        }
+        Ok(())
+    };
+    check(E1_TARGET).unwrap();
+    runner(12, 7)
+        .run(&any::<u16>(), |n| check(&format!("us-co:policies/team{n}")))
         .unwrap();
 }
 
@@ -991,6 +1136,67 @@ rules:
         formula: len(member_of_household)
 "#;
 
+#[test]
+fn member_aliases_use_the_filters_arity_and_traversal() {
+    let check = |current_slot: usize| {
+        let arity = 3.max(current_slot + 1);
+        let mut slots = vec!["Person".to_string(), "Household".to_string()];
+        slots.resize(arity, "Region".into());
+        slots.swap(1, current_slot);
+        for imported in [false, true] {
+            let mut doc: RulesDocument = serde_yaml::from_str(FILTERED).unwrap();
+            let source = doc.rules[0].data_relation.as_mut().unwrap();
+            source.arity = Some(arity);
+            source.arguments = slots.clone();
+            let filter = doc.rules[1].derived_relation.as_mut().unwrap();
+            filter.arity = Some(arity);
+            filter.slot_entities = slots.clone();
+            filter.current_slot = Some(current_slot);
+            filter.related_slot = Some(0);
+            doc.rules[1].versions[0].formula = Some("true".into());
+            let target = if imported {
+                doc.rules[0].origin_target = Some(E1_TARGET.into());
+                doc.rules[1].origin_target = Some(E1_TARGET.into());
+                doc.module_imports.push((None, vec![E1_TARGET.into()]));
+                "us:policies/e1#relation.selected"
+            } else {
+                "selected"
+            };
+            let artifact = compile_document(&doc).unwrap();
+            let program = &artifact.program;
+            let DerivedSemanticsSpec::Scalar {
+                expr:
+                    ScalarExprSpec::CountRelated {
+                        relation,
+                        current_slot: current,
+                        related_slot: related,
+                        ..
+                    },
+            } = &program.derived[0].semantics
+            else {
+                panic!("expected a count");
+            };
+            prop_assert_eq!(relation, target);
+            prop_assert_eq!((*current, *related), (current_slot, 0));
+            prop_assert_eq!(program.relations.len(), 2);
+            let selected = program.relations.iter().find(|r| r.name == target).unwrap();
+            prop_assert_eq!(selected.arity, arity);
+
+            doc.rules[2].versions[0].formula = Some("len(selected)".into());
+            let error = doc.to_program_spec().unwrap_err();
+            prop_assert!(
+                matches!(error, RuleSpecError::RelationArityConflict {
+                existing: 2, new, ..
+            } if new == arity),
+                "direct reads still check arity"
+            );
+        }
+        Ok(())
+    };
+    check(1).unwrap();
+    runner(12, 8).run(&(1usize..=6), check).unwrap();
+}
+
 /// On the same filtered entity, the imported rule reads the member alias
 /// while the root reads its own declaration of the alias's name.
 #[test]
@@ -1095,6 +1301,12 @@ fn an_alias_cannot_capture_a_resolved_id() {
     doc.rules.extend(rules_from(E1B, E1_TARGET));
     doc.module_imports
         .push((Some(E2_TARGET.into()), vec![E1_TARGET.into()]));
+    assert_short_name_required(&doc, E1_RELATION);
+    doc.rules[1]
+        .derived_relation
+        .as_mut()
+        .unwrap()
+        .member_relation = Some("members".into());
     let artifact = compile_document(&doc).unwrap();
     assert_counts(
         &artifact,
@@ -1159,6 +1371,83 @@ fn only_the_retained_derivation_can_supply_a_member_alias() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn only_the_retained_derivation_resolves_its_body() {
+    let mut root: RulesDocument = serde_yaml::from_str(FILTERED).unwrap();
+    for module in [E1_TARGET, E1B_TARGET] {
+        let mut extra = rules_from(E1B, module).remove(0);
+        extra.name = "extra".into();
+        root.rules.push(extra);
+        root.module_imports.push((None, vec![module.into()]));
+    }
+    let check = |copies: usize| {
+        for site in ["source", "path", "predicate"] {
+            let mut doc = root.clone();
+            let mut duplicate = doc.rules[1].clone();
+            let filter = duplicate.derived_relation.as_mut().unwrap();
+            match site {
+                "source" => filter.source_relation = Some("extra".into()),
+                "path" => {
+                    filter.source_relation = None;
+                    filter.member_relation = None;
+                    filter.entity = None;
+                    filter.current_slot = Some(1);
+                    filter.related_slot = Some(0);
+                    filter.source_path = Some(vec![RelationPathStepSpec {
+                        relation: "extra".into(),
+                        from_slot: 1,
+                        to_slot: 0,
+                    }]);
+                }
+                _ => duplicate.versions[0].formula = Some("extra".into()),
+            }
+            doc.rules.extend(std::iter::repeat_n(duplicate, copies));
+            let artifact = compile_document(&doc).unwrap();
+            let selected = artifact
+                .program
+                .relations
+                .iter()
+                .find(|r| r.name == "selected")
+                .unwrap();
+            let body = selected.derivation.as_ref().unwrap();
+            prop_assert_eq!(body.source_relation.as_deref(), Some("roster"));
+
+            doc.rules.swap(1, root.rules.len());
+            let error = doc.to_program_spec().unwrap_err().to_string();
+            prop_assert!(
+                error.contains("[ambiguous_relation_reference] `selected` reads relation `extra`"),
+                "{}",
+                error
+            );
+        }
+        Ok(())
+    };
+    check(1).unwrap();
+    runner(8, 9).run(&(1usize..=5), check).unwrap();
+
+    // A discarded body still declares a schema.
+    let mut duplicate = root.rules[1].clone();
+    let filter = duplicate.derived_relation.as_mut().unwrap();
+    filter.source_relation = Some("extra".into());
+    filter.slot_entities.reverse();
+    root.rules.push(duplicate);
+    assert!(matches!(
+        root.to_program_spec(),
+        Err(RuleSpecError::RelationSlotEntitiesConflict { .. })
+    ));
+    root.rules
+        .last_mut()
+        .unwrap()
+        .derived_relation
+        .as_mut()
+        .unwrap()
+        .arity = Some(3);
+    assert!(matches!(
+        root.to_program_spec(),
+        Err(RuleSpecError::RelationArityConflict { .. })
+    ));
 }
 
 #[test]
