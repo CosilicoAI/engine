@@ -979,7 +979,7 @@ impl<'a> PublicReference<'a> {
     }
 }
 
-fn public_rule_target(id: &str) -> Option<&str> {
+pub(crate) fn public_rule_target(id: &str) -> Option<&str> {
     let (target, fragment) = id.split_once('#')?;
     (!fragment.is_empty()).then_some(target)
 }

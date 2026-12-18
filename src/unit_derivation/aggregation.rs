@@ -884,7 +884,7 @@ fn validate_compiled_artifact(
     }
     // Check both programs before reloading the source, computing digests
     // or serializing the phase-two program for comparison.
-    check_embedded_depth(&artifact.phase_two_artifact, "phase-two")?;
+    check_embedded_expressions(&artifact.phase_two_artifact, "phase-two")?;
     artifact.source_artifact =
         load_embedded_artifact(&artifact.source_artifact, "source", loading)?;
     let actual_source_digest = source_artifact_digest(&artifact.source_artifact)?;
@@ -936,11 +936,11 @@ fn validate_compiled_artifact(
     Ok(artifact)
 }
 
-fn check_embedded_depth(
+fn check_embedded_expressions(
     artifact: &crate::compile::CompiledProgramArtifact,
     role: &str,
 ) -> Result<(), UnitDerivationError> {
-    artifact.program.check_expression_depth().map_err(|error| {
+    artifact.program.check_expressions().map_err(|error| {
         UnitDerivationError::InvalidAggregationArtifact(format!(
             "embedded {role} artifact: {error}"
         ))
@@ -955,7 +955,7 @@ fn load_embedded_artifact(
     role: &str,
     loading: EmbeddedArtifactLoading,
 ) -> Result<crate::compile::CompiledProgramArtifact, UnitDerivationError> {
-    check_embedded_depth(artifact, role)?;
+    check_embedded_expressions(artifact, role)?;
     let source = serde_json::to_string(artifact).map_err(|error| {
         UnitDerivationError::InvalidAggregationArtifact(format!(
             "could not serialize embedded {role} artifact: {error}"

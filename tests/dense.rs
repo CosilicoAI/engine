@@ -726,6 +726,65 @@ fn dense_sum_related_over_derived_matches_explain_mode() {
 }
 
 #[test]
+fn rulespec_bounds_declarations_before_rewriting_member_aliases() {
+    use axiom_rules_engine::rulespec::RulesDocument;
+
+    let document = || serde_yaml::from_str::<RulesDocument>(FILTERED_ENTITY_RULESPEC).unwrap();
+    for bytes in [1024, 1025] {
+        for kind in ["relation", "rule", "input"] {
+            let mut doc = document();
+            let name = "x".repeat(bytes);
+            match kind {
+                "relation" => doc.rules[2].name = name,
+                "rule" => doc.rules[3].name = name,
+                _ => {
+                    doc.inputs =
+                        serde_yaml::to_value([std::collections::BTreeMap::from([("name", name)])])
+                            .unwrap()
+                }
+            }
+            let result = doc.to_program_spec();
+            if bytes == 1024 {
+                result.unwrap();
+            } else {
+                let message = result.unwrap_err().to_string();
+                assert!(
+                    message.contains(kind) && message.contains("1024"),
+                    "{message}"
+                );
+                assert!(!message.contains(&"x".repeat(65)));
+            }
+        }
+    }
+
+    for bytes in [1000, 1024] {
+        let mut doc = document();
+        doc.rules[2].origin_target = Some("us/statutes/example".into());
+        doc.rules[2].name = "x".repeat(bytes);
+        let error = doc.to_program_spec().unwrap_err().to_string();
+        assert!(
+            error.contains("relation id `us/statutes/example#relation."),
+            "{error}"
+        );
+    }
+
+    // Four ten-arm matches copy the resolved name 10,000 times.
+    let mut doc = document();
+    doc.rules[2].name = "x".repeat(641);
+    let arms = (1..=10).map(|i| format!(" {i} => {i}")).collect::<String>();
+    let mut formula = "len(members)".to_string();
+    for _ in 0..4 {
+        formula = format!("(match {formula}:{arms} _ => 0)");
+    }
+    doc.rules[3].versions[0].formula = Some(formula);
+    let error = doc.to_program_spec().unwrap_err().to_string();
+    assert!(
+        error.contains("6,410,000 payload bytes; the limit is 6,400,000"),
+        "{error}"
+    );
+}
+
+#[test]
 fn dense_filtered_entity_scope_matches_explain_mode() {
     let period = month_period();
     let artifact = CompiledProgramArtifact::from_rulespec_str(FILTERED_ENTITY_RULESPEC)

@@ -337,34 +337,22 @@ fn validate_assessment_dates(queries: &[ExecutionQuery]) -> Result<(), ApiError>
     Ok(())
 }
 
-pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, ApiError> {
-    execute_program(request, &[])
-}
-
-/// Execute `request`, whose program has had `pins` applied by [`apply_pins`].
-fn execute_program(
-    request: ExecutionRequest,
-    pins: &[RulePin],
-) -> Result<ExecutionResponse, ApiError> {
-    // An inline program can come from JSON nested deeper than any formula
-    // compiles to; refuse a too-deep expression before anything walks it.
-    request.program.check_expression_depth()?;
-    validate_assessment_dates(&request.queries)?;
+fn validate_before_conversion(
+    program: &ProgramSpec,
+    queries: &[ExecutionQuery],
+) -> Result<(), ApiError> {
+    program.check_expressions()?;
+    validate_assessment_dates(queries)?;
     // Compiled artifacts are checked when loaded; a raw ProgramSpec is checked
     // here, before any evaluator recurses through its dependency graph.
-    crate::compile::validate_dependency_graph(&request.program)
-        .map_err(|error| ApiError::InvalidProgram(Box::new(error)))?;
+    crate::compile::validate_dependency_graph(program)
+        .map_err(|error| ApiError::InvalidProgram(Box::new(error)))
+}
+
+pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, ApiError> {
+    validate_before_conversion(&request.program, &request.queries)?;
     let requested_mode = request.mode.clone();
-    // When each pin wrapped the one before it, converting a pinned rule's
-    // expression converted its pins' literals first, the latest first. Only a
-    // rule's last pin is in the program now, so every pin's literal is checked
-    // at that same point, and a request fails with the error it did before.
-    let program = request.program.to_program_with(|rule| {
-        pins.iter()
-            .rev()
-            .filter(|pin| pin.rule == rule)
-            .try_for_each(|pin| pin.value.check_literal())
-    })?;
+    let program = request.program.to_program()?;
     // A request can carry a raw program that never went through the compiler
     // or the artifact loader, so it faces the same mandatory relation typing.
     crate::relation_typing::check_program(&program).map_err(ApiError::RelationTyping)?;
@@ -660,20 +648,49 @@ pub fn execute_compiled_request(
     request: CompiledExecutionRequest,
 ) -> Result<ExecutionResponse, ApiError> {
     let mut program = artifact.program;
-    // An artifact built in Rust rather than loaded can hold any expression;
-    // refuse a too-deep one before pinning copies it.
-    program.check_expression_depth()?;
-    apply_pins(&mut program, &request.pins)?;
-    execute_program(
-        ExecutionRequest {
-            relation_binding: request.relation_binding,
-            mode: request.mode,
-            program,
-            dataset: request.dataset,
-            queries: request.queries,
-        },
-        &request.pins,
-    )
+    // Check caller-built artifacts before pinning copies an expression.
+    program.check_expressions()?;
+    match apply_pins(&mut program, &request.pins) {
+        Ok(()) => {}
+        Err(ApiError::Spec(error @ crate::spec::SpecError::InvalidDecimal { .. })) => {
+            // Report it where converting every pin used to: after dates and
+            // dependencies, and after an earlier rule's own conversion
+            // error. `apply_pins` built it for the first rule in program
+            // order with an invalid pin, which conversion reaches first. The
+            // refused pins left the program untouched.
+            validate_before_conversion(&program, &request.queries)?;
+            let invalid: HashSet<&str> = request
+                .pins
+                .iter()
+                .filter(|pin| !pin.value.converts())
+                .map(|pin| pin.rule.as_str())
+                .collect();
+            // Stop at that rule with an empty placeholder, not a second copy.
+            let mut reached = false;
+            let converted = program.to_program_with(|rule| {
+                reached = invalid.contains(rule);
+                if reached {
+                    Err(crate::spec::SpecError::InvalidDecimal {
+                        literal: String::new(),
+                    })
+                } else {
+                    Ok(())
+                }
+            });
+            return Err(match converted {
+                Err(earlier) if !reached => earlier.into(),
+                _ => error.into(),
+            });
+        }
+        Err(error) => return Err(error),
+    }
+    execute_request(ExecutionRequest {
+        relation_binding: request.relation_binding,
+        mode: request.mode,
+        program,
+        dataset: request.dataset,
+        queries: request.queries,
+    })
 }
 
 /// Rewrite each pinned rule so it evaluates to the caller's literal.
@@ -698,8 +715,8 @@ pub fn execute_compiled_request(
 /// but a request with many pins on one rule built an expression as deep as
 /// the pins were many, from flat JSON, and overflowed the stack. Every pin
 /// still names a scalar rule the program has, checked here in request order,
-/// and every pin's literal is still checked, where the program is converted
-/// (see [`execute_program`]).
+/// and every pin's literal is checked before any rewrite. A refusal leaves
+/// the program unchanged.
 fn apply_pins(program: &mut ProgramSpec, pins: &[RulePin]) -> Result<(), ApiError> {
     if pins.is_empty() {
         return Ok(());
@@ -723,12 +740,16 @@ fn apply_pins(program: &mut ProgramSpec, pins: &[RulePin]) -> Result<(), ApiErro
         .enumerate()
         .map(|(index, pin)| (pin.rule.as_str(), index))
         .collect();
+    // Every check precedes the first rewrite. The first unknown or judgment
+    // rule in request order reports first, as when each pin applied in turn.
+    let mut pending = Vec::new();
     for (index, pin) in pins.iter().enumerate() {
-        let rule = positions[pin.rule.as_str()]
-            .map(|position| &mut program.derived[position])
-            .ok_or_else(|| ApiError::UnknownPinnedRule {
+        let Some(position) = positions[pin.rule.as_str()] else {
+            return Err(ApiError::UnknownPinnedRule {
                 rule: pin.rule.clone(),
-            })?;
+            });
+        };
+        let rule = &program.derived[position];
         let judgment = matches!(rule.semantics, DerivedSemanticsSpec::Judgment { .. })
             || rule
                 .versions
@@ -739,9 +760,32 @@ fn apply_pins(program: &mut ProgramSpec, pins: &[RulePin]) -> Result<(), ApiErro
                 rule: pin.rule.clone(),
             });
         }
-        if last_pin[pin.rule.as_str()] != index {
-            continue;
+        if last_pin[pin.rule.as_str()] == index {
+            pending.push((position, pin));
         }
+    }
+    // The depth check after wrapping walked the program in order, so the
+    // first rule in program order too deep to wrap reports. Sizes follow.
+    pending.sort_unstable_by_key(|&(position, _)| position);
+    for &(position, _) in &pending {
+        program.derived[position].check_pin_depth()?;
+    }
+    for &(position, pin) in &pending {
+        program.derived[position].check_pin_size(&pin.value)?;
+    }
+    // Superseded literals must convert too. Conversion reported the first
+    // rule in program order with an invalid pin, its latest pin first.
+    // Check without copying, and build that one error.
+    if let Some((_, pin)) = pins
+        .iter()
+        .enumerate()
+        .filter(|(_, pin)| !pin.value.converts())
+        .min_by_key(|&(index, pin)| (positions[pin.rule.as_str()], std::cmp::Reverse(index)))
+    {
+        pin.value.check_literal()?;
+    }
+    for (position, pin) in pending {
+        let rule = &mut program.derived[position];
         let pin_expr = |original: ScalarExprSpec| DerivedSemanticsSpec::Scalar {
             expr: ScalarExprSpec::If {
                 condition: Box::new(JudgmentExprSpec::Comparison {

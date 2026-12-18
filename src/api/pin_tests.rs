@@ -1,14 +1,15 @@
 //! Tests for `apply_pins` after it stopped searching the program once per
 //! pin.
 //!
-//! For every generated program and pin list, `apply_pins` leaves the program
-//! exactly as the frozen pre-change implementation (`reference`) does and
-//! returns the same result. That covers what the change must keep: pins apply
-//! in request order, the first failing pin reports (an unknown rule or a
-//! judgment rule), a rule pinned twice is wrapped once with its later pin,
-//! and with duplicate rule names the first is pinned. The named
-//! tests pin those cases, and a scaled-up version of the audit's pin shape in
-//! time.
+//! For every generated program and pin list, `apply_pins` returns what the
+//! frozen pre-change implementation (`reference`) returns. When both succeed
+//! it leaves the program exactly as the reference does; when both refuse it
+//! leaves the program unchanged, where the reference had already wrapped the
+//! pins before the failing one. That covers what the change must keep: the
+//! first failing pin in request order reports (an unknown rule or a judgment
+//! rule), a rule pinned twice is wrapped once with its later pin, and with
+//! duplicate rule names the first is pinned. The named tests pin those cases,
+//! and a scaled-up version of the audit's pin shape in time.
 
 use std::time::{Duration, Instant};
 
@@ -206,7 +207,13 @@ fn apply_pins_matches_the_reference() {
     let result = runner.run(&(program(), pins()), |(program, pins)| {
         let actual = applied(apply_pins, &program, &pins);
         let expected = applied(reference::apply_pins, &program, &pins);
-        prop_assert_eq!(&actual, &expected, "pins: {:?}", pins);
+        prop_assert_eq!(&actual.1, &expected.1, "pins: {:?}", pins);
+        if actual.1.is_ok() {
+            prop_assert_eq!(&actual.0, &expected.0, "pins: {:?}", pins);
+        } else {
+            let unchanged = serde_json::to_value(&program).expect("a program spec serializes");
+            prop_assert_eq!(&actual.0, &unchanged, "pins: {:?}", pins);
+        }
         let outcome = match &actual.1 {
             Ok(()) => 0,
             Err(error) if error.starts_with("UnknownPinnedRule") => 1,
@@ -332,6 +339,130 @@ fn the_first_failing_pin_in_request_order_is_reported() {
     assert_eq!(first_error(&[]), Ok(()));
 }
 
+/// A refused pin leaves the rules before it unwrapped: every check runs
+/// before the first rewrite.
+#[test]
+fn a_refused_pin_leaves_the_pins_before_it_unapplied() {
+    let program = ProgramSpec {
+        derived: vec![
+            scalar("a", 1),
+            rule(
+                "eligible",
+                DerivedSemanticsSpec::Judgment {
+                    expr: JudgmentExprSpec::Derived {
+                        name: "a".to_string(),
+                    },
+                },
+                Vec::new(),
+            ),
+        ],
+        ..ProgramSpec::default()
+    };
+    let before = serde_json::to_value(&program).unwrap();
+    for refused in [pin("eligible", 1), pin(MISSING, 1)] {
+        let mut pinned = program.clone();
+        apply_pins(&mut pinned, &[pin("a", 9), refused]).unwrap_err();
+        assert_eq!(serde_json::to_value(&pinned).unwrap(), before);
+    }
+}
+
+/// Pinned rules are checked in program order, depth first, as the depth
+/// check of the wrapped program walked them, whatever the request order.
+#[test]
+fn the_first_rule_in_program_order_reports() {
+    use crate::spec::{MAX_EXPRESSION_BYTES, MAX_EXPRESSION_DEPTH};
+    let deep = || DerivedSemanticsSpec::Scalar {
+        expr: (1..MAX_EXPRESSION_DEPTH).fold(integer(0), |expr, _| ScalarExprSpec::Ceil {
+            value: Box::new(expr),
+        }),
+    };
+    let large = |rule: &str| RulePin {
+        rule: rule.to_string(),
+        value: ScalarValueSpec::Text {
+            value: "x".repeat(MAX_EXPRESSION_BYTES as usize + 1),
+        },
+    };
+    let refusal = |program: &ProgramSpec, pins: &[RulePin]| {
+        let mut pinned = program.clone();
+        let error = apply_pins(&mut pinned, pins).unwrap_err().to_string();
+        assert_eq!(
+            serde_json::to_value(&pinned).unwrap(),
+            serde_json::to_value(program).unwrap()
+        );
+        error
+    };
+
+    let both_deep = ProgramSpec {
+        derived: vec![rule("a", deep(), Vec::new()), rule("b", deep(), Vec::new())],
+        ..ProgramSpec::default()
+    };
+    let error = refusal(&both_deep, &[pin("b", 1), pin("a", 1)]);
+    assert!(
+        error.contains("derived rule `a`") && error.contains("levels deep"),
+        "{error}"
+    );
+
+    let shallow = ProgramSpec {
+        derived: vec![scalar("a", 1), scalar("b", 2)],
+        ..ProgramSpec::default()
+    };
+    let error = refusal(&shallow, &[large("b"), large("a")]);
+    assert!(
+        error.contains("derived rule `a`") && error.contains("payload bytes"),
+        "{error}"
+    );
+
+    // A later rule too deep to wrap reports before an earlier one too large.
+    let b_deep = ProgramSpec {
+        derived: vec![scalar("a", 1), rule("b", deep(), Vec::new())],
+        ..ProgramSpec::default()
+    };
+    let error = refusal(&b_deep, &[large("a"), pin("b", 1)]);
+    assert!(
+        error.contains("derived rule `b`") && error.contains("levels deep"),
+        "{error}"
+    );
+}
+
+/// Superseded decimals are checked without a copy, and only the reported one
+/// becomes an error, quoted as a bounded prefix. It is the one converting
+/// every pin reported: the first rule in program order, its latest pin.
+#[test]
+fn an_invalid_decimal_reports_once_and_bounded() {
+    use crate::spec::{MAX_EXPRESSION_BYTES, SpecError};
+    let decimal = |rule: &str, value: String| RulePin {
+        rule: rule.to_string(),
+        value: ScalarValueSpec::Decimal { value },
+    };
+    let program = ProgramSpec {
+        derived: vec![scalar("a", 1), scalar("b", 2)],
+        ..ProgramSpec::default()
+    };
+    let before = serde_json::to_value(&program).unwrap();
+    let literal = |pins: &[RulePin]| {
+        let mut pinned = program.clone();
+        let error = apply_pins(&mut pinned, pins).unwrap_err();
+        assert_eq!(serde_json::to_value(&pinned).unwrap(), before);
+        match error {
+            ApiError::Spec(SpecError::InvalidDecimal { literal }) => literal,
+            other => panic!("expected an invalid decimal, got {other:?}"),
+        }
+    };
+
+    let huge = MAX_EXPRESSION_BYTES as usize + 1;
+    let shown = literal(&[decimal("b", "x".repeat(huge)), pin("b", 7)]);
+    assert!(shown.len() < 200, "{} bytes", shown.len());
+    assert!(shown.ends_with(&format!("({huge} bytes)")), "{shown}");
+
+    let shown = literal(&[
+        decimal("a", "bad a1".into()),
+        decimal("a", "bad a2".into()),
+        decimal("b", "bad b".into()),
+        pin("a", 7),
+    ]);
+    assert_eq!(shown, "bad a2");
+}
+
 /// The audit's shape (2026-09-26, `apply-pins-linear-find`), scaled up: pins
 /// on every rule, then one unknown pin, which errors only after every other
 /// pin has been looked up. The audit measured 2.2 s for 20,000 pins through
@@ -380,4 +511,157 @@ fn eighty_thousand_pins_apply_in_linear_time() {
     eprintln!("{RULES} pins and a miss: {elapsed:?}");
     assert!(elapsed < BOUND, "{RULES} pins and a miss took {elapsed:?}");
     assert!(matches!(error, ApiError::UnknownPinnedRule { rule } if rule == MISSING));
+}
+
+/// A pin adds exactly `spec::PIN_NODES` nodes to a rule's runtime expression,
+/// which the formula size bound leaves room for (`spec::MAX_FORMULA_SIZE`).
+#[test]
+fn a_pin_adds_pin_nodes_to_a_rule() {
+    use crate::spec::{MAX_EXPRESSION_SIZE, MAX_FORMULA_SIZE, PIN_NODES};
+    assert_eq!(MAX_FORMULA_SIZE + PIN_NODES, MAX_EXPRESSION_SIZE);
+    let originals = [
+        integer(1),
+        ScalarExprSpec::Add {
+            items: vec![integer(1), integer(2), integer(3)],
+        },
+    ];
+    for original in originals {
+        let mut program = ProgramSpec {
+            derived: vec![rule(
+                "a",
+                DerivedSemanticsSpec::Scalar {
+                    expr: original.clone(),
+                },
+                Vec::new(),
+            )],
+            ..ProgramSpec::default()
+        };
+        apply_pins(&mut program, &[pin("a", 7)]).expect("the rule pins");
+        let DerivedSemanticsSpec::Scalar { expr } = &program.derived[0].semantics else {
+            panic!("a scalar rule stays scalar");
+        };
+        assert_eq!(
+            expr.runtime_size().nodes,
+            original.runtime_size().nodes + PIN_NODES
+        );
+    }
+}
+
+#[test]
+fn oversized_decimal_pin_leaves_all_three_versions_unchanged() {
+    let base = DerivedSemanticsSpec::Scalar { expr: integer(0) };
+    let mut program = ProgramSpec {
+        derived: vec![scalar("a", 1), rule("b", base.clone(), vec![base; 3])],
+        ..ProgramSpec::default()
+    };
+    let before = serde_json::to_value(&program).unwrap();
+    let large = RulePin {
+        rule: "b".into(),
+        value: ScalarValueSpec::Decimal {
+            value: "x".repeat(crate::spec::MAX_EXPRESSION_BYTES as usize + 1),
+        },
+    };
+    let error = apply_pins(&mut program, &[pin("a", 3), large]).unwrap_err();
+    assert!(matches!(
+        error,
+        ApiError::Spec(crate::spec::SpecError::ExpressionPayloadTooLarge {
+            measured: 6_400_001,
+            ..
+        })
+    ));
+    assert_eq!(serde_json::to_value(&program).unwrap(), before);
+}
+
+proptest! {
+    #![proptest_config(Config { cases: 8, failure_persistence: None, ..Config::default() })]
+
+    #[test]
+    fn invalid_decimals_refuse_the_whole_rewrite(versions in 0usize..9, digits in 1usize..32) {
+        let base = DerivedSemanticsSpec::Scalar { expr: integer(0) };
+        let mut program = ProgramSpec {
+            derived: vec![scalar("a", 1), rule("b", base.clone(), vec![base; versions])],
+            ..ProgramSpec::default()
+        };
+        let before = serde_json::to_value(&program).unwrap();
+        let bad = RulePin {
+            rule: "b".into(),
+            value: ScalarValueSpec::Decimal { value: format!("x{}", "0".repeat(digits)) },
+        };
+        let expected = bad.value.check_literal().unwrap_err().to_string();
+        let pins = [pin("a", 3), bad, pin("b", 7)];
+        for end in [2, 3] {
+            let error = apply_pins(&mut program, &pins[..end]).unwrap_err();
+            prop_assert_eq!(&error.to_string(), &expected);
+            prop_assert_eq!(&serde_json::to_value(&program).unwrap(), &before);
+        }
+    }
+
+    #[test]
+    fn pin_depth_includes_the_wrapper(value in any::<i64>(), versions in 1usize..5) {
+        use crate::spec::{MAX_EXPRESSION_DEPTH, SpecError};
+
+        for depth in [130, 131] {
+            for dated in [false, true] {
+                let expr = (1..depth).fold(integer(value), |expr, _| ScalarExprSpec::Ceil {
+                    value: Box::new(expr),
+                });
+                let shallow = DerivedSemanticsSpec::Scalar { expr: integer(0) };
+                let mut base = DerivedSemanticsSpec::Scalar { expr };
+                let mut dates = vec![shallow; versions];
+                if dated {
+                    std::mem::swap(&mut base, &mut dates[versions - 1]);
+                }
+                let mut program = ProgramSpec {
+                    derived: vec![scalar("a", 1), rule("b", base, dates)],
+                    ..ProgramSpec::default()
+                };
+                program.check_expressions().unwrap();
+                let before = serde_json::to_vec(&program).unwrap();
+                let result = apply_pins(&mut program, &[pin("a", 3), pin("b", 7)]);
+                if depth == MAX_EXPRESSION_DEPTH {
+                    assert!(matches!(result, Err(ApiError::Spec(SpecError::ExpressionTooDeep {
+                        max: MAX_EXPRESSION_DEPTH, ..
+                    }))));
+                    prop_assert_eq!(serde_json::to_vec(&program).unwrap(), before);
+                } else {
+                    result.unwrap();
+                    program.check_expressions().unwrap();
+                    let b = &program.derived[1];
+                    let pinned = if dated { &b.versions[versions - 1].semantics } else { &b.semantics };
+                    let DerivedSemanticsSpec::Scalar { expr } = pinned else { unreachable!() };
+                    prop_assert!(expr.deeper_than(MAX_EXPRESSION_DEPTH - 1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refused_text_pin_leaves_every_version_unchanged(versions in 3usize..9, excess in 1usize..32) {
+        let empty = DerivedSemanticsSpec::Scalar { expr: integer(0) };
+        let mut dated = vec![empty.clone(); versions];
+        dated[versions - 1] = DerivedSemanticsSpec::Scalar {
+            expr: ScalarExprSpec::Input { name: "x".repeat(excess) },
+        };
+        let mut program = ProgramSpec {
+            derived: vec![scalar("a", 1), rule("b", empty, dated)],
+            ..ProgramSpec::default()
+        };
+        let before = serde_json::to_value(&program).unwrap();
+        let large = RulePin {
+            rule: "b".to_string(),
+            value: ScalarValueSpec::Text {
+                value: "é".repeat(crate::spec::MAX_EXPRESSION_BYTES as usize / 2),
+            },
+        };
+        let pins = [pin("a", 3), large];
+        let result = apply_pins(&mut program, &pins);
+        prop_assert!(serde_json::to_value(&program).unwrap() == before);
+        let error = result.unwrap_err().to_string();
+        prop_assert!(error.contains("derived rule `b`") && error.contains("payload bytes"));
+
+        // The same text pin costs nothing if a later pin supersedes it.
+        let [_, large] = pins;
+        apply_pins(&mut program, &[large, pin("b", 7)]).unwrap();
+        program.check_expressions().unwrap();
+    }
 }

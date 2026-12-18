@@ -504,7 +504,7 @@ fn execute_lifetime_internal(
     // program before serialization walks it, then re-admit the full contract.
     artifact
         .program
-        .check_expression_depth()
+        .check_expressions()
         .map_err(CompileError::from)?;
     let artifact = parse_lifetime_artifact(&serde_json::to_string(&artifact)?)?;
     check_string(&request.entity, "entity")?;

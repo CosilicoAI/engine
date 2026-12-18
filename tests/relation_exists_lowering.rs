@@ -423,9 +423,7 @@ fn forall_is_not_exists_over_a_negated_body() {
 
 #[test]
 fn nested_exists_traverses_each_expression_level() {
-    // Formula/expression size bounds (#240/#245) have not landed on this
-    // baseline. Keep a moderate nesting case to cover traversal through
-    // every generator and body without inventing a new bound in this PR.
+    // Traverse every generator and body within the formula depth limit.
     let mut formula = "p0.age >= p23.age".to_string();
     for depth in (0..24).rev() {
         let anchor = if depth == 0 {

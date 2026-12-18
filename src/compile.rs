@@ -301,7 +301,8 @@ impl EngineBuild {
             && !is_lower_hex(commit, 40)
         {
             return Err(format!(
-                "engine_build.commit `{commit}` is not 40 lowercase hex digits"
+                "engine_build.commit `{}` is not 40 lowercase hex digits",
+                crate::spec::bounded_for_error(commit)
             ));
         }
         if self.commit.is_none() && self.dirty.is_some() {
@@ -394,13 +395,14 @@ impl SourceClosure {
                 && crate::rulespec::validate_module_target(target).is_err()
             {
                 return Err(format!(
-                    "source_closure lists `{target}`, which is not a canonical module target"
+                    "source_closure lists `{}`, which is not a canonical module target",
+                    crate::rulespec::module_target_for_error(target)
                 ));
             }
             if !is_lower_hex(&module.sha256, 64) {
                 return Err(format!(
                     "source_closure digest `{}` is not 64 lowercase hex digits",
-                    module.sha256
+                    crate::spec::bounded_for_error(&module.sha256)
                 ));
             }
         }
@@ -710,9 +712,8 @@ impl CompiledProgramArtifact {
         options: CompileOptions,
         source_closure: Option<SourceClosure>,
     ) -> Result<Self, CompileError> {
-        // A program built in Rust can hold any expression; refuse a too-deep
-        // one before the metadata below walks it.
-        program.check_expression_depth()?;
+        // Check depth and expansion before the metadata walk.
+        program.check_expressions()?;
         program.validate_provenance()?;
         // Reject a rounding declaration on a non-currency (or undeclared) unit
         // at compile time, so a malformed artifact never ships. Execution paths
@@ -915,7 +916,7 @@ impl CompiledProgramArtifact {
             crate::rulespec::RuleSpecLoweringOptions::default(),
         )
         .map_err(|error| CompileError::RuleSpec {
-            path: root_target.to_string(),
+            path: crate::rulespec::module_target_for_error(root_target),
             error,
         })?;
         Self::compile_rulespec_outcome(outcome, root_target, options)
@@ -1048,9 +1049,8 @@ impl CompiledProgramArtifact {
         validate_raw_artifact_contract(&value, path)?;
         let stored_interface = value["program"]["interface"].clone();
         let artifact: Self = deserialize_artifact(value, path)?;
-        // JSON can nest an expression deeper than any formula compiles to;
-        // refuse it before anything below walks the program.
-        artifact.program.check_expression_depth()?;
+        // Validate the deserialized expressions before walking the program.
+        artifact.program.check_expressions()?;
         artifact.check_format_3(path, options, &stored_interface)
     }
 
@@ -1152,9 +1152,8 @@ impl CompiledProgramArtifact {
             .and_then(serde_json::Value::as_object)
             .is_some_and(|metadata| !metadata.contains_key("input_catalog"));
         let artifact: Self = deserialize_artifact(value, path)?;
-        // JSON can nest an expression deeper than any formula compiles to;
-        // refuse it before anything below walks the program.
-        artifact.program.check_expression_depth()?;
+        // Validate the deserialized expressions before walking the program.
+        artifact.program.check_expressions()?;
         artifact.check_format_2(path, options, catalog_absent, typing)
     }
 
@@ -1387,7 +1386,8 @@ fn validate_format_3_shape(value: &serde_json::Value, path: &str) -> Result<(), 
         return Err(invalid_artifact_contract(
             path,
             format!(
-                "unknown top-level key `{key}`; format 3 has only {}",
+                "unknown top-level key `{}`; format 3 has only {}",
+                crate::spec::bounded_for_error(key),
                 FORMAT_3_KEYS
                     .iter()
                     .map(|key| format!("`{key}`"))
@@ -1531,7 +1531,10 @@ fn validate_raw_provenance_value(
                 if !crate::rulespec::is_canonical_corpus_citation_path(citation_path) {
                     return Err(invalid_artifact_contract(
                         path,
-                        format!("non-canonical corpus_citation_path `{citation_path}`"),
+                        format!(
+                            "non-canonical corpus_citation_path `{}`",
+                            crate::spec::bounded_for_error(citation_path)
+                        ),
                     ));
                 }
             }
@@ -1545,7 +1548,10 @@ fn validate_raw_provenance_value(
                 if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                     return Err(invalid_artifact_contract(
                         path,
-                        format!("invalid source_sha256 `{digest}`"),
+                        format!(
+                            "invalid source_sha256 `{}`",
+                            crate::spec::bounded_for_error(digest)
+                        ),
                     ));
                 }
             }

@@ -142,6 +142,11 @@ cannot borrow a root or sibling declaration or alias outside its imports.
 If those are the only matches, `[relation_not_imported]` names the reader
 and the targets. Import the declaring module or declare the name locally.
 
+Each read resolves once. The [expression limits](rulespec-format.md#nesting-depth-and-size)
+count the resulting id at every occurrence before lowering replaces any
+names. For example, 10,000 reads of a 640-byte id use the full 6,400,000
+payload bytes, even when the formula uses a one-letter alias.
+
 When the program supplies no match, an ordinary count such as `len(missing)`
 keeps an inferred relation without slot kinds. Relation typing reports
 `[untyped_relation]`, as it does for a count over a local declaration
@@ -893,8 +898,10 @@ For delegated formula hooks, the upstream source should expose the hook as a
 the upstream formula consumes. A downstream `sets` relation can bind a local
 derived rule into that hook. Lowering copies the local derived semantics into
 the upstream hook while preserving the upstream name, public id, and source
-metadata. This is appropriate when federal law defines where a state option
-enters a formula, but state law defines the option's selection logic.
+metadata. Relation reads keep the ids resolved in the local rule's module.
+Before copying, the engine checks that selected-year reads also fit with
+the final target's module prefix. This hook lets federal law define where
+a state option enters a formula and state law define its selection logic.
 
 Example delegated parameter setting:
 
@@ -966,8 +973,8 @@ Judgment formulas accept `exactly_one(a, b, ...)` (two or more arguments,
 each any judgment-position expression: a fact reference, a comparison, a
 negation). It holds when exactly one argument holds. It serialises as a
 first-class `exactly_one` node in specs and compiled artifacts, so graph
-consumers see one n-input gate instead of the ~n² expansion. Evaluation
-lowers the node to the flat Or-of-And-of-Nots expansion — branch *i*
+consumers see one n-input gate instead of the ~n² expansion. Conversion to
+the runtime program lowers the node to the flat Or-of-And-of-Nots expansion — branch *i*
 asserts argument *i* and negates the rest — so outcomes, short-circuit
 reads, and missing-input faults match hand-written expansions on every
 input. Trace text renders the flat lowering, which is shallower than the
@@ -982,6 +989,12 @@ versions:
 
 replaces the four-branch expansion whose leaf-reference count grows with the
 square of the option count.
+
+`exactly_one` of `n` arguments adds `1 + n²` nodes to `n` copies of the
+arguments. The [expression limits](rulespec-format.md#nesting-depth-and-size)
+include the nodes and payload bytes in every copy. For example,
+`exactly_one` on 158 bare Boolean inputs takes 99,857 nodes. Adding one
+more input puts it over the formula limit.
 
 ### Minimum, maximum and exactly-one over related entities
 

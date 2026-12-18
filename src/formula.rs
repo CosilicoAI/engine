@@ -23,9 +23,9 @@ use thiserror::Error;
 
 use crate::spec::{
     ComparisonOpSpec, DTypeSpec, DerivedSemanticsSpec, DerivedSpec, DerivedVersionSpec,
-    ExtremeSpec, IndexedParameterSpec, JudgmentExprSpec, OverPeriodsKindSpec, ParameterVersionSpec,
-    ProgramSpec, RelatedValueRefSpec, RelationSpec, ScalarExprSpec, ScalarValueSpec, TermSpec,
-    UnitKindSpec, UnitSpec,
+    ExpressionSize, ExtremeSpec, IndexedParameterSpec, JudgmentExprSpec, OverPeriodsKindSpec,
+    ParameterVersionSpec, ProgramSpec, RelatedValueRefSpec, RelationSpec, ScalarExprSpec,
+    ScalarValueSpec, TermSpec, UnitKindSpec, UnitSpec,
 };
 
 #[derive(Debug, Error)]
@@ -1448,6 +1448,7 @@ pub fn lower_module(module: &Module) -> Result<ProgramSpec, FormulaError> {
         })?;
         let lower_semantics =
             |expr: &Expr, dtype: &DTypeSpec| -> Result<DerivedSemanticsSpec, FormulaError> {
+                check_lowered_size(expr, &ctx, *dtype == DTypeSpec::Judgment, &v.path)?;
                 match dtype {
                     DTypeSpec::Judgment => Ok(DerivedSemanticsSpec::Judgment {
                         expr: lower_to_judgment(expr, &ctx)?,
@@ -1950,6 +1951,246 @@ fn lit_bool_spec(b: bool) -> ScalarExprSpec {
     ScalarExprSpec::Literal {
         value: ScalarValueSpec::Bool { value: b },
     }
+}
+
+/// Predict the expanded runtime size before lowering copies any subtrees.
+/// For successful lowerings, the retained size agrees with the spec walk.
+/// A wildcard-only `match` also lowers and drops its subject once. Track
+/// that work separately so copying the result never multiplies it.
+/// Invalid formulas can hit a size limit before their lowering error.
+struct LoweringSize<'a> {
+    ctx: &'a LowerCtx,
+    dropped: ExpressionSize,
+}
+
+impl<'a> LoweringSize<'a> {
+    fn new(ctx: &'a LowerCtx) -> Self {
+        Self {
+            ctx,
+            dropped: ExpressionSize::default(),
+        }
+    }
+
+    // Builtins taking names keep those strings without a separate read node.
+    fn name(e: &Expr) -> ExpressionSize {
+        match e {
+            Expr::Var(name) => ExpressionSize::text(name),
+            _ => ExpressionSize::default(),
+        }
+    }
+
+    fn field(e: &Expr) -> ExpressionSize {
+        relation_field_access(e)
+            .map(|(relation, field)| ExpressionSize::text(relation) + ExpressionSize::text(field))
+            .unwrap_or_default()
+    }
+
+    fn scalar(&mut self, e: &Expr) -> ExpressionSize {
+        use ExpressionSize as Size;
+        let one = Size::nodes(1);
+        match e {
+            Expr::LitInt(_) | Expr::LitBool(_) => one,
+            Expr::LitFloat(d) => one + Size::text(&d.normalize().to_string()),
+            Expr::LitStr(text) => one + Size::text(text),
+            Expr::Var(name) => match name.as_str() {
+                "period_start" | "period_end" => one,
+                // A parameter lookup includes the index-0 literal.
+                _ if self.ctx.scalars.contains(name) => Size::nodes(2) + Size::text(name),
+                _ => one + Size::text(name),
+            },
+            Expr::Index { target, index } => one + Self::name(target) + self.scalar(index),
+            Expr::BinOp { left, right, .. } => one + self.scalar(left) + self.scalar(right),
+            // `0 - operand`.
+            Expr::UnaryOp { operand, .. } => Size::nodes(2) + self.scalar(operand),
+            // `min(relation.field)` or `max(relation.field)`: one aggregate
+            // node, unless `relation` is a term, which makes it the scalar
+            // extremum of one read through that term.
+            Expr::Call { func, args }
+                if matches!(func.as_str(), "max" | "min")
+                    && args.len() == 1
+                    && relation_field_access(&args[0])
+                        .is_some_and(|(relation, _)| self.ctx.term(relation).is_none()) =>
+            {
+                one + Self::field(&args[0])
+            }
+            Expr::Call { func: name, args } => match name.as_str() {
+                "max"
+                | "min"
+                | "ceil"
+                | "floor"
+                | "calendar_years_to_months"
+                | "days_between"
+                | "date_add_days"
+                | "date_add_months"
+                | "date_add_years"
+                | "sum_over_periods"
+                | "max_over_periods"
+                | "count_over_periods"
+                | "sum_top_n_over_periods" => {
+                    one + args.iter().map(|arg| self.scalar(arg)).sum::<Size>()
+                }
+                "len" => {
+                    one + args
+                        .first()
+                        .map(|arg| match arg {
+                            Expr::FieldAccess { obj, .. } => Self::name(obj),
+                            _ => Self::name(arg),
+                        })
+                        .unwrap_or_default()
+                }
+                "sum" | "only" => one + args.first().map(Self::field).unwrap_or_default(),
+                "only_related" | "input_for_year" => {
+                    one + args.iter().map(Self::name).sum::<Size>()
+                }
+                // The related-entity count, sum, minimum or maximum, and its
+                // `where` clause: a rule that holds, or an input compared
+                // with `true`.
+                "count_where" | "sum_where" | "min_where" | "max_where" => {
+                    let predicate = args.last().and_then(|predicate| match predicate {
+                        Expr::Var(name) => Some(name),
+                        _ => None,
+                    });
+                    let nodes = if predicate.is_some_and(|name| self.ctx.derived.contains(name)) {
+                        2
+                    } else {
+                        4
+                    };
+                    Size::nodes(nodes) + args.iter().map(Self::name).sum::<Size>()
+                }
+                _ => Size::default(),
+            },
+            Expr::Cond {
+                condition,
+                then_expr,
+                else_expr,
+            } => one + self.judgment(condition) + self.scalar(then_expr) + self.scalar(else_expr),
+            // Each arm is an `if` comparing a copy of the subject with the
+            // arm's pattern. After the last arm comes the wildcard's result
+            // or, without one, the node holding one more copy of the subject
+            // and every pattern. With no arm and a wildcard, the subject is
+            // lowered and dropped.
+            Expr::Match {
+                subject,
+                cases,
+                default,
+            } => {
+                let subject = self.scalar(subject);
+                let fallback = match default {
+                    Some(default) => self.scalar(default),
+                    None => cases.iter().fold(one + subject, |total, (pattern, _)| {
+                        total + self.scalar(pattern)
+                    }),
+                };
+                if cases.is_empty() {
+                    self.dropped = self.dropped + subject;
+                }
+                cases.iter().fold(fallback, |total, (pattern, result)| {
+                    total + Size::nodes(2) + subject + self.scalar(pattern) + self.scalar(result)
+                })
+            }
+            Expr::FieldAccess { .. } => self
+                .ctx
+                .role_read(e)
+                .map(|(_, name)| one + Size::text(name))
+                .unwrap_or_default(),
+        }
+    }
+
+    fn judgment(&mut self, e: &Expr) -> ExpressionSize {
+        use ExpressionSize as Size;
+        let one = Size::nodes(1);
+        let term = |e: &Expr| match e {
+            Expr::Var(name) => self.ctx.term(name),
+            _ => None,
+        };
+        // A relation atom, a comparison of terms, and a read through a term
+        // are recognized before the shapes below, as lowering does.
+        if let Expr::Call { func, args } = e
+            && self.ctx.is_relation_call(func, args)
+        {
+            return Size::atom(func, args.len());
+        }
+        if let Expr::BinOp { op, left, right } = e
+            && !matches!(op, BinOpKind::And | BinOpKind::Or)
+            && (term(left).is_some() || term(right).is_some())
+        {
+            return one;
+        }
+        if let Some((_, name)) = self.ctx.role_read(e) {
+            // The rule itself, or `input == true`.
+            return Size::nodes(if self.ctx.derived.contains(name) {
+                1
+            } else {
+                3
+            }) + Size::text(name);
+        }
+        match e {
+            Expr::LitBool(_) => Size::nodes(3),
+            Expr::Var(name) => {
+                let nodes = if self.ctx.scalars.contains(name) {
+                    4 // parameter[0] == true
+                } else if self.ctx.derived.contains(name)
+                    || self.ctx.relation_predicates.contains(name)
+                {
+                    1
+                } else {
+                    3 // input == true
+                };
+                Size::nodes(nodes) + Size::text(name)
+            }
+            Expr::BinOp { op, left, right } => match op {
+                BinOpKind::And | BinOpKind::Or => one + self.judgment(left) + self.judgment(right),
+                _ => one + self.scalar(left) + self.scalar(right),
+            },
+            Expr::UnaryOp { operand, .. } => one + self.judgment(operand),
+            // Count the body with the generator's new variable in scope.
+            Expr::Call { func, args } if func == "exists" && args.len() == 2 => {
+                let Expr::Call {
+                    func: relation,
+                    args: generator,
+                } = &args[0]
+                else {
+                    return Size::default();
+                };
+                let Some(variable) = generator.iter().find_map(|arg| match arg {
+                    Expr::Var(name) if self.ctx.term(name).is_none() => Some(name.clone()),
+                    _ => None,
+                }) else {
+                    return Size::default();
+                };
+                self.ctx.variables.borrow_mut().push(variable);
+                let body = self.judgment(&args[1]);
+                self.ctx.variables.borrow_mut().pop();
+                Size::atom(relation, generator.len()) + body
+            }
+            Expr::Call { func, args } if func == "exactly_one" => args
+                .iter()
+                .map(|arg| self.judgment(arg))
+                .sum::<Size>()
+                .exactly_one(args.len()),
+            _ => Size::default(),
+        }
+    }
+}
+
+/// Check both retained and discarded expansions before copying operands.
+fn check_lowered_size(
+    expr: &Expr,
+    ctx: &LowerCtx,
+    judgment: bool,
+    name: &str,
+) -> Result<(), FormulaError> {
+    let mut size = LoweringSize::new(ctx);
+    let kept = if judgment {
+        size.judgment(expr)
+    } else {
+        size.scalar(expr)
+    };
+    (kept + size.dropped)
+        .check(crate::spec::MAX_FORMULA_SIZE, || {
+            format!("the formula of `{name}`")
+        })
+        .map_err(|error| FormulaError::lower(format!("{error}; split it into named rules")))
 }
 
 fn lower_to_scalar(e: &Expr, ctx: &LowerCtx) -> Result<ScalarExprSpec, FormulaError> {
@@ -2481,11 +2722,18 @@ fn lower_to_scalar(e: &Expr, ctx: &LowerCtx) -> Result<ScalarExprSpec, FormulaEr
             if cases.is_empty() && default.is_none() {
                 return Err(FormulaError::lower("empty match".to_string()));
             }
-            let subj_scalar = lower_to_scalar(subject, ctx)?;
+            // A copy of the subject for each arm's comparison, and one for the
+            // fallback of a match without `_`. The last copy taken is the
+            // subject itself, so lowering builds no copy it does not keep. A
+            // match with only `_` takes none: its subject is lowered to check
+            // it and dropped (see `LoweringSize`).
+            let subject = lower_to_scalar(subject, ctx)?;
+            let mut copies =
+                std::iter::repeat_n(subject, cases.len() + usize::from(default.is_none()));
             let mut expr = match default {
                 Some(default) => lower_to_scalar(default, ctx)?,
                 None => ScalarExprSpec::NoMatch {
-                    subject: Box::new(subj_scalar.clone()),
+                    subject: Box::new(copies.next().expect("a copy for the fallback")),
                     patterns: cases
                         .iter()
                         .map(|(pattern, _)| lower_to_scalar(pattern, ctx))
@@ -2495,7 +2743,7 @@ fn lower_to_scalar(e: &Expr, ctx: &LowerCtx) -> Result<ScalarExprSpec, FormulaEr
             for (pat, res) in cases.iter().rev() {
                 expr = ScalarExprSpec::If {
                     condition: Box::new(JudgmentExprSpec::Comparison {
-                        left: Box::new(subj_scalar.clone()),
+                        left: Box::new(copies.next().expect("a copy for each arm")),
                         op: ComparisonOpSpec::Eq,
                         right: Box::new(lower_to_scalar(pat, ctx)?),
                     }),
@@ -3013,6 +3261,7 @@ fn reserved_variable_names(expr: &Expr) -> HashSet<String> {
 /// ([`parameter_names`]); they take precedence over `derived_names`, as in
 /// rule lowering.
 pub(crate) fn lower_judgment_formula(
+    name: &str,
     formula: &str,
     derived_names: HashSet<String>,
     relation_predicates: HashSet<String>,
@@ -3042,6 +3291,7 @@ pub(crate) fn lower_judgment_formula(
         variables: std::cell::RefCell::new(Vec::new()),
         relations: std::cell::RefCell::new(HashSet::new()),
     };
+    check_lowered_size(&expr, &ctx, true, name)?;
     lower_to_judgment(&expr, &ctx)
 }
 
@@ -3869,6 +4119,336 @@ mod depth_tests {
         });
     }
 
+    /// `shape` with the arms of some of its `match`es removed, leaving only
+    /// `_`, so the lowering drops their subjects.
+    fn without_some_arms(shape: Shape, rng: &mut Rng) -> Shape {
+        let inner = |shape: Box<Shape>, rng: &mut Rng| Box::new(without_some_arms(*shape, rng));
+        match shape {
+            Shape::Int(_) | Shape::Var(_) | Shape::Bool(_) => shape,
+            Shape::Unary(op, operand) => Shape::Unary(op, inner(operand, rng)),
+            Shape::Binary(op, left, right) => {
+                let left = inner(left, rng);
+                Shape::Binary(op, left, inner(right, rng))
+            }
+            Shape::Call(func, args) => Shape::Call(
+                func,
+                args.into_iter()
+                    .map(|arg| without_some_arms(arg, rng))
+                    .collect(),
+            ),
+            Shape::Index(target, index) => {
+                let target = inner(target, rng);
+                Shape::Index(target, inner(index, rng))
+            }
+            Shape::Field(object, field) => Shape::Field(inner(object, rng), field),
+            Shape::Group(group) => Shape::Group(inner(group, rng)),
+            Shape::Cond(branches, else_expr) => {
+                let branches = branches
+                    .into_iter()
+                    .map(|(condition, then_expr)| {
+                        let condition = without_some_arms(condition, rng);
+                        (condition, without_some_arms(then_expr, rng))
+                    })
+                    .collect();
+                Shape::Cond(branches, inner(else_expr, rng))
+            }
+            Shape::Match(subject, arms, default) => {
+                let subject = inner(subject, rng);
+                let arms: Vec<_> = arms
+                    .into_iter()
+                    .map(|(pattern, result)| (pattern, without_some_arms(result, rng)))
+                    .collect();
+                let default = default.map(|default| inner(default, rng));
+                let arms = if default.is_some() && rng.below(3) == 0 {
+                    Vec::new()
+                } else {
+                    arms
+                };
+                Shape::Match(subject, arms, default)
+            }
+        }
+    }
+
+    /// Independently size the subjects discarded by wildcard-only matches
+    /// in these fixtures by lowering each subject.
+    fn dropped_by_lowering(e: &Expr, ctx: &LowerCtx) -> ExpressionSize {
+        let children: Vec<&Expr> = match e {
+            Expr::LitInt(_)
+            | Expr::LitFloat(_)
+            | Expr::LitStr(_)
+            | Expr::LitBool(_)
+            | Expr::Var(_) => Vec::new(),
+            Expr::BinOp { left, right, .. } => vec![left, right],
+            Expr::UnaryOp { operand, .. } => vec![operand],
+            Expr::Call { args, .. } => args.iter().collect(),
+            Expr::FieldAccess { obj, .. } => vec![obj],
+            Expr::Index { target, index } => vec![target, index],
+            Expr::Cond {
+                condition,
+                then_expr,
+                else_expr,
+            } => vec![condition, then_expr, else_expr],
+            Expr::Match {
+                subject,
+                cases,
+                default,
+            } => std::iter::once(subject.as_ref())
+                .chain(cases.iter().flat_map(|(pattern, result)| [pattern, result]))
+                .chain(default.as_deref())
+                .collect(),
+        };
+        let own = match e {
+            Expr::Match {
+                subject,
+                cases,
+                default: Some(_),
+            } if cases.is_empty() => lower_to_scalar(subject, ctx)
+                .expect("a dropped subject lowers")
+                .runtime_size(),
+            _ => ExpressionSize::default(),
+        };
+        children
+            .into_iter()
+            .fold(own, |total, child| total + dropped_by_lowering(child, ctx))
+    }
+
+    /// Compare both counts with successful lowerings. Generated cases and
+    /// fixed examples cover different name bindings, nested matches, dropped
+    /// subjects and `exactly_one`. Fixture construction never uses the count.
+    #[test]
+    fn the_lowering_count_is_the_lowered_runtime_size() {
+        let names = |set: &[&str]| {
+            set.iter()
+                .map(|name| name.to_string())
+                .collect::<HashSet<_>>()
+        };
+        // The last is a derived relation's predicate, where `anchor`,
+        // `candidate` and `exists` variables are terms.
+        let contexts = [
+            (names(&[]), names(&[]), names(&[]), false),
+            (names(&["a", "t"]), names(&["b", "q"]), names(&["p"]), false),
+            (names(&["c"]), names(&["a"]), names(&["q"]), false),
+            (names(&["c"]), names(&["q", "d"]), names(&["r"]), true),
+        ];
+        // Representative successful lowerings in different name-resolution contexts.
+        let fixed = [
+            ("calendar_years_to_months(a + 1)", false),
+            ("calendar_years_to_months(max(a, 3)) > 0", true),
+            ("max(r.long_field) + len(r.long_field)", false),
+            ("match (match 'é': 'b' => 'a' _ => ''): _ => 1", false),
+            ("1.25", false),
+            ("match 'ñ': 'a' => 'b' 'é' => 'z'", false),
+            ("match 'discarded': _ => 'kept'", false),
+            ("exactly_one(x == 'é', y == 'abc')", true),
+            ("t[a + 1]", false),
+            ("period_start", false),
+            ("count_where(r, b) + count_where(r, z)", false),
+            (
+                "sum_where(r, f, b) + sum_where(r, f, z) + len(r) + sum(r.f)",
+                false,
+            ),
+            (
+                "ceil(a) + floor(b) + days_between(period_start, period_end)",
+                false,
+            ),
+            ("date_add_days(period_start, 1)", false),
+            ("date_add_months(period_start, a)", false),
+            ("date_add_years(period_start, -b)", false),
+            (
+                "sum_over_periods(a) + max_over_periods(b) + count_over_periods(c)",
+                false,
+            ),
+            ("sum_top_n_over_periods(a, 2)", false),
+            ("match a: 1 => b 2 => c _ => 0", false),
+            ("match a + 1: 1 => b 2 => c", false),
+            ("match a + b: _ => c", false),
+            (
+                "match (match a + b: _ => c): 1 => (match c: _ => 1) 2 => a",
+                false,
+            ),
+            ("(match (match a: 1 => 2 _ => 3): _ => b) > 1 or p", true),
+            (
+                "match (match a: 1 => 2 _ => 3): 2 => b 3 => (match c: 1 => 1 _ => 0) _ => 0",
+                false,
+            ),
+            ("if p and not q: a else: b", false),
+            ("exactly_one(p, q, a > 1, b == 2)", true),
+            (
+                "exactly_one(exactly_one(p, q), exactly_one(q, p, true))",
+                true,
+            ),
+            ("true or p", true),
+            // A parameter in judgment position: `c[0] == true`.
+            ("c or a", true),
+            (
+                "only(r.f) + only_related(r, z) + input_for_year(x, 2026) + min(r.f)",
+                false,
+            ),
+            ("max_where(r, f, b) + min_where(r, f, q) + max(f, 1)", false),
+            ("max(candidate.x, anchor.d) + min(r.f) + candidate.d", false),
+            ("r(anchor, candidate) and anchor != candidate", true),
+            (
+                "exists(r(v, anchor), r(candidate, v) and v.x > 1 and v.q and not v.z) or candidate.q",
+                true,
+            ),
+            (
+                "exists(r(v, anchor), exists(r(w, v), max(w.x) > min(r.f) and w == candidate))",
+                true,
+            ),
+        ];
+        let mut cases: Vec<(String, bool)> = fixed
+            .iter()
+            .map(|(formula, judgment)| (formula.to_string(), *judgment))
+            .collect();
+        for seed in 0..3_000_u64 {
+            let mut rng = Rng(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
+            let size = 1 + usize::try_from(seed % 16).expect("small size");
+            let judgment = seed % 3 == 0;
+            let shape = if judgment {
+                let mut shape = generate_judgment(&mut rng, size);
+                if rng.below(2) == 0 {
+                    shape = without_some_arms(shape, &mut rng);
+                }
+                if rng.below(2) == 0 {
+                    let count = 2 + rng.below(3);
+                    let mut items = vec![shape];
+                    for _ in 1..count {
+                        let item_size = rng.below(size);
+                        items.push(generate_judgment(&mut rng, item_size));
+                    }
+                    shape = Shape::Call("exactly_one", items);
+                }
+                shape
+            } else {
+                let mut shape = generate_scalar(&mut rng, size);
+                if rng.below(2) == 0 {
+                    shape = without_some_arms(shape, &mut rng);
+                }
+                if rng.below(3) == 0 {
+                    // A `match` whose subject is the generated formula; with
+                    // no arms, one that drops it.
+                    let arms = (0..rng.below(5))
+                        .map(|arm| (i64::try_from(arm).expect("small"), Shape::Var("c")))
+                        .collect();
+                    Shape::Match(
+                        Box::new(at_least(shape, 1)),
+                        arms,
+                        Some(Box::new(Shape::Int(0))),
+                    )
+                } else {
+                    shape
+                }
+            };
+            cases.push((render(&shape), judgment));
+        }
+        let (mut checked, mut largest, mut dropping) = (0usize, 0u64, 0usize);
+        let mut fixed_lowered = vec![false; fixed.len()];
+        for (index, (formula, judgment)) in cases.iter().enumerate() {
+            // Each fixed formula in every context; a generated one in one.
+            let in_contexts: Vec<usize> = if index < fixed.len() {
+                (0..contexts.len()).collect()
+            } else {
+                vec![index % contexts.len()]
+            };
+            for context in in_contexts {
+                let (scalars, derived, relation_predicates, terms) = contexts[context].clone();
+                let parsed = parse_at(formula, MAX_FORMULA_DEPTH)
+                    .unwrap_or_else(|error| panic!("`{formula}`: {error}"));
+                let ctx = LowerCtx {
+                    scalars,
+                    derived,
+                    relation_predicates,
+                    terms,
+                    reserved_variables: reserved_variable_names(&parsed),
+                    variables: std::cell::RefCell::new(Vec::new()),
+                    relations: std::cell::RefCell::new(HashSet::new()),
+                };
+                let mut count = LoweringSize::new(&ctx);
+                let counted = if *judgment {
+                    count.judgment(&parsed)
+                } else {
+                    count.scalar(&parsed)
+                };
+                let lowered = if *judgment {
+                    lower_to_judgment(&parsed, &ctx).map(|expr| expr.runtime_size())
+                } else {
+                    lower_to_scalar(&parsed, &ctx).map(|expr| expr.runtime_size())
+                };
+                if let Ok(size) = lowered {
+                    assert_eq!(counted, size, "`{formula}` in context {context}");
+                    assert_eq!(
+                        count.dropped,
+                        dropped_by_lowering(&parsed, &ctx),
+                        "`{formula}` in context {context}: dropped"
+                    );
+                    checked += 1;
+                    largest = largest.max(size.nodes);
+                    dropping += usize::from(count.dropped.nodes > 0);
+                    if index < fixed.len() {
+                        fixed_lowered[index] = true;
+                    }
+                }
+            }
+        }
+        for (index, lowered) in fixed_lowered.iter().enumerate() {
+            assert!(lowered, "`{}` lowers in no context", fixed[index].0);
+        }
+        assert!(
+            checked > 2_500 && largest > 1_000 && largest < 100_000 && dropping > 300,
+            "{checked} checked, the largest {largest} nodes, {dropping} dropping a subject"
+        );
+    }
+
+    /// A `match` with only `_` lowers its subject and drops it, so the
+    /// subject counts toward the size bound: exactly, and before anything is
+    /// built. `max` of `n` names is `n + 1` nodes, and the wildcard's `0` one.
+    /// The review's formula, whose subject is forty `match`es each the subject
+    /// of the next with two concrete arms and a wildcard, would keep one
+    /// node and drop `10 × 2^40 − 9`. Only count it here.
+    #[test]
+    fn a_dropped_subject_counts_toward_the_size_bound() {
+        let ctx = LowerCtx {
+            scalars: HashSet::new(),
+            derived: HashSet::new(),
+            relation_predicates: HashSet::new(),
+            terms: false,
+            reserved_variables: HashSet::new(),
+            variables: std::cell::RefCell::new(Vec::new()),
+            relations: std::cell::RefCell::new(HashSet::new()),
+        };
+        let max = crate::spec::MAX_FORMULA_SIZE;
+        let dropping_max_of = |names: u64| {
+            let names = usize::try_from(names).expect("fits");
+            format!("match max({}): _ => 0", vec!["x"; names].join(", "))
+        };
+        let parsed = parse_at(&dropping_max_of(max - 2), MAX_FORMULA_DEPTH).expect("parses");
+        let mut size = LoweringSize::new(&ctx);
+        assert_eq!(
+            (size.scalar(&parsed).nodes, size.dropped.nodes),
+            (1, max - 1)
+        );
+        assert!(check_lowered_size(&parsed, &ctx, false, "f").is_ok());
+        let parsed = parse_at(&dropping_max_of(max - 1), MAX_FORMULA_DEPTH).expect("parses");
+        assert!(check_lowered_size(&parsed, &ctx, false, "f").is_err());
+
+        let mut subject = "x".to_string();
+        for _ in 0..40 {
+            subject = format!("(match {subject}: 0 => 0 1 => 0 _ => 0)");
+        }
+        let parsed =
+            parse_at(&format!("match {subject}: _ => 0"), MAX_FORMULA_DEPTH).expect("parses");
+        let mut size = LoweringSize::new(&ctx);
+        assert_eq!(size.scalar(&parsed).nodes, 1);
+        // `S(k + 1) = 2 S(k) + 9` from `S(0) = 1`: two arms each copy it.
+        assert_eq!(size.dropped.nodes, 10 * (1 << 40) - 9);
+        assert_eq!(
+            check_lowered_size(&parsed, &ctx, false, "f")
+                .expect_err("refused")
+                .to_string(),
+            "formula lower error: the formula of `f` expands to 10,995,116,277,752 nodes; the limit is 99,995; split it into named rules"
+        );
+    }
+
     /// A `match` is as deep as the `elif` chain that does the same thing.
     #[test]
     fn a_match_is_as_deep_as_the_elif_chain_it_lowers_to() {
@@ -3977,6 +4557,7 @@ mod depth_tests {
 
                     assert!(is_too_deep(
                         lower_judgment_formula(
+                            "p",
                             &past,
                             HashSet::new(),
                             HashSet::new(),
@@ -3987,6 +4568,7 @@ mod depth_tests {
                 }
             }
             lower_judgment_formula(
+                "p",
                 &format!("{}x", "not ".repeat(MAX_FORMULA_DEPTH - 1)),
                 HashSet::new(),
                 HashSet::new(),
@@ -4018,6 +4600,7 @@ mod depth_tests {
             };
             let lower = |k: usize| {
                 lower_judgment_formula(
+                    "p",
                     &formula(k),
                     HashSet::new(),
                     HashSet::from(["r".to_string()]),

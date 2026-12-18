@@ -644,27 +644,39 @@ parameters, parameter tables, derived relations and data relations, at every
 place each can hold a date. A rule whose `kind` the loader does not support
 reports its kind, not its date.
 
-## Nesting depth
+## Nesting depth and size
+
+Rule, relation, parameter, unit, entity and input names, relation aliases,
+input slots, import strings and source relation references are limited to
+1,024 UTF-8 bytes (`spec::MAX_NAME_BYTES`). The loader checks each root and
+imported module target before asking `ModuleSource` to load it or attaching
+it to any rules. The qualified id, including the module target, must also
+fit. The engine checks merged declarations before lowering formulas and
+checks inferred input slots when measuring the resulting expressions. Name
+errors show up to the first 64 bytes, ending on a whole character. When a
+diagnostic quotes a module target, import, invalid relation reference,
+corpus citation path, interpretation id or field, source digest, public
+rule id, artifact key, engine commit or decimal literal longer than 1,024
+bytes, it shows a prefix of up to 64 bytes and the total byte length.
 
 A formula nests at most 128 levels (`rulespec::MAX_FORMULA_DEPTH`). A deeper
-one does not compile: `formula nests more than 128 levels deep; split it into
+one fails with `formula nests more than 128 levels deep; split it into
 named rules`. The bound covers a `derived_relation` predicate too.
 
 The parser counts levels in the formula tree before lowering.
 
 - Each operator, function call, table lookup and `if` adds a level. A flat
-  chain nests, because `a + b + c` is `(a + b) + c`: a sum of n terms is n
+  chain nests because `a + b + c` is `(a + b) + c`. A sum of n names is n
   levels deep.
-- Each `elif` and each `match` arm adds a level, because a chain of branches
-  lowers to one nested `if` per branch. A `match` of n arms on a name, with
-  literal results, is n + 2 levels deep.
+- Each `elif` and each concrete `match` arm adds a level. A chain of branches
+  lowers to one nested `if` per branch. A `match` on a name with n concrete
+  literal patterns and literal results is n + 2 levels deep.
 - Parentheses add no level. The parser counts the expressions it is inside
   as it reads, though, so parentheses cannot nest past the bound either.
 
 A reference to another rule is one level, however deep that rule is. A
-formula that needs more depth therefore splits into named rules: for a long
-`elif` chain, move its tail into a second rule and make that rule the first
-one's `else`. Chains of rules can be any length (see
+long `elif` chain can therefore be split by moving its tail into a second
+rule and making that rule the first one's `else` (see
 [execution semantics](execution-semantics.md#deep-programs)).
 
 Lowering, compilation and evaluation walk a formula's tree recursively.
@@ -675,25 +687,76 @@ CI's release tests use 1 MiB threads to check formulas at the bound in
 explain, fast and dense, including dense compilation by requested output
 and both lifetime request versions.
 
-A program can also arrive as JSON: a compiled artifact, or a request with an
-inline program. Its expressions never pass the parser, so they are checked
-against `spec::MAX_EXPRESSION_DEPTH` (131) instead, counting each expression
-node as a level, before anything walks them. Lowering adds at most two levels
-to a formula and a request pin adds one, so every compiled rule passes, pinned
-or not. A deeper expression is refused with ``the expression of derived rule
-`name` nests more than 131 levels deep``.
+A compiled artifact or an inline program can supply expression trees
+directly. After decoding, the engine checks their depth before measuring
+their size or converting them to runtime expressions. The depth limit is
+131 levels (`spec::MAX_EXPRESSION_DEPTH`), counting each expression node
+on a path as one level. A deeper rule fails with
+``the expression of derived rule `name` nests more than 131 levels deep``.
 
-A compiled artifact carries any formula within the bound. Its JSON nests
-about two levels per level of a sum, a `max` call or an `and`/`or` chain, and one
-per level of an `if`, an `elif` branch or a `match` arm, so an artifact can
-nest about 260 levels deep. The engine reads JSON nested up to 512 levels
+Each rule expression, dated version and derived relation predicate has two
+independent limits after expansion. The engine allows up to 100,000 nodes
+(`spec::MAX_EXPRESSION_SIZE`) and 6,400,000 payload bytes
+(`spec::MAX_EXPRESSION_BYTES`) per expression. The byte count includes
+names and the stored UTF-8 strings of text and decimal literals and input
+defaults. Each term in a relation atom or an `exists` generator costs
+another 16 bytes.
+
+Before lowering a formula, the engine counts a copy of the `match` subject
+for each comparison. Without a wildcard the fallback also holds the
+subject and all the patterns. A wildcard-only match counts the subject
+that lowering checks and discards. The count for `exactly_one` with n
+operands includes n copies of each operand, even though conversion to the
+runtime program makes those copies later.
+
+Before replacing any relation name, lowering measures each rule, dated
+version and derived relation predicate using the ids its reads resolve to.
+This includes imported names and reads inside aggregate predicates. A
+member alias resolves directly to its filter's id. Derived relation bodies
+skip aliases. A read that stays as written or fails resolution costs its
+original byte length. If the expression fits, a failed lookup reports the
+usual relation error. A refusal leaves all names unchanged.
+
+Before the first `sets` copy, the engine checks the bound expressions.
+It counts each selected-year input at its qualified `<module>#input.<slot>`
+id, including the final target's prefix when a rule moves between modules.
+After the assignments it checks the resulting rules again before qualifying
+those inputs.
+
+RuleSpec allows 99,995 nodes per formula (`spec::MAX_FORMULA_SIZE`),
+leaving five nodes for a request pin. A pin wraps the original in
+`if 0 == 0 then <literal> else <original>`. The original must fit in
+130 levels, and the wrapper and original together must fit both size
+limits. Programs supplied directly can use all 100,000 nodes without
+a pin. Before rewriting any rule, the engine checks every pin's rule and
+then each rule's last pin against the rule and every dated version: depth
+first, then size, in program order. Decimal pins must parse even if a later
+pin replaces them. Every refusal leaves the program unchanged.
+
+A size error names the rule or relation and gives the expanded size and limit.
+A dated version's error names its owning rule. For example, `exactly_one`
+on 159 Boolean inputs gives
+``the formula of `name` expands to 101,125 nodes; the limit is 99,995; split it into named rules``.
+The byte error gives the number of payload bytes and the limit of 6,400,000.
+When the counter reaches its largest value, the error says `at least`.
+
+Dense execution uses the last arm of a `match` without a wildcard to
+determine the fallback column type. It compiles that arm once for both
+uses. When deciding which inlined results to cache, the compiler counts
+the fallback as a second use where needed. Enclosing fallbacks skip
+reads already handled by inner ones.
+
+A compiled artifact's JSON nests about two levels per level of a sum,
+a `max` call or an `and`/`or` chain, and one per level of an `if`, an `elif`
+branch or a `match` arm. An artifact can nest about 260 levels deep.
+The engine reads JSON nested up to 512 levels
 (`compile::MAX_JSON_DEPTH`, four times the formula bound) for compiled
 artifacts, stage-3 aggregation artifacts and requests with inline programs.
 The lifetime artifact reader uses the same limit for its duplicate-key
 check. Neither lifetime request version embeds a program.
-serde_json alone stops at 128 levels, which used to
-refuse artifacts `compile` had just written: a sum of 61 terms, or an `elif`
-chain of 119 branches. A host that reads or writes an artifact with its own
+The default serde_json limit of 128 levels used to reject artifacts
+`compile` had just written, including a sum of 62 terms, an `and` chain
+of 61 terms and an `elif` chain of 119 branches. A host that reads or writes an artifact with its own
 JSON library needs one that allows the same nesting.
 
 ## The lowered expression vocabulary

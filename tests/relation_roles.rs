@@ -133,6 +133,64 @@ rules:
     )
 }
 
+#[test]
+fn oversized_targets_never_load_the_ten_rule_module() {
+    use axiom_rules_engine::rulespec::resolve_import_target;
+    use axiom_rules_engine::source::{ModuleSource, SourceError};
+
+    struct People(std::cell::Cell<usize>);
+    impl ModuleSource for People {
+        fn load(&self, _: &str) -> Result<Option<String>, SourceError> {
+            self.0.set(self.0.get() + 1);
+            Ok(Some(people_module("")))
+        }
+    }
+
+    let source = People(std::cell::Cell::new(0));
+    let prefix = "us:policies/";
+    let target = format!("{prefix}{}", "x".repeat(120_000 - prefix.len()));
+    let root = CompiledProgramArtifact::from_rulespec_with_source(&target, &source)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(source.0.get(), 0);
+    let import = resolve_import_target("us:policies/root", &target)
+        .unwrap_err()
+        .to_string();
+    for message in [root, import] {
+        assert!(message.len() < 300 && message.contains("120000 bytes"));
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
+
+    #[test]
+    fn module_target_limits_precede_loading(bytes in 1010usize..1050, offset in 61usize..=64) {
+        use axiom_rules_engine::rulespec::{resolve_import_target, validate_module_target};
+        use axiom_rules_engine::spec::MAX_NAME_BYTES;
+
+        let prefix = "us:policies/";
+        let target = format!("{prefix}{}", "x".repeat(bytes - prefix.len()));
+        prop_assert_eq!(validate_module_target(&target).is_ok(), bytes <= MAX_NAME_BYTES);
+        prop_assert_eq!(resolve_import_target("us:policies/root", &target).is_ok(), bytes <= MAX_NAME_BYTES);
+
+        let path = format!("{}💡{}", "a".repeat(offset), "b".repeat(bytes));
+        let error = resolve_import_target("us:policies/root", &path).unwrap_err().to_string();
+        prop_assert!(error.contains(&path[..offset]) && error.len() < 200);
+        prop_assert!(error.contains(&path.len().to_string()));
+
+        // The whole import, fragment included, has the same limit.
+        let fragment = "a".repeat(bytes - "us:policies/root#".len());
+        let import = format!("us:policies/root#{fragment}");
+        let resolved = resolve_import_target("us:policies/root", &import);
+        prop_assert_eq!(resolved.is_ok(), bytes <= MAX_NAME_BYTES);
+        if let Err(error) = resolved {
+            let error = error.to_string();
+            prop_assert!(error.len() < 200 && error.contains(&import.len().to_string()));
+        }
+    }
+}
+
 /// A derived relation of `relative_of` with `formula`, and a count over it.
 fn relative_relation(name: &str, slots: &str, formula: &str) -> String {
     format!(
