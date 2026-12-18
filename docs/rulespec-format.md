@@ -653,11 +653,11 @@ imported module target before asking `ModuleSource` to load it or attaching
 it to any rules. The qualified id, including the module target, must also
 fit. The engine checks merged declarations before lowering formulas and
 checks inferred input slots when measuring the resulting expressions. Name
-errors show up to the first 64 bytes, ending on a whole character. An
-error that quotes a module target, import, corpus citation path,
-interpretation id or field, source digest, public rule id, artifact key,
-engine commit or decimal literal shows one longer than 1,024 bytes as its
-first 64 bytes and its byte length.
+errors show up to the first 64 bytes, ending on a whole character. When a
+diagnostic quotes a module target, import, invalid relation reference,
+corpus citation path, interpretation id or field, source digest, public
+rule id, artifact key, engine commit or decimal literal longer than 1,024
+bytes, it shows a prefix of up to 64 bytes and the total byte length.
 
 A formula nests at most 128 levels (`rulespec::MAX_FORMULA_DEPTH`). A deeper
 one fails with `formula nests more than 128 levels deep; split it into
@@ -709,12 +709,19 @@ that lowering checks and discards. The count for `exactly_one` with n
 operands includes n copies of each operand, even though conversion to the
 runtime program makes those copies later.
 
-Resolution can replace a short name with a longer id. Lowering replaces a
-read of a filtered member alias with the relation it names, and binding
-qualifies a selected-year input read as `<module>#input.<slot>`. The size
-check charges each such read at that length. It runs before the first
-`sets` assignment copies a rule into a target, again before any alias is
-replaced, and once more after the aliases are replaced.
+Before replacing any relation name, lowering measures each rule, dated
+version and derived relation predicate using the ids its reads resolve to.
+This includes imported names and reads inside aggregate predicates. A
+member alias resolves directly to its filter's id. Derived relation bodies
+skip aliases. A read that stays as written or fails resolution costs its
+original byte length. If the expression fits, a failed lookup reports the
+usual relation error. A refusal leaves all names unchanged.
+
+Before the first `sets` copy, the engine checks the bound expressions.
+It counts each selected-year input at its qualified `<module>#input.<slot>`
+id, including the final target's prefix when a rule moves between modules.
+After the assignments it checks the resulting rules again before qualifying
+those inputs.
 
 RuleSpec allows 99,995 nodes per formula (`spec::MAX_FORMULA_SIZE`),
 leaving five nodes for a request pin. A pin wraps the original in

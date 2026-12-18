@@ -357,99 +357,45 @@ impl ProgramSpec {
         Ok(())
     }
 
-    /// Each expression with its owner's name, id and, for a rule, entity.
-    fn expressions(
-        &self,
-    ) -> impl Iterator<Item = (&str, Option<&str>, Option<&str>, Expression<'_>)> {
+    /// Each expression with its owner's name and id.
+    fn expressions(&self) -> impl Iterator<Item = (&str, Option<&str>, Expression<'_>)> {
         self.derived
             .iter()
             .flat_map(|derived| {
-                std::iter::once(&derived.semantics)
-                    .chain(derived.versions.iter().map(|version| &version.semantics))
-                    .map(move |semantics| {
-                        (
-                            derived.name.as_str(),
-                            derived.id.as_deref(),
-                            Some(derived.entity.as_str()),
-                            Expression::Semantics(semantics),
-                        )
-                    })
+                derived.all_semantics().map(move |semantics| {
+                    (
+                        derived.name.as_str(),
+                        derived.id.as_deref(),
+                        Expression::Semantics(semantics),
+                    )
+                })
             })
             .chain(self.relations.iter().filter_map(|relation| {
                 relation.derivation.as_ref().map(|derivation| {
                     (
                         relation.name.as_str(),
                         Some(relation.name.as_str()),
-                        None,
                         Expression::Judgment(&derivation.predicate),
                     )
                 })
             }))
     }
 
-    /// The filtered member aliases RuleSpec lowering replaces in rules after
-    /// `sets` has copied them (`rulespec::rewrite_filtered_entity_member_aliases`),
-    /// by entity, with the most bytes a read of each holds while it is
-    /// replaced. Lowering applies the relations in order to every read, so a
-    /// read can pass through several aliases; this follows them from the last
-    /// relation back.
-    pub(crate) fn member_aliases(&self) -> MemberAliases<'_> {
-        let mut aliases = MemberAliases::new();
-        for relation in self.relations.iter().rev() {
-            let Some(derivation) = &relation.derivation else {
-                continue;
-            };
-            let (Some(entity), Some(alias)) = (
-                derivation.entity.as_deref(),
-                derivation.member_relation.as_deref(),
-            ) else {
-                continue;
-            };
-            let entity = aliases.entry(entity).or_default();
-            let later = entity
-                .get(relation.name.as_str())
-                .copied()
-                .unwrap_or(relation.name.len());
-            entity.insert(alias, alias.len().max(later));
-        }
-        aliases
-    }
-
     /// Check depth first. This walk stops at the first level past the limit,
     /// however deep the input is.
     pub fn check_expression_depth(&self) -> Result<(), SpecError> {
-        for (name, _, _, expression) in self.expressions() {
-            if expression.deeper_than(MAX_EXPRESSION_DEPTH) {
-                return Err(SpecError::ExpressionTooDeep {
-                    location: expression.location(name),
-                    max: MAX_EXPRESSION_DEPTH,
-                });
-            }
+        for (name, _, expression) in self.expressions() {
+            expression.check_depth(name)?;
         }
         Ok(())
     }
 
     /// Check depth before counting the nodes and payload of each expansion.
     pub fn check_expressions(&self) -> Result<(), SpecError> {
-        self.check_expressions_with(&MemberAliases::new())
-    }
-
-    /// [`Self::check_expressions`], counting each rule's reads of a filtered
-    /// member alias as the relation id lowering will replace it with.
-    pub(crate) fn check_resolved_expressions(&self) -> Result<(), SpecError> {
-        self.check_expressions_with(&self.member_aliases())
-    }
-
-    pub(crate) fn check_expressions_with(
-        &self,
-        aliases: &MemberAliases<'_>,
-    ) -> Result<(), SpecError> {
         self.check_names()?;
         self.check_expression_depth()?;
-        for (name, id, entity, expression) in self.expressions() {
-            expression
-                .runtime_size(id, entity.and_then(|entity| aliases.get(entity)))?
-                .check(MAX_EXPRESSION_SIZE, || expression.location(name))?;
+        for (name, id, expression) in self.expressions() {
+            expression.check_size(name, id, None)?;
         }
         Ok(())
     }
@@ -1304,7 +1250,7 @@ pub struct DerivedSpec {
 }
 
 impl DerivedSpec {
-    fn all_semantics(&self) -> impl Iterator<Item = &DerivedSemanticsSpec> {
+    pub(crate) fn all_semantics(&self) -> impl Iterator<Item = &DerivedSemanticsSpec> {
         std::iter::once(&self.semantics)
             .chain(self.versions.iter().map(|version| &version.semantics))
     }
@@ -1545,12 +1491,8 @@ pub enum DerivedSemanticsSpec {
     Judgment { expr: JudgmentExprSpec },
 }
 
-/// For each entity, its rules' filtered member aliases and the most bytes a
-/// read of each holds (see [`ProgramSpec::member_aliases`]).
-pub(crate) type MemberAliases<'a> = HashMap<&'a str, HashMap<&'a str, usize>>;
-
 /// An expression a program holds: a rule's, or a derived relation's predicate.
-enum Expression<'a> {
+pub(crate) enum Expression<'a> {
     Semantics(&'a DerivedSemanticsSpec),
     Judgment(&'a JudgmentExprSpec),
 }
@@ -1571,15 +1513,35 @@ impl Expression<'_> {
         }
     }
 
-    /// The size once resolution has replaced the names it reads. `aliases`
-    /// are the owning rule's filtered member aliases.
+    pub(crate) fn check_depth(&self, name: &str) -> Result<(), SpecError> {
+        if self.deeper_than(MAX_EXPRESSION_DEPTH) {
+            return Err(SpecError::ExpressionTooDeep {
+                location: self.location(name),
+                max: MAX_EXPRESSION_DEPTH,
+            });
+        }
+        Ok(())
+    }
+
+    /// After checking depth, charge each read at the exact id that will
+    /// replace it. Unbound reads keep their spelling.
+    pub(crate) fn check_size(
+        &self,
+        name: &str,
+        id: Option<&str>,
+        bindings: Option<&HashMap<String, String>>,
+    ) -> Result<(), SpecError> {
+        self.runtime_size(id, bindings)?
+            .check(MAX_EXPRESSION_SIZE, || self.location(name))
+    }
+
     fn runtime_size(
         &self,
         id: Option<&str>,
-        aliases: Option<&HashMap<&str, usize>>,
+        bindings: Option<&HashMap<String, String>>,
     ) -> Result<ExpressionSize, SpecError> {
         let mut names = Names {
-            aliases,
+            bindings,
             // Binding qualifies a rule's selected-year reads with its module.
             module: match self {
                 Self::Semantics(_) => id
@@ -1603,9 +1565,8 @@ impl Expression<'_> {
 /// What resolution will do to the names an expression reads, so the count
 /// charges each name at the length it will have.
 struct Names<'a> {
-    /// The filtered member aliases of the rule's entity, each with the most
-    /// bytes a read of it holds while lowering replaces it.
-    aliases: Option<&'a HashMap<&'a str, usize>>,
+    /// The replacements for this expression, if relation binding is pending.
+    bindings: Option<&'a HashMap<String, String>>,
     /// The module whose `#input.` id a selected-year read becomes.
     module: Option<&'a str>,
     /// The module whose input ids an input slot must fit.
@@ -1617,7 +1578,7 @@ impl Default for Names<'_> {
     /// Names as they are, for expressions no resolution will rewrite.
     fn default() -> Self {
         Self {
-            aliases: None,
+            bindings: None,
             module: None,
             origin: None,
             valid: Ok(()),
@@ -1632,14 +1593,11 @@ impl Names<'_> {
         }
     }
 
-    /// A relation read, as written or as the longest relation id an alias
-    /// becomes on the way to its final relation.
     fn relation(&self, relation: &str) -> ExpressionSize {
-        ExpressionSize::payload(
-            self.aliases
-                .and_then(|aliases| aliases.get(relation))
-                .copied()
-                .unwrap_or(relation.len()),
+        ExpressionSize::text(
+            self.bindings
+                .and_then(|bindings| bindings.get(relation))
+                .map_or(relation, String::as_str),
         )
     }
 

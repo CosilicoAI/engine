@@ -581,9 +581,13 @@ Rule deferral happens only at rule references, so one rule's own expression
 nesting is still recursed through. The parser limits a formula to
 `rulespec::MAX_FORMULA_DEPTH` (128) levels, the release threshold. The
 engine checks the resulting program against `spec::MAX_EXPRESSION_DEPTH`
-(131), allowing for lowering and a pin (see
-[the format reference](rulespec-format.md#nesting-depth-and-size)). A hand-built
-`Program` is not bounded this way. Inlined dense expressions have no rule
+(131), allowing for lowering and a pin. Each rule expression, dated version
+and derived relation predicate may expand to at most 100,000 nodes and
+6,400,000 payload bytes. RuleSpec reserves five nodes for a pin and counts
+relation reads at their resolved ids before replacing any names. See the
+[format reference](rulespec-format.md#nesting-depth-and-size) for how copies
+and literal values count. These checks apply to `ProgramSpec`. A hand-built
+`Program` bypasses them. Inlined dense expressions have no rule
 references, which is why dense bounds them (see above). Dense computes a rule
 it has never computed even when no row reaches it (to fix the rule's dtype),
 so it defers that computation too: a deep chain behind an untaken branch, or
