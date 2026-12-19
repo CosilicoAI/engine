@@ -643,11 +643,13 @@ fn read_utf8_file_maybe_verified(
     expected_sha256: Option<&str>,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let shown = path.display().to_string();
-    let bytes = std::fs::read(path).map_err(|error| format!("failed to read `{shown}`: {error}"))?;
+    let bytes =
+        std::fs::read(path).map_err(|error| format!("failed to read `{shown}`: {error}"))?;
     if let Some(expected) = expected_sha256 {
         verify_bytes_sha256(&bytes, expected, &shown)?;
     }
-    String::from_utf8(bytes).map_err(|error| format!("failed to decode `{shown}` as UTF-8: {error}").into())
+    String::from_utf8(bytes)
+        .map_err(|error| format!("failed to decode `{shown}` as UTF-8: {error}").into())
 }
 
 fn parse_relation_binding(

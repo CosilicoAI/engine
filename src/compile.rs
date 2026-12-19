@@ -1773,8 +1773,9 @@ impl CorpusProvisionIndex {
         }
         let bytes = fs::read(path).map_err(read_error)?;
         verify_bytes_sha256(&bytes, expected_sha256, &shown)?;
-        let text = String::from_utf8(bytes)
-            .map_err(|error| read_error(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))?;
+        let text = String::from_utf8(bytes).map_err(|error| {
+            read_error(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        })?;
         self.add_jsonl_str(&text, &shown)
     }
 
@@ -1803,13 +1804,12 @@ pub fn verify_bytes_sha256(
     expected_sha256: &str,
     path: &str,
 ) -> Result<(), CompileError> {
-    let expected =
-        crate::digest::normalize_sha256(expected_sha256).ok_or_else(|| {
-            CompileError::InvalidExpectedSha256 {
-                path: path.to_string(),
-                value: crate::spec::bounded_for_error(expected_sha256),
-            }
-        })?;
+    let expected = crate::digest::normalize_sha256(expected_sha256).ok_or_else(|| {
+        CompileError::InvalidExpectedSha256 {
+            path: path.to_string(),
+            value: crate::spec::bounded_for_error(expected_sha256),
+        }
+    })?;
     let actual = crate::digest::sha256_hex(bytes);
     if actual != expected {
         return Err(CompileError::ChecksumMismatch {

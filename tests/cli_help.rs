@@ -303,7 +303,11 @@ fn value_options() -> Vec<(Vec<&'static str>, &'static str)> {
         ] {
             options.push((vec!["compile-unit-aggregation"], option));
         }
-        for option in ["--artifact", "--artifact-sha256", "--accept-artifact-format"] {
+        for option in [
+            "--artifact",
+            "--artifact-sha256",
+            "--accept-artifact-format",
+        ] {
             options.push((vec!["run-unit-aggregation"], option));
         }
     }

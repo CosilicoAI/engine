@@ -72,10 +72,7 @@ fn equal_length_swap(orig: &str, from: &str, to: &str) -> String {
     assert!(orig.contains(from), "original must contain `{from}`");
     let swapped = orig.replacen(from, to, 1);
     assert_eq!(swapped.len(), orig.len());
-    assert_ne!(
-        sha256_hex(swapped.as_bytes()),
-        sha256_hex(orig.as_bytes())
-    );
+    assert_ne!(sha256_hex(swapped.as_bytes()), sha256_hex(orig.as_bytes()));
     swapped
 }
 
@@ -252,7 +249,8 @@ fn cli_readers_reject_equal_length_same_name_swap_when_sha256_pinned() {
     let compiled_out_path = dir.join("out.json");
     let prov_path = dir.join("provisions.jsonl");
     std::fs::write(&rules_path, MODULE).unwrap();
-    let prov_orig = "{\"citation_path\":\"us/statute/1\",\"source_url\":\"https://example.org/v1\"}\n";
+    let prov_orig =
+        "{\"citation_path\":\"us/statute/1\",\"source_url\":\"https://example.org/v1\"}\n";
     let prov_swap = equal_length_swap(prov_orig, "/v1", "/v9");
     let prov_sha = sha256_hex(prov_orig.as_bytes());
     std::fs::write(&prov_path, prov_orig).unwrap();
