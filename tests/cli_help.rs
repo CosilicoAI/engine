@@ -387,3 +387,25 @@ fn emit_schemas_out_help_writes_no_directory() {
     assert!(!scratch.0.join("--help").exists());
     assert_eq!(scratch.entries(), Vec::<String>::new());
 }
+
+#[test]
+fn every_value_option_is_documented_in_help() {
+    for (path, option) in value_options() {
+        let scratch = Scratch::new("help-doc");
+        let mut args = path.clone();
+        args.push("--help");
+        let out = engine_in(&scratch.0, &args);
+        assert!(
+            out.status.success(),
+            "`{}` exited {:?}",
+            args.join(" "),
+            out.status
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(option),
+            "`{}` help output must document `{option}`:\n{stdout}",
+            args.join(" ")
+        );
+    }
+}

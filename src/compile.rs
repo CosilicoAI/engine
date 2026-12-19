@@ -993,6 +993,11 @@ impl CompiledProgramArtifact {
         Self::from_json_str_with_options(source, CompileOptions::default())
     }
 
+    /// [`Self::from_json_str`] using `path` in diagnostics (for single-read file loaders).
+    pub fn from_json_str_named(source: &str, path: &str) -> Result<Self, CompileError> {
+        Self::from_json_source(source, path, CompileOptions::default())
+    }
+
     pub fn from_json_str_with_options(
         source: &str,
         options: CompileOptions,
@@ -1034,11 +1039,12 @@ impl CompiledProgramArtifact {
     ) -> Result<Self, CompileError> {
         let path = path.as_ref();
         let shown = path.display().to_string();
+        let expected = validate_expected_sha256(expected_sha256, &shown)?;
         let bytes = fs::read(path).map_err(|error| CompileError::ReadArtifactFile {
             path: shown.clone(),
             error,
         })?;
-        verify_bytes_sha256(&bytes, expected_sha256, &shown)?;
+        verify_bytes_sha256(&bytes, &expected, &shown)?;
         let source = String::from_utf8(bytes).map_err(|error| CompileError::ReadArtifactFile {
             path: shown.clone(),
             error: std::io::Error::new(std::io::ErrorKind::InvalidData, error),
@@ -1111,6 +1117,19 @@ impl CompiledProgramArtifact {
         Self::from_legacy_format_2_json_str_with_options(source, CompileOptions::default())
     }
 
+    /// [`Self::from_legacy_format_2_json_str`] using `path` in diagnostics (for single-read file loaders).
+    pub fn from_legacy_format_2_json_str_named(
+        source: &str,
+        path: &str,
+    ) -> Result<Self, CompileError> {
+        Self::from_format_2_source(
+            source,
+            path,
+            CompileOptions::default(),
+            RelationTypingGate::Enforce,
+        )
+    }
+
     pub fn from_legacy_format_2_json_str_with_options(
         source: &str,
         options: CompileOptions,
@@ -1163,11 +1182,12 @@ impl CompiledProgramArtifact {
     ) -> Result<Self, CompileError> {
         let path = path.as_ref();
         let shown = path.display().to_string();
+        let expected = validate_expected_sha256(expected_sha256, &shown)?;
         let bytes = fs::read(path).map_err(|error| CompileError::ReadArtifactFile {
             path: shown.clone(),
             error,
         })?;
-        verify_bytes_sha256(&bytes, expected_sha256, &shown)?;
+        verify_bytes_sha256(&bytes, &expected, &shown)?;
         let source = String::from_utf8(bytes).map_err(|error| CompileError::ReadArtifactFile {
             path: shown.clone(),
             error: std::io::Error::new(std::io::ErrorKind::InvalidData, error),
@@ -1761,6 +1781,7 @@ impl CorpusProvisionIndex {
     ) -> Result<(), CompileError> {
         let path = path.as_ref();
         let shown = path.display().to_string();
+        let expected = validate_expected_sha256(expected_sha256, &shown)?;
         let read_error = |error: std::io::Error| CompileError::ReadProvisionsFile {
             path: shown.clone(),
             error,
@@ -1772,7 +1793,7 @@ impl CorpusProvisionIndex {
             )));
         }
         let bytes = fs::read(path).map_err(read_error)?;
-        verify_bytes_sha256(&bytes, expected_sha256, &shown)?;
+        verify_bytes_sha256(&bytes, &expected, &shown)?;
         let text = String::from_utf8(bytes).map_err(|error| {
             read_error(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
         })?;
@@ -1798,18 +1819,30 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     crate::digest::sha256_hex(bytes)
 }
 
+/// Validate and normalize an expected 64-character hexadecimal SHA-256 pin.
+///
+/// Trims surrounding whitespace and normalizes ASCII uppercase hex to lowercase
+/// so caller-supplied CLI/env pins are accepted uniformly without silently
+/// ignoring malformed values.
+pub fn validate_expected_sha256(expected_sha256: &str, path: &str) -> Result<String, CompileError> {
+    crate::digest::normalize_sha256(expected_sha256).ok_or_else(|| {
+        CompileError::InvalidExpectedSha256 {
+            path: path.to_string(),
+            value: crate::spec::bounded_for_error(expected_sha256),
+        }
+    })
+}
+
 /// Verify raw bytes against a 64-character hexadecimal SHA-256 digest before parsing.
+///
+/// Accepts surrounding whitespace and ASCII uppercase hex (normalized via
+/// [`validate_expected_sha256`]).
 pub fn verify_bytes_sha256(
     bytes: &[u8],
     expected_sha256: &str,
     path: &str,
 ) -> Result<(), CompileError> {
-    let expected = crate::digest::normalize_sha256(expected_sha256).ok_or_else(|| {
-        CompileError::InvalidExpectedSha256 {
-            path: path.to_string(),
-            value: crate::spec::bounded_for_error(expected_sha256),
-        }
-    })?;
+    let expected = validate_expected_sha256(expected_sha256, path)?;
     let actual = crate::digest::sha256_hex(bytes);
     if actual != expected {
         return Err(CompileError::ChecksumMismatch {
