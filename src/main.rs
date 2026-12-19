@@ -8,7 +8,7 @@ use axiom_rules_engine::api::{
 };
 use axiom_rules_engine::compile::{
     ARTIFACT_FORMAT_VERSION, CompileError, CompiledProgramArtifact, CorpusProvisionIndex,
-    EngineBuild, LEGACY_ARTIFACT_FORMATS, compile_summary_lines,
+    EngineBuild, LEGACY_ARTIFACT_FORMATS, compile_summary_lines, verify_bytes_sha256,
 };
 use axiom_rules_engine::lifetime_api::{
     LifetimeApiError, MAX_ARTIFACT_BYTES, MAX_REQUEST_BYTES, execute_lifetime_wire_request,
@@ -470,7 +470,8 @@ fn run_compile(args: Vec<String>, composed: bool) -> Result<(), Box<dyn std::err
     let mut program_path: Option<PathBuf> = None;
     let mut output_path: Option<PathBuf> = None;
     let mut rulespec_roots: Vec<PathBuf> = Vec::new();
-    let mut provisions_paths: Vec<PathBuf> = Vec::new();
+    let mut provisions_entries: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let mut pending_provisions_sha256: Vec<(Option<usize>, String)> = Vec::new();
 
     let command = if composed {
         "compile-composed"
@@ -495,11 +496,18 @@ fn run_compile(args: Vec<String>, composed: bool) -> Result<(), Box<dyn std::err
                 );
             }
             "--corpus-provisions" => {
-                provisions_paths.push(
+                provisions_entries.push((
                     option_value("--corpus-provisions", iter.next())?
                         .map(PathBuf::from)
                         .ok_or("`--corpus-provisions` requires a path argument")?,
-                );
+                    None,
+                ));
+            }
+            "--corpus-provisions-sha256" => {
+                let sha = option_value("--corpus-provisions-sha256", iter.next())?
+                    .ok_or("`--corpus-provisions-sha256` requires a 64-hex SHA-256 argument")?;
+                let target_index = provisions_entries.len().checked_sub(1);
+                pending_provisions_sha256.push((target_index, sha));
             }
             "--help" | "-h" => {
                 help_alone(command, &arg, arg_count)?;
@@ -509,6 +517,22 @@ fn run_compile(args: Vec<String>, composed: bool) -> Result<(), Box<dyn std::err
             _ => {
                 return Err(format!("unknown compile argument `{arg}`\n{COMPILE_USAGE}").into());
             }
+        }
+    }
+
+    for (target_index, sha) in pending_provisions_sha256 {
+        let Some(idx) = target_index else {
+            return Err(
+                "`--corpus-provisions-sha256` must follow a `--corpus-provisions <path>` argument"
+                    .into(),
+            );
+        };
+        if provisions_entries[idx].1.replace(sha).is_some() {
+            return Err(format!(
+                "`--corpus-provisions-sha256` specified more than once for `{}`",
+                provisions_entries[idx].0.display()
+            )
+            .into());
         }
     }
 
@@ -523,8 +547,14 @@ fn run_compile(args: Vec<String>, composed: bool) -> Result<(), Box<dyn std::err
     } else {
         CompiledProgramArtifact::from_rulespec_file(&program_path, &rulespec_roots)?
     };
-    if !provisions_paths.is_empty() {
-        let provisions = CorpusProvisionIndex::from_paths(&provisions_paths)?;
+    if !provisions_entries.is_empty() {
+        let mut provisions = CorpusProvisionIndex::default();
+        for (path, expected_sha256) in &provisions_entries {
+            match expected_sha256.as_deref() {
+                Some(expected) => provisions.add_path_verified(path, expected)?,
+                None => provisions.add_path(path)?,
+            }
+        }
         let resolved = artifact.resolve_source_urls(&provisions);
         println!("corpus_provisions_indexed: {}", provisions.len());
         println!("corpus_source_urls_resolved: {resolved}");
@@ -546,7 +576,7 @@ Lenient execution retains mismatched tuples and reports the policy in metadata
 and on stderr.";
 
 const RUN_COMPILED_USAGE: &str = "\
-usage: axiom-rules-engine run-compiled --artifact <compiled.json> [--relation-binding strict|lenient] [--accept-artifact-format 2] < request.json
+usage: axiom-rules-engine run-compiled --artifact <compiled.json> [--artifact-sha256 <64-hex>] [--relation-binding strict|lenient] [--accept-artifact-format 2] < request.json
 
 Execute a CompiledExecutionRequest. Relation tuple kind mismatches are errors by
 default. The flag overrides the request's relation_binding field. Lenient
@@ -579,20 +609,45 @@ fn notice_legacy_artifact(shown: &str) {
 }
 
 /// Load a compiled artifact: format 3, or format 2 through the
-/// compatibility loader when the caller accepts it.
+/// compatibility loader when the caller accepts it, optionally verifying
+/// its raw bytes against `expected_sha256` before parsing.
 fn load_artifact(
     path: &std::path::Path,
     accept_format_2: bool,
+    expected_sha256: Option<&str>,
 ) -> Result<CompiledProgramArtifact, Box<dyn std::error::Error>> {
-    match CompiledProgramArtifact::from_json_file(path) {
+    let first = match expected_sha256 {
+        Some(expected) => CompiledProgramArtifact::from_json_file_verified(path, expected),
+        None => CompiledProgramArtifact::from_json_file(path),
+    };
+    match first {
         Err(CompileError::UnsupportedArtifactFormatVersion { found: 2, .. }) if accept_format_2 => {
             notice_legacy_artifact(&path.display().to_string());
-            Ok(CompiledProgramArtifact::from_legacy_format_2_json_file(
-                path,
-            )?)
+            match expected_sha256 {
+                Some(expected) => Ok(
+                    CompiledProgramArtifact::from_legacy_format_2_json_file_verified(
+                        path, expected,
+                    )?,
+                ),
+                None => Ok(CompiledProgramArtifact::from_legacy_format_2_json_file(
+                    path,
+                )?),
+            }
         }
         loaded => Ok(loaded?),
     }
+}
+
+fn read_utf8_file_maybe_verified(
+    path: &std::path::Path,
+    expected_sha256: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let shown = path.display().to_string();
+    let bytes = std::fs::read(path).map_err(|error| format!("failed to read `{shown}`: {error}"))?;
+    if let Some(expected) = expected_sha256 {
+        verify_bytes_sha256(&bytes, expected, &shown)?;
+    }
+    String::from_utf8(bytes).map_err(|error| format!("failed to decode `{shown}` as UTF-8: {error}").into())
 }
 
 fn parse_relation_binding(
@@ -617,7 +672,7 @@ fn warn_lenient_relation_binding(policy: RelationBinding) {
 }
 
 const RUN_LIFETIME_USAGE: &str = "\
-usage: axiom-rules-engine run-lifetime --artifact <compiled.json>
+usage: axiom-rules-engine run-lifetime --artifact <compiled.json> [--artifact-sha256 <64-hex>]
 
 Read one lifetime-request/v1 or lifetime-request/v2 JSON request from stdin; Decimal only.";
 
@@ -630,8 +685,8 @@ fn run_lifetime(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let arg_count = args.len();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        if arg == "--artifact" {
-            option_value("--artifact", iter.next().cloned())?;
+        if arg == "--artifact" || arg == "--artifact-sha256" {
+            option_value(arg, iter.next().cloned())?;
         } else if is_help_flag(arg) {
             help_alone("run-lifetime", arg, arg_count)?;
             println!("{RUN_LIFETIME_USAGE}");
@@ -639,16 +694,61 @@ fn run_lifetime(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let execute = || -> Result<(), LifetimeApiError> {
-        if args.len() != 2 || args[0] != "--artifact" || args[1].starts_with("--") {
+        let mut artifact_path: Option<&str> = None;
+        let mut artifact_sha256: Option<&str> = None;
+        let mut idx = 0usize;
+        while idx < args.len() {
+            match args[idx].as_str() {
+                "--artifact" => {
+                    if artifact_path.is_some()
+                        || idx + 1 >= args.len()
+                        || args[idx + 1].starts_with("--")
+                    {
+                        return Err(LifetimeApiError::invalid(
+                            "arguments",
+                            "expected --artifact <compiled.json> [--artifact-sha256 <64-hex>]",
+                        ));
+                    }
+                    artifact_path = Some(args[idx + 1].as_str());
+                    idx += 2;
+                }
+                "--artifact-sha256" => {
+                    if artifact_sha256.is_some()
+                        || idx + 1 >= args.len()
+                        || args[idx + 1].starts_with("--")
+                    {
+                        return Err(LifetimeApiError::invalid(
+                            "arguments",
+                            "expected --artifact <compiled.json> [--artifact-sha256 <64-hex>]",
+                        ));
+                    }
+                    artifact_sha256 = Some(args[idx + 1].as_str());
+                    idx += 2;
+                }
+                _ => {
+                    return Err(LifetimeApiError::invalid(
+                        "arguments",
+                        "expected --artifact <compiled.json> [--artifact-sha256 <64-hex>]",
+                    ));
+                }
+            }
+        }
+        let Some(artifact_path) = artifact_path else {
             return Err(LifetimeApiError::invalid(
                 "arguments",
-                "expected exactly --artifact <compiled.json>",
+                "expected --artifact <compiled.json> [--artifact-sha256 <64-hex>]",
             ));
-        }
-        let file = std::fs::File::open(&args[1])
+        };
+        let file = std::fs::File::open(artifact_path)
             .map_err(|error| LifetimeApiError::invalid("artifact", error.to_string()))?;
-        let artifact =
-            parse_lifetime_artifact(&read_lifetime_input(file, MAX_ARTIFACT_BYTES, "artifact")?)?;
+        let artifact_bytes = read_lifetime_input_bytes(file, MAX_ARTIFACT_BYTES, "artifact")?;
+        if let Some(expected) = artifact_sha256 {
+            verify_bytes_sha256(&artifact_bytes, expected, artifact_path)
+                .map_err(|error| LifetimeApiError::invalid("artifact", error.to_string()))?;
+        }
+        let artifact_source = String::from_utf8(artifact_bytes)
+            .map_err(|error| LifetimeApiError::invalid("artifact", error.to_string()))?;
+        let artifact = parse_lifetime_artifact(&artifact_source)?;
         let request = parse_lifetime_wire_request(&read_lifetime_input(
             io::stdin().lock(),
             MAX_REQUEST_BYTES,
@@ -663,6 +763,22 @@ fn run_lifetime(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             .expect("diagnostic is JSON")
             .into()
     })
+}
+
+fn read_lifetime_input_bytes(
+    reader: impl Read,
+    limit: usize,
+    field: &str,
+) -> Result<Vec<u8>, LifetimeApiError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| LifetimeApiError::invalid(field, error.to_string()))?;
+    if bytes.len() > limit {
+        return Err(LifetimeApiError::invalid(field, "input exceeds byte limit"));
+    }
+    Ok(bytes)
 }
 
 fn read_lifetime_input(
@@ -717,6 +833,7 @@ fn option_value(
 
 fn run_compiled(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut artifact_path: Option<PathBuf> = None;
+    let mut artifact_sha256: Option<String> = None;
     let mut relation_binding = None;
     let mut accept_format_2 = false;
 
@@ -745,6 +862,12 @@ fn run_compiled(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             "--artifact" => {
                 artifact_path = option_value("--artifact", iter.next())?.map(PathBuf::from);
             }
+            "--artifact-sha256" => {
+                artifact_sha256 = Some(
+                    option_value("--artifact-sha256", iter.next())?
+                        .ok_or("`--artifact-sha256` requires a 64-hex SHA-256 argument")?,
+                );
+            }
             _ => {
                 return Err(format!("unknown run-compiled argument `{arg}`").into());
             }
@@ -753,7 +876,7 @@ fn run_compiled(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
 
     let artifact_path =
         artifact_path.ok_or("missing required `--artifact /path/to/compiled.json` argument")?;
-    let artifact = load_artifact(&artifact_path, accept_format_2)?;
+    let artifact = load_artifact(&artifact_path, accept_format_2, artifact_sha256.as_deref())?;
 
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
@@ -781,7 +904,9 @@ through the format-2 compatibility loader, with a notice on stderr.";
 #[cfg(feature = "unit-derivation")]
 fn run_compile_unit_aggregation(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut plan_path: Option<PathBuf> = None;
+    let mut plan_sha256: Option<String> = None;
     let mut source_artifact_path: Option<PathBuf> = None;
+    let mut source_artifact_sha256: Option<String> = None;
     let mut output_path: Option<PathBuf> = None;
     let mut accept_format_2 = false;
     let arg_count = args.len();
@@ -801,6 +926,12 @@ fn run_compile_unit_aggregation(args: Vec<String>) -> Result<(), Box<dyn std::er
                         .ok_or("`--plan` requires a path argument")?,
                 ));
             }
+            "--plan-sha256" => {
+                plan_sha256 = Some(
+                    option_value("--plan-sha256", iter.next())?
+                        .ok_or("`--plan-sha256` requires a 64-hex SHA-256 argument")?,
+                );
+            }
             "--output" => {
                 output_path = Some(PathBuf::from(
                     option_value("--output", iter.next())?
@@ -812,6 +943,12 @@ fn run_compile_unit_aggregation(args: Vec<String>) -> Result<(), Box<dyn std::er
                     option_value("--source-artifact", iter.next())?
                         .ok_or("`--source-artifact` requires a path argument")?,
                 ));
+            }
+            "--source-artifact-sha256" => {
+                source_artifact_sha256 = Some(
+                    option_value("--source-artifact-sha256", iter.next())?
+                        .ok_or("`--source-artifact-sha256` requires a 64-hex SHA-256 argument")?,
+                );
             }
             "--help" | "-h" => {
                 help_alone("compile-unit-aggregation", &arg, arg_count)?;
@@ -831,8 +968,12 @@ fn run_compile_unit_aggregation(args: Vec<String>) -> Result<(), Box<dyn std::er
         .ok_or("missing required `--source-artifact /path/to/compiled-program.json` argument")?;
     let output_path = output_path
         .ok_or("missing required `--output /path/to/compiled-aggregation.json` argument")?;
-    let source = std::fs::read_to_string(&plan_path)?;
-    let source_artifact = load_artifact(&source_artifact_path, accept_format_2)?;
+    let source = read_utf8_file_maybe_verified(&plan_path, plan_sha256.as_deref())?;
+    let source_artifact = load_artifact(
+        &source_artifact_path,
+        accept_format_2,
+        source_artifact_sha256.as_deref(),
+    )?;
     let mut registry =
         axiom_rules_engine::unit_derivation::UnitDerivationDocumentRegistry::default();
     let artifact = registry.register_aggregation_source_with_loading(
@@ -863,6 +1004,7 @@ through the format-2 compatibility loader, with a notice on stderr.";
 #[cfg(feature = "unit-derivation")]
 fn run_unit_aggregation(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut artifact_path: Option<PathBuf> = None;
+    let mut artifact_sha256: Option<String> = None;
     let mut enabled = false;
     let mut accept_format_2 = false;
     let arg_count = args.len();
@@ -881,6 +1023,12 @@ fn run_unit_aggregation(args: Vec<String>) -> Result<(), Box<dyn std::error::Err
                     option_value("--artifact", iter.next())?
                         .ok_or("`--artifact` requires a path argument")?,
                 ));
+            }
+            "--artifact-sha256" => {
+                artifact_sha256 = Some(
+                    option_value("--artifact-sha256", iter.next())?
+                        .ok_or("`--artifact-sha256` requires a 64-hex SHA-256 argument")?,
+                );
             }
             "--enable-experimental-unit-derivation" => enabled = true,
             "--help" | "-h" => {
@@ -904,7 +1052,8 @@ fn run_unit_aggregation(args: Vec<String>) -> Result<(), Box<dyn std::error::Err
     }
     let artifact_path = artifact_path
         .ok_or("missing required `--artifact /path/to/compiled-aggregation.json` argument")?;
-    let artifact_source = std::fs::read_to_string(&artifact_path)?;
+    let artifact_source =
+        read_utf8_file_maybe_verified(&artifact_path, artifact_sha256.as_deref())?;
     let mut registry =
         axiom_rules_engine::unit_derivation::UnitDerivationDocumentRegistry::default();
     let plan_id = {
@@ -1128,13 +1277,14 @@ fn collect_yaml_files(
     Ok(())
 }
 
-const MIGRATE_ARTIFACT_USAGE: &str = "migrate artifact --artifact <compiled.json> [--output <typed.json>] [--relation-entities <relation>=<Kind>,<Kind>]... [--json]";
+const MIGRATE_ARTIFACT_USAGE: &str = "migrate artifact --artifact <compiled.json> [--artifact-sha256 <64-hex>] [--output <typed.json>] [--relation-entities <relation>=<Kind>,<Kind>]... [--json]";
 
 /// `migrate artifact`: type the relations of a compiled artifact that the
 /// loader refuses under mandatory relation entity typing. Without
 /// `--output` it reports what it would change and writes nothing.
 fn run_migrate_artifact(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut artifact_path: Option<PathBuf> = None;
+    let mut artifact_sha256: Option<String> = None;
     let mut output_path: Option<PathBuf> = None;
     let mut overrides = std::collections::BTreeMap::<String, Vec<String>>::new();
     let mut json = false;
@@ -1144,6 +1294,12 @@ fn run_migrate_artifact(args: Vec<String>) -> Result<(), Box<dyn std::error::Err
         match arg.as_str() {
             "--artifact" => {
                 artifact_path = option_value("--artifact", args.next())?.map(PathBuf::from)
+            }
+            "--artifact-sha256" => {
+                artifact_sha256 = Some(
+                    option_value("--artifact-sha256", args.next())?
+                        .ok_or("`--artifact-sha256` requires a 64-hex SHA-256 argument")?,
+                );
             }
             "--output" => output_path = option_value("--output", args.next())?.map(PathBuf::from),
             "--json" => json = true,
@@ -1184,8 +1340,7 @@ fn run_migrate_artifact(args: Vec<String>) -> Result<(), Box<dyn std::error::Err
     }
     let artifact_path = artifact_path.ok_or_else(|| format!("usage: {MIGRATE_ARTIFACT_USAGE}"))?;
     let shown = artifact_path.display().to_string();
-    let source = std::fs::read_to_string(&artifact_path)
-        .map_err(|error| format!("failed to read `{shown}`: {error}"))?;
+    let source = read_utf8_file_maybe_verified(&artifact_path, artifact_sha256.as_deref())?;
     let migration =
         axiom_rules_engine::migrate::migrate_artifact_relation_typing(&source, &shown, &overrides)?;
     if let Some(output_path) = &output_path {
