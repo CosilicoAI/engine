@@ -3118,8 +3118,10 @@ impl RulesDocument {
 
         // Keep each declaration's origin for binding its own reads.
         let mut explicit_relations = Vec::new();
-        let mut table_parameters = Vec::new();
-        let mut table_parameter_names = HashSet::new();
+        // One entry per rule lowered into `program.parameters` in declaration
+        // order: `Some(spec)` replaces that rule's stub in place, while `None`
+        // keeps the lowered scalar parameter untouched.
+        let mut parameter_table_replacements: Vec<Option<IndexedParameterSpec>> = Vec::new();
         // The names a predicate reads as rules, as rule lowering does: every
         // derived rule, and a parameter that lowers to a rule (one with an
         // entity, or a computed formula). `lower_judgment_formula` drops the
@@ -3144,7 +3146,7 @@ impl RulesDocument {
             })
             .collect::<HashSet<String>>();
         let predicate_parameter_names = self.predicate_parameter_names(&parameter_classes);
-        for rule in &self.rules {
+        for (rule, class) in self.rules.iter().zip(&parameter_classes) {
             let kind = match rule.declared_kind() {
                 Ok(kind) => kind,
                 Err(RuleSpecError::MissingRuleKind { .. }) if rule.arity.is_some() => {
@@ -3183,10 +3185,13 @@ impl RulesDocument {
                     rule.reject_top_level_arity()?;
                     if rule.is_parameter_table() {
                         rule.write_formula_stub_definition(&mut formula_source)?;
-                        table_parameter_names.insert(rule.name.clone());
-                        table_parameters.push(rule.to_indexed_parameter_spec()?);
+                        assert_eq!(*class, Some(true));
+                        parameter_table_replacements.push(Some(rule.to_indexed_parameter_spec()?));
                     } else {
                         rule.write_formula_definition(&mut formula_source)?;
+                        if *class == Some(true) {
+                            parameter_table_replacements.push(None);
+                        }
                     }
                 }
                 RuleKind::DataRelation => {
@@ -3215,15 +3220,23 @@ impl RulesDocument {
         } else {
             crate::formula::lower_source(&formula_source)?
         };
-        if !table_parameters.is_empty() {
-            program
-                .parameters
-                .retain(|parameter| !table_parameter_names.contains(&parameter.name));
-            program.parameters.extend(table_parameters);
+        let parameter_is_table: Vec<bool> = parameter_table_replacements
+            .iter()
+            .map(Option::is_some)
+            .collect();
+        assert_eq!(program.parameters.len(), parameter_table_replacements.len());
+        for (parameter, replacement) in program
+            .parameters
+            .iter_mut()
+            .zip(parameter_table_replacements)
+        {
+            if let Some(table_parameter) = replacement {
+                *parameter = table_parameter;
+            }
         }
         diagnostics
             .extend(self.validate_data_relation_arguments(&mut explicit_relations, &program)?);
-        self.apply_rule_ids(&mut program, &parameter_classes);
+        self.apply_rule_ids(&mut program, &parameter_classes, &parameter_is_table);
         // Bind reads before an inferred short name can merge with a bare
         // declaration at the root and take its arity or its tuples.
         let scope = RelationScope::new(self, &explicit_relations);
@@ -3470,12 +3483,59 @@ impl RulesDocument {
         Ok(diagnostics)
     }
 
-    fn apply_rule_ids(&self, program: &mut ProgramSpec, classes: &[Option<bool>]) {
+    fn apply_rule_ids(
+        &self,
+        program: &mut ProgramSpec,
+        classes: &[Option<bool>],
+        parameter_is_table: &[bool],
+    ) {
+        assert_eq!(program.parameters.len(), parameter_is_table.len());
+        let parameter_has_id: Vec<bool> = self
+            .rules
+            .iter()
+            .zip(classes)
+            .filter_map(|(rule, class)| {
+                (*class == Some(true)).then(|| rule.origin_target.is_some())
+            })
+            .collect();
+        assert_eq!(program.parameters.len(), parameter_has_id.len());
+        let mut parameter_index = 0usize;
         for (rule, class) in self.rules.iter().zip(classes) {
             // validate_declaration_names already separates parameters and
             // derived rules by lowered kind. Provenance records may share
             // either name, but have no executable to label.
-            if class.is_none() {
+            let Some(is_parameter) = *class else {
+                continue;
+            };
+            if is_parameter {
+                let slot = parameter_index;
+                parameter_index += 1;
+                let rule_is_table = rule.is_parameter_table();
+                // Attach corpus_citation_path 1-to-1 by lowered slot so an
+                // unverified or differently cited parameter never inherits
+                // another declaration's legal provenance.
+                program.parameters[slot].corpus_citation_path = rule.origin_citation_path.clone();
+                if let Some(rule_id) = rule.canonical_rule_id() {
+                    // Match name, table/scalar shape, index slot, and presence
+                    // of a module origin so table/scalar and differing-index
+                    // collisions keep their own ids while compatible imported
+                    // same-shape duplicates remain eligible for the default
+                    // normalization ratchet.
+                    for ((parameter, &is_table), &has_id) in program
+                        .parameters
+                        .iter_mut()
+                        .zip(parameter_is_table)
+                        .zip(&parameter_has_id)
+                    {
+                        if parameter.name == rule.name
+                            && is_table == rule_is_table
+                            && parameter.indexed_by == rule.indexed_by
+                            && has_id
+                        {
+                            parameter.id = Some(rule_id.clone());
+                        }
+                    }
+                }
                 continue;
             }
             // A rule's declared `rounding:` mode rides onto the lowered derived
@@ -3489,35 +3549,22 @@ impl RulesDocument {
                     }
                 }
             }
-            // The origin module's corpus citation path is reattached by name
-            // the same way, so every parameter and derived rule carries the
-            // join key to its legal source in the corpus.
             if let Some(citation_path) = rule.origin_citation_path.as_ref() {
-                for parameter in &mut program.parameters {
-                    if parameter.name == rule.name {
-                        parameter.corpus_citation_path = Some(citation_path.clone());
-                    }
-                }
                 for derived in &mut program.derived {
                     if derived.name == rule.name {
                         derived.corpus_citation_path = Some(citation_path.clone());
                     }
                 }
             }
-            let Some(rule_id) = rule.canonical_rule_id() else {
-                continue;
-            };
-            for parameter in &mut program.parameters {
-                if parameter.name == rule.name {
-                    parameter.id = Some(rule_id.clone());
-                }
-            }
-            for derived in &mut program.derived {
-                if derived.name == rule.name {
-                    derived.id = Some(rule_id.clone());
+            if let Some(rule_id) = rule.canonical_rule_id() {
+                for derived in &mut program.derived {
+                    if derived.name == rule.name {
+                        derived.id = Some(rule_id.clone());
+                    }
                 }
             }
         }
+        assert_eq!(parameter_index, program.parameters.len());
     }
 
     fn write_header(&self, out: &mut String) {
