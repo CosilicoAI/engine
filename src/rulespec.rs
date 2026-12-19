@@ -3184,8 +3184,8 @@ impl RulesDocument {
                 RuleKind::Parameter | RuleKind::Derived => {
                     rule.reject_top_level_arity()?;
                     if rule.is_parameter_table() {
-                        assert_eq!(*class, Some(true));
                         rule.write_formula_stub_definition(&mut formula_source)?;
+                        assert_eq!(*class, Some(true));
                         parameter_table_replacements.push(Some(rule.to_indexed_parameter_spec()?));
                     } else {
                         rule.write_formula_definition(&mut formula_source)?;
