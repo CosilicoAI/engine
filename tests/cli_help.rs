@@ -264,6 +264,7 @@ fn value_options() -> Vec<(Vec<&'static str>, &'static str)> {
             "--output",
             "--rulespec-root",
             "--corpus-provisions",
+            "--corpus-provisions-sha256",
         ] {
             options.push((vec![command], option));
         }
@@ -271,28 +272,42 @@ fn value_options() -> Vec<(Vec<&'static str>, &'static str)> {
     options.push((vec!["run"], "--relation-binding"));
     for option in [
         "--artifact",
+        "--artifact-sha256",
         "--relation-binding",
         "--accept-artifact-format",
     ] {
         options.push((vec!["run-compiled"], option));
     }
-    options.push((vec!["run-lifetime"], "--artifact"));
+    for option in ["--artifact", "--artifact-sha256"] {
+        options.push((vec!["run-lifetime"], option));
+    }
     if cfg!(feature = "schema") {
         options.push((vec!["emit-schemas"], "--out"));
     }
-    for option in ["--artifact", "--output", "--relation-entities"] {
+    for option in [
+        "--artifact",
+        "--artifact-sha256",
+        "--output",
+        "--relation-entities",
+    ] {
         options.push((vec!["migrate", "artifact"], option));
     }
     if cfg!(feature = "unit-derivation") {
         for option in [
             "--plan",
+            "--plan-sha256",
             "--source-artifact",
+            "--source-artifact-sha256",
             "--output",
             "--accept-artifact-format",
         ] {
             options.push((vec!["compile-unit-aggregation"], option));
         }
-        for option in ["--artifact", "--accept-artifact-format"] {
+        for option in [
+            "--artifact",
+            "--artifact-sha256",
+            "--accept-artifact-format",
+        ] {
             options.push((vec!["run-unit-aggregation"], option));
         }
     }
@@ -371,4 +386,26 @@ fn emit_schemas_out_help_writes_no_directory() {
     assert_eq!(out.status.code(), Some(1));
     assert!(!scratch.0.join("--help").exists());
     assert_eq!(scratch.entries(), Vec::<String>::new());
+}
+
+#[test]
+fn every_value_option_is_documented_in_help() {
+    for (path, option) in value_options() {
+        let scratch = Scratch::new("help-doc");
+        let mut args = path.clone();
+        args.push("--help");
+        let out = engine_in(&scratch.0, &args);
+        assert!(
+            out.status.success(),
+            "`{}` exited {:?}",
+            args.join(" "),
+            out.status
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(option),
+            "`{}` help output must document `{option}`:\n{stdout}",
+            args.join(" ")
+        );
+    }
 }

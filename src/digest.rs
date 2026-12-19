@@ -103,6 +103,19 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     output
 }
 
+pub(crate) fn sha256_hex(input: &[u8]) -> String {
+    hex(&sha256(input))
+}
+
+pub(crate) fn normalize_sha256(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{hex, sha256};
