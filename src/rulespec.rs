@@ -3184,6 +3184,7 @@ impl RulesDocument {
                 RuleKind::Parameter | RuleKind::Derived => {
                     rule.reject_top_level_arity()?;
                     if rule.is_parameter_table() {
+                        assert_eq!(*class, Some(true));
                         rule.write_formula_stub_definition(&mut formula_source)?;
                         parameter_table_replacements.push(Some(rule.to_indexed_parameter_spec()?));
                     } else {
@@ -3223,7 +3224,7 @@ impl RulesDocument {
             .iter()
             .map(Option::is_some)
             .collect();
-        debug_assert_eq!(program.parameters.len(), parameter_table_replacements.len());
+        assert_eq!(program.parameters.len(), parameter_table_replacements.len());
         for (parameter, replacement) in program
             .parameters
             .iter_mut()
@@ -3488,7 +3489,17 @@ impl RulesDocument {
         classes: &[Option<bool>],
         parameter_is_table: &[bool],
     ) {
-        debug_assert_eq!(program.parameters.len(), parameter_is_table.len());
+        assert_eq!(program.parameters.len(), parameter_is_table.len());
+        let parameter_has_id: Vec<bool> = self
+            .rules
+            .iter()
+            .zip(classes)
+            .filter_map(|(rule, class)| {
+                (*class == Some(true)).then(|| rule.origin_target.is_some())
+            })
+            .collect();
+        assert_eq!(program.parameters.len(), parameter_has_id.len());
+        let mut parameter_index = 0usize;
         for (rule, class) in self.rules.iter().zip(classes) {
             // validate_declaration_names already separates parameters and
             // derived rules by lowered kind. Provenance records may share
@@ -3496,51 +3507,56 @@ impl RulesDocument {
             let Some(is_parameter) = *class else {
                 continue;
             };
-            let rule_is_table = rule.is_parameter_table();
+            if is_parameter {
+                let slot = parameter_index;
+                parameter_index += 1;
+                let rule_is_table = rule.is_parameter_table();
+                // Attach corpus_citation_path 1-to-1 by lowered slot so an
+                // unverified or differently cited parameter never inherits
+                // another declaration's legal provenance.
+                program.parameters[slot].corpus_citation_path = rule.origin_citation_path.clone();
+                if let Some(rule_id) = rule.canonical_rule_id() {
+                    // Match name, table/scalar shape, index slot, and presence
+                    // of a module origin so table/scalar and differing-index
+                    // collisions keep their own ids while compatible imported
+                    // same-shape duplicates remain eligible for the default
+                    // normalization ratchet.
+                    for ((parameter, &is_table), &has_id) in program
+                        .parameters
+                        .iter_mut()
+                        .zip(parameter_is_table)
+                        .zip(&parameter_has_id)
+                    {
+                        if parameter.name == rule.name
+                            && is_table == rule_is_table
+                            && parameter.indexed_by == rule.indexed_by
+                            && has_id
+                        {
+                            parameter.id = Some(rule_id.clone());
+                        }
+                    }
+                }
+                continue;
+            }
             // A rule's declared `rounding:` mode rides onto the lowered derived
             // spec here (after the formula round-trip), mirroring how ids are
             // reattached by name. The mode is validated against the unit later
             // in `to_program`. Only `derived` rules carry rounding.
-            if !is_parameter && rule.rounding.is_some() {
+            if rule.rounding.is_some() {
                 for derived in &mut program.derived {
                     if derived.name == rule.name {
                         derived.rounding = rule.rounding;
                     }
                 }
             }
-            // The origin module's corpus citation path is reattached by name
-            // the same way, so every parameter and derived rule carries the
-            // join key to its legal source in the corpus. Match parameter shape
-            // (indexed table vs scalar) so a scalar parameter never overwrites
-            // a same-named table's metadata or vice versa.
             if let Some(citation_path) = rule.origin_citation_path.as_ref() {
-                if is_parameter {
-                    for (parameter, &is_table) in
-                        program.parameters.iter_mut().zip(parameter_is_table)
-                    {
-                        if parameter.name == rule.name && is_table == rule_is_table {
-                            parameter.corpus_citation_path = Some(citation_path.clone());
-                        }
-                    }
-                } else {
-                    for derived in &mut program.derived {
-                        if derived.name == rule.name {
-                            derived.corpus_citation_path = Some(citation_path.clone());
-                        }
+                for derived in &mut program.derived {
+                    if derived.name == rule.name {
+                        derived.corpus_citation_path = Some(citation_path.clone());
                     }
                 }
             }
-            let Some(rule_id) = rule.canonical_rule_id() else {
-                continue;
-            };
-            if is_parameter {
-                for (parameter, &is_table) in program.parameters.iter_mut().zip(parameter_is_table)
-                {
-                    if parameter.name == rule.name && is_table == rule_is_table {
-                        parameter.id = Some(rule_id.clone());
-                    }
-                }
-            } else {
+            if let Some(rule_id) = rule.canonical_rule_id() {
                 for derived in &mut program.derived {
                     if derived.name == rule.name {
                         derived.id = Some(rule_id.clone());
@@ -3548,6 +3564,7 @@ impl RulesDocument {
                 }
             }
         }
+        assert_eq!(parameter_index, program.parameters.len());
     }
 
     fn write_header(&self, out: &mut String) {

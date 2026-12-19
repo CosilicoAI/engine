@@ -708,6 +708,138 @@ rules: []
     );
 }
 
+#[test]
+fn duplicate_parameters_keep_per_declaration_citations_and_distinct_index_ids() {
+    let table_a = r#"
+format: rulespec/v1
+module:
+  source_verification:
+    corpus_citation_path: us/policies/e1
+rules:
+  - name: limit
+    kind: parameter
+    dtype: Money
+    unit: USD
+    indexed_by: household_size
+    versions:
+      - effective_from: 2026-01-01
+        values:
+          1: 100
+"#;
+    let table_b_other_index = r#"
+format: rulespec/v1
+module:
+  source_verification:
+    corpus_citation_path: us/policies/e2
+rules:
+  - name: limit
+    kind: parameter
+    dtype: Money
+    unit: USD
+    indexed_by: filing_status
+    versions:
+      - effective_from: 2026-01-01
+        values:
+          1: 100
+"#;
+    let table_c_uncited = r#"
+format: rulespec/v1
+rules:
+  - name: limit
+    kind: parameter
+    dtype: Money
+    unit: USD
+    indexed_by: household_size
+    versions:
+      - effective_from: 2027-01-01
+        values:
+          1: 110
+"#;
+    let root_other_index = r#"
+format: rulespec/v1
+imports:
+  - us:policies/e1
+  - us:policies/e2
+rules: []
+"#;
+    let other_index_source = InMemoryModuleSource(HashMap::from([
+        (
+            "us:policies/root_other_index".to_string(),
+            root_other_index.to_string(),
+        ),
+        ("us:policies/e1".to_string(), table_a.to_string()),
+        (
+            "us:policies/e2".to_string(),
+            table_b_other_index.to_string(),
+        ),
+    ]));
+    let program = load_rulespec_with_source("us:policies/root_other_index", &other_index_source)
+        .expect("lowering preserves both differing-index tables");
+    assert_eq!(program.parameters.len(), 2);
+    assert_eq!(
+        program.parameters[0].id.as_deref(),
+        Some("us:policies/e1#limit")
+    );
+    assert_eq!(
+        program.parameters[0].corpus_citation_path.as_deref(),
+        Some("us/policies/e1")
+    );
+    assert_eq!(
+        program.parameters[1].id.as_deref(),
+        Some("us:policies/e2#limit")
+    );
+    assert_eq!(
+        program.parameters[1].corpus_citation_path.as_deref(),
+        Some("us/policies/e2")
+    );
+    let other_index_error = CompiledProgramArtifact::from_rulespec_with_source(
+        "us:policies/root_other_index",
+        &other_index_source,
+    )
+    .expect_err("tables with different index slots fail compilation")
+    .to_string();
+    assert!(
+        other_index_error.contains("conflicting"),
+        "{other_index_error}"
+    );
+
+    let root_uncited = r#"
+format: rulespec/v1
+imports:
+  - us:policies/e1
+  - us:policies/e3
+rules: []
+"#;
+    let uncited_source = InMemoryModuleSource(HashMap::from([
+        (
+            "us:policies/root_uncited".to_string(),
+            root_uncited.to_string(),
+        ),
+        ("us:policies/e1".to_string(), table_a.to_string()),
+        ("us:policies/e3".to_string(), table_c_uncited.to_string()),
+    ]));
+    let uncited_program = load_rulespec_with_source("us:policies/root_uncited", &uncited_source)
+        .expect("lowering preserves cited and uncited tables separately");
+    assert_eq!(uncited_program.parameters.len(), 2);
+    assert_eq!(
+        uncited_program.parameters[0]
+            .corpus_citation_path
+            .as_deref(),
+        Some("us/policies/e1")
+    );
+    assert_eq!(uncited_program.parameters[1].corpus_citation_path, None);
+    let uncited_error = CompiledProgramArtifact::from_rulespec_with_source(
+        "us:policies/root_uncited",
+        &uncited_source,
+    )
+    .expect_err("cited and uncited duplicates must not merge")
+    .to_string();
+    assert!(
+        uncited_error.contains("corpus citation path"),
+        "{uncited_error}"
+    );
+}
+
 static NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// The CLI reports the refusal and writes no artifact.
