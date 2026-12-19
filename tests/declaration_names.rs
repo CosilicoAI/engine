@@ -528,6 +528,186 @@ fn a_clash_across_imports_is_refused_and_names_both_modules() {
         .expect("the federal module compiles alone");
 }
 
+#[test]
+fn table_and_scalar_parameters_keep_separate_metadata_and_fail_compilation() {
+    let table = r#"
+format: rulespec/v1
+module:
+  source_verification:
+    corpus_citation_path: us/policies/e1
+rules:
+  - name: limit
+    kind: parameter
+    dtype: Money
+    unit: USD
+    indexed_by: household_size
+    versions:
+      - effective_from: 2026-01-01
+        values:
+          1: 100
+          2: 200
+"#;
+    let scalar = r#"
+format: rulespec/v1
+module:
+  source_verification:
+    corpus_citation_path: us/policies/e2
+rules:
+  - name: limit
+    kind: parameter
+    dtype: Money
+    unit: USD
+    versions:
+      - effective_from: 2026-01-01
+        formula: "50"
+"#;
+
+    for (root_name, imports) in [
+        (
+            "us:policies/root_table_first",
+            "  - us:policies/e1\n  - us:policies/e2\n",
+        ),
+        (
+            "us:policies/root_scalar_first",
+            "  - us:policies/e2\n  - us:policies/e1\n",
+        ),
+    ] {
+        let root = format!("format: rulespec/v1\nimports:\n{imports}rules: []\n");
+        let source = InMemoryModuleSource(HashMap::from([
+            (root_name.to_string(), root),
+            ("us:policies/e1".to_string(), table.to_string()),
+            ("us:policies/e2".to_string(), scalar.to_string()),
+        ]));
+
+        let program = load_rulespec_with_source(root_name, &source)
+            .expect("lowering preserves both declarations for duplicate normalization");
+        assert_eq!(program.parameters.len(), 2);
+        let retained_table = program
+            .parameters
+            .iter()
+            .find(|parameter| parameter.indexed_by.is_some())
+            .expect("indexed table parameter is retained");
+        assert_eq!(retained_table.id.as_deref(), Some("us:policies/e1#limit"));
+        assert_eq!(
+            retained_table.corpus_citation_path.as_deref(),
+            Some("us/policies/e1")
+        );
+        let retained_scalar = program
+            .parameters
+            .iter()
+            .find(|parameter| parameter.indexed_by.is_none())
+            .expect("scalar parameter is retained");
+        assert_eq!(retained_scalar.id.as_deref(), Some("us:policies/e2#limit"));
+        assert_eq!(
+            retained_scalar.corpus_citation_path.as_deref(),
+            Some("us/policies/e2")
+        );
+
+        let compile_error = CompiledProgramArtifact::from_rulespec_with_source(root_name, &source)
+            .expect_err("duplicate normalization refuses a table/scalar parameter collision")
+            .to_string();
+        assert!(
+            !is_declaration_refusal(&compile_error)
+                && compile_error.contains("conflicting")
+                && compile_error.contains("limit"),
+            "{compile_error}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_parameter_tables_are_preserved_for_duplicate_normalization() {
+    let older = r#"
+format: rulespec/v1
+rules:
+  - name: limit
+    kind: parameter
+    dtype: Money
+    unit: USD
+    indexed_by: household_size
+    versions:
+      - effective_from: 2025-01-01
+        effective_to: 2025-12-31
+        values:
+          1: 100
+          2: 200
+"#;
+    let newer_compatible = r#"
+format: rulespec/v1
+rules:
+  - name: limit
+    kind: parameter
+    dtype: Money
+    unit: USD
+    indexed_by: household_size
+    versions:
+      - effective_from: 2026-01-01
+        values:
+          1: 110
+          2: 220
+"#;
+    let newer_conflicting = r#"
+format: rulespec/v1
+rules:
+  - name: limit
+    kind: parameter
+    dtype: Money
+    unit: USD
+    indexed_by: household_size
+    versions:
+      - effective_from: 2025-01-01
+        values:
+          1: 999
+          2: 200
+"#;
+    let root = r#"
+format: rulespec/v1
+imports:
+  - us:policies/older
+  - us:policies/newer
+rules: []
+"#;
+
+    let compatible_source = InMemoryModuleSource(HashMap::from([
+        ("us:policies/root".to_string(), root.to_string()),
+        ("us:policies/older".to_string(), older.to_string()),
+        (
+            "us:policies/newer".to_string(),
+            newer_compatible.to_string(),
+        ),
+    ]));
+    let artifact =
+        CompiledProgramArtifact::from_rulespec_with_source("us:policies/root", &compatible_source)
+            .expect("compatible non-overlapping parameter tables merge in default mode");
+    assert_eq!(artifact.program.parameters.len(), 1);
+    assert_eq!(artifact.program.parameters[0].versions.len(), 2);
+    assert!(
+        artifact
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "duplicate_parameter_name"),
+        "{:?}",
+        artifact.diagnostics
+    );
+
+    let conflicting_source = InMemoryModuleSource(HashMap::from([
+        ("us:policies/root".to_string(), root.to_string()),
+        ("us:policies/older".to_string(), older.to_string()),
+        (
+            "us:policies/newer".to_string(),
+            newer_conflicting.to_string(),
+        ),
+    ]));
+    let conflict_error =
+        CompiledProgramArtifact::from_rulespec_with_source("us:policies/root", &conflicting_source)
+            .expect_err("conflicting overlapping parameter tables fail compilation")
+            .to_string();
+    assert!(
+        conflict_error.contains("assign different values"),
+        "{conflict_error}"
+    );
+}
+
 static NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// The CLI reports the refusal and writes no artifact.

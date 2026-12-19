@@ -3118,8 +3118,10 @@ impl RulesDocument {
 
         // Keep each declaration's origin for binding its own reads.
         let mut explicit_relations = Vec::new();
-        let mut table_parameters = Vec::new();
-        let mut table_parameter_names = HashSet::new();
+        // One entry per rule lowered into `program.parameters` in declaration
+        // order: `Some(spec)` replaces that rule's stub in place, while `None`
+        // keeps the lowered scalar parameter untouched.
+        let mut parameter_table_replacements: Vec<Option<IndexedParameterSpec>> = Vec::new();
         // The names a predicate reads as rules, as rule lowering does: every
         // derived rule, and a parameter that lowers to a rule (one with an
         // entity, or a computed formula). `lower_judgment_formula` drops the
@@ -3144,7 +3146,7 @@ impl RulesDocument {
             })
             .collect::<HashSet<String>>();
         let predicate_parameter_names = self.predicate_parameter_names(&parameter_classes);
-        for rule in &self.rules {
+        for (rule, class) in self.rules.iter().zip(&parameter_classes) {
             let kind = match rule.declared_kind() {
                 Ok(kind) => kind,
                 Err(RuleSpecError::MissingRuleKind { .. }) if rule.arity.is_some() => {
@@ -3183,10 +3185,12 @@ impl RulesDocument {
                     rule.reject_top_level_arity()?;
                     if rule.is_parameter_table() {
                         rule.write_formula_stub_definition(&mut formula_source)?;
-                        table_parameter_names.insert(rule.name.clone());
-                        table_parameters.push(rule.to_indexed_parameter_spec()?);
+                        parameter_table_replacements.push(Some(rule.to_indexed_parameter_spec()?));
                     } else {
                         rule.write_formula_definition(&mut formula_source)?;
+                        if *class == Some(true) {
+                            parameter_table_replacements.push(None);
+                        }
                     }
                 }
                 RuleKind::DataRelation => {
@@ -3215,15 +3219,23 @@ impl RulesDocument {
         } else {
             crate::formula::lower_source(&formula_source)?
         };
-        if !table_parameters.is_empty() {
-            program
-                .parameters
-                .retain(|parameter| !table_parameter_names.contains(&parameter.name));
-            program.parameters.extend(table_parameters);
+        let parameter_is_table: Vec<bool> = parameter_table_replacements
+            .iter()
+            .map(Option::is_some)
+            .collect();
+        debug_assert_eq!(program.parameters.len(), parameter_table_replacements.len());
+        for (parameter, replacement) in program
+            .parameters
+            .iter_mut()
+            .zip(parameter_table_replacements)
+        {
+            if let Some(table_parameter) = replacement {
+                *parameter = table_parameter;
+            }
         }
         diagnostics
             .extend(self.validate_data_relation_arguments(&mut explicit_relations, &program)?);
-        self.apply_rule_ids(&mut program, &parameter_classes);
+        self.apply_rule_ids(&mut program, &parameter_classes, &parameter_is_table);
         // Bind reads before an inferred short name can merge with a bare
         // declaration at the root and take its arity or its tuples.
         let scope = RelationScope::new(self, &explicit_relations);
@@ -3470,19 +3482,26 @@ impl RulesDocument {
         Ok(diagnostics)
     }
 
-    fn apply_rule_ids(&self, program: &mut ProgramSpec, classes: &[Option<bool>]) {
+    fn apply_rule_ids(
+        &self,
+        program: &mut ProgramSpec,
+        classes: &[Option<bool>],
+        parameter_is_table: &[bool],
+    ) {
+        debug_assert_eq!(program.parameters.len(), parameter_is_table.len());
         for (rule, class) in self.rules.iter().zip(classes) {
             // validate_declaration_names already separates parameters and
             // derived rules by lowered kind. Provenance records may share
             // either name, but have no executable to label.
-            if class.is_none() {
+            let Some(is_parameter) = *class else {
                 continue;
-            }
+            };
+            let rule_is_table = rule.is_parameter_table();
             // A rule's declared `rounding:` mode rides onto the lowered derived
             // spec here (after the formula round-trip), mirroring how ids are
             // reattached by name. The mode is validated against the unit later
             // in `to_program`. Only `derived` rules carry rounding.
-            if rule.rounding.is_some() {
+            if !is_parameter && rule.rounding.is_some() {
                 for derived in &mut program.derived {
                     if derived.name == rule.name {
                         derived.rounding = rule.rounding;
@@ -3491,30 +3510,41 @@ impl RulesDocument {
             }
             // The origin module's corpus citation path is reattached by name
             // the same way, so every parameter and derived rule carries the
-            // join key to its legal source in the corpus.
+            // join key to its legal source in the corpus. Match parameter shape
+            // (indexed table vs scalar) so a scalar parameter never overwrites
+            // a same-named table's metadata or vice versa.
             if let Some(citation_path) = rule.origin_citation_path.as_ref() {
-                for parameter in &mut program.parameters {
-                    if parameter.name == rule.name {
-                        parameter.corpus_citation_path = Some(citation_path.clone());
+                if is_parameter {
+                    for (parameter, &is_table) in
+                        program.parameters.iter_mut().zip(parameter_is_table)
+                    {
+                        if parameter.name == rule.name && is_table == rule_is_table {
+                            parameter.corpus_citation_path = Some(citation_path.clone());
+                        }
                     }
-                }
-                for derived in &mut program.derived {
-                    if derived.name == rule.name {
-                        derived.corpus_citation_path = Some(citation_path.clone());
+                } else {
+                    for derived in &mut program.derived {
+                        if derived.name == rule.name {
+                            derived.corpus_citation_path = Some(citation_path.clone());
+                        }
                     }
                 }
             }
             let Some(rule_id) = rule.canonical_rule_id() else {
                 continue;
             };
-            for parameter in &mut program.parameters {
-                if parameter.name == rule.name {
-                    parameter.id = Some(rule_id.clone());
+            if is_parameter {
+                for (parameter, &is_table) in program.parameters.iter_mut().zip(parameter_is_table)
+                {
+                    if parameter.name == rule.name && is_table == rule_is_table {
+                        parameter.id = Some(rule_id.clone());
+                    }
                 }
-            }
-            for derived in &mut program.derived {
-                if derived.name == rule.name {
-                    derived.id = Some(rule_id.clone());
+            } else {
+                for derived in &mut program.derived {
+                    if derived.name == rule.name {
+                        derived.id = Some(rule_id.clone());
+                    }
                 }
             }
         }
