@@ -726,8 +726,9 @@ fn lifetime_reductions_keep_the_fraction() {
         ),
     ]
     .concat();
+    let artifact = CompiledProgramArtifact::from_rulespec_str(&source).expect("compiles");
     let program =
-        DenseCompiledProgram::from_rulespec_str(&source, Some("Worker")).expect("dense compiles");
+        DenseCompiledProgram::from_artifact(&artifact, Some("Worker")).expect("dense compiles");
     let periods = [1, 2, 3].map(|month| axiom_rules_engine::model::Period::month(2026, month));
     let result = program
         .execute_lifetime(
