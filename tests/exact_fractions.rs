@@ -942,6 +942,7 @@ fn a_pinned_fraction_is_the_decimal_it_names() {
                         outputs: vec!["meets".to_string()],
                     }],
                     pins,
+                    interval_table_overrides: vec![],
                 },
             )
             .expect("evaluates");
