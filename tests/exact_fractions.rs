@@ -136,6 +136,16 @@ fn dense_outcome(output: &DenseOutputValue, row: usize) -> String {
     }
 }
 
+/// A number as a formula spells it. The parser reads a whole number into 64
+/// bits, so a wider one takes a decimal point.
+fn literal(magnitude: &str) -> String {
+    if magnitude.contains('.') || magnitude.parse::<i64>().is_ok() {
+        magnitude.to_string()
+    } else {
+        format!("{magnitude}.0")
+    }
+}
+
 /// Input columns: `(name, one value per row)`.
 type Columns<'a> = &'a [(&'a str, &'a [&'a str])];
 
@@ -159,13 +169,38 @@ fn evaluate_with_members(
     member_inputs: Columns,
     outputs: &[&str],
 ) -> Result<Vec<BTreeMap<String, String>>, String> {
-    let artifact = CompiledProgramArtifact::from_rulespec_str(source)
-        .unwrap_or_else(|error| panic!("module compiles: {error}\n{source}"));
-    let rows = members.len();
+    let artifact = compile(source);
+    let explain = explain_and_fast(&artifact, source, inputs, members, member_inputs, outputs);
+    let dense = dense(&artifact, inputs, members, member_inputs, outputs);
+    assert_eq!(dense, explain, "dense differs from explain:\n{source}");
+    explain
+}
+
+fn compile(source: &str) -> CompiledProgramArtifact {
+    CompiledProgramArtifact::from_rulespec_str(source)
+        .unwrap_or_else(|error| panic!("module compiles: {error}\n{source}"))
+}
+
+/// Where each household's people start, and where the last one's end.
+fn member_offsets(members: &[usize]) -> Vec<usize> {
     let mut offsets = vec![0];
     for count in members {
         offsets.push(offsets[offsets.len() - 1] + count);
     }
+    offsets
+}
+
+/// The shared answer of explain and fast.
+fn explain_and_fast(
+    artifact: &CompiledProgramArtifact,
+    source: &str,
+    inputs: Columns,
+    members: &[usize],
+    member_inputs: Columns,
+    outputs: &[&str],
+) -> Result<Vec<BTreeMap<String, String>>, String> {
+    let rows = members.len();
+    let offsets = member_offsets(members);
     let interval = IntervalSpec {
         start: period().start,
         end: period().end,
@@ -242,7 +277,17 @@ fn evaluate_with_members(
     let explain = respond(ExecutionMode::Explain);
     let fast = respond(ExecutionMode::Fast);
     assert_eq!(fast, explain, "fast differs from explain:\n{source}");
+    explain
+}
 
+fn dense(
+    artifact: &CompiledProgramArtifact,
+    inputs: Columns,
+    members: &[usize],
+    member_inputs: Columns,
+    outputs: &[&str],
+) -> Result<Vec<BTreeMap<String, String>>, String> {
+    let rows = members.len();
     let names = outputs
         .iter()
         .map(|name| name.to_string())
@@ -268,13 +313,13 @@ fn evaluate_with_members(
                 related_slot: 0,
             },
             DenseRelationBatchSpec {
-                offsets,
+                offsets: member_offsets(members),
                 inputs: columns(member_inputs),
                 ..Default::default()
             },
         )])
     };
-    let dense = DenseCompiledProgram::from_artifact(&artifact, Some("Household"))
+    DenseCompiledProgram::from_artifact(artifact, Some("Household"))
         .expect("dense compiles")
         .execute(
             &period().to_model().expect("period converts"),
@@ -295,9 +340,7 @@ fn evaluate_with_members(
                 })
                 .collect::<Vec<_>>()
         })
-        .map_err(|error| error.to_string());
-    assert_eq!(dense, explain, "dense differs from explain:\n{source}");
-    explain
+        .map_err(|error| error.to_string())
 }
 
 /// The answers of a module without inputs, in output order.
@@ -548,10 +591,16 @@ fn related_aggregates_keep_the_fraction() {
             ("whole", "Judgment", "", "total >= part"),
             ("a_third", "Judgment", "", "least * 3 == part"),
             (
+                "thrice_the_only_share",
+                "Decimal",
+                "",
+                "if len(member_of_household) == 1: only(member_of_household.share) * 3\nelse: 0",
+            ),
+            (
                 "only_share",
                 "Judgment",
                 "",
-                "if len(member_of_household) == 1: only(member_of_household.share) * 3 == part\nelse: false",
+                "thrice_the_only_share == part"
             ),
         ]),
         [
@@ -620,23 +669,37 @@ fn related_aggregates_keep_the_fraction() {
     assert_eq!(rows[2]["over_a_third"], "66.66666666666666666666666667");
 }
 
-/// A relation's predicate compares the person's fraction with the household's,
-/// and a `match` compares its subject with each pattern.
+/// A `match` compares its subject with each pattern.
 #[test]
-fn relation_predicates_and_matches_compare_exactly() {
+fn matches_compare_exactly() {
+    assert_eq!(
+        answers(
+            &[
+                // A third, whose rounded steps end above 0.333....
+                ("fair_share", "Decimal", "", "(2 / 3) / 2"),
+                (
+                    "matched",
+                    "Integer",
+                    "",
+                    "match fair_share * 3:\n    0 => 5\n    1 => 10\n    _ => 20",
+                ),
+            ],
+            &["matched"],
+        ),
+        ["10"]
+    );
+}
+
+/// A relation's predicate compares the person's fraction with the household's.
+/// Dense execution refuses a predicate that reads both.
+#[test]
+fn relation_predicates_compare_exactly() {
     let source = format!(
         "{}{}{}",
         module(&[
-            // A third, whose rounded steps end above 0.333....
             ("fair_share", "Decimal", "", "(2 / 3) / 2"),
             ("fair_count", "Integer", "", "len(fair_member)"),
             ("fair_total", "Decimal", "", "sum(fair_member.share)"),
-            (
-                "matched",
-                "Integer",
-                "",
-                "match fair_share * 3:\n    0 => 5\n    1 => 10\n    _ => 20",
-            ),
         ]),
         rule("Person", &("share", "Decimal", "", "amount / divisor")),
         "  - name: fair_member
@@ -652,8 +715,13 @@ fn relation_predicates_and_matches_compare_exactly() {
         formula: member_of_household and candidate.share >= anchor.fair_share
 ",
     );
-    let outputs = ["fair_count", "fair_total", "matched"];
-    let rows = evaluate_with_members(
+    let artifact = compile(&source);
+    let refusal = DenseCompiledProgram::from_artifact(&artifact, Some("Household"))
+        .err()
+        .expect("dense refuses the qualified read");
+    assert!(refusal.to_string().contains("candidate.share"), "{refusal}");
+    let rows = explain_and_fast(
+        &artifact,
         &source,
         &[],
         &[3, 1],
@@ -661,7 +729,7 @@ fn relation_predicates_and_matches_compare_exactly() {
             ("amount", &["1", "2", "0.33", "0.34"]),
             ("divisor", &["3", "6", "1", "1"]),
         ],
-        &outputs,
+        &["fair_count", "fair_total"],
     )
     .expect("evaluates");
     let row = |name: &str| rows.iter().map(|row| row[name].clone()).collect::<Vec<_>>();
@@ -670,7 +738,6 @@ fn relation_predicates_and_matches_compare_exactly() {
         row("fair_total"),
         ["0.6666666666666666666666666666", "0.34"]
     );
-    assert_eq!(row("matched"), ["10", "10"]);
 }
 
 #[test]
@@ -882,8 +949,9 @@ fn a_pinned_fraction_is_the_decimal_it_names() {
 
 #[test]
 fn a_fraction_beyond_the_decimal_range_overflows() {
-    let max = "79228162514264337593543950335";
-    assert_eq!(value(&format!("({max} / 7) * 7")), max);
+    let digits = "79228162514264337593543950335";
+    let max = literal(digits);
+    assert_eq!(value(&format!("({max} / 7) * 7")), digits);
     assert!(judgment(&format!("({max} / 7) * 7 == {max}")));
     for formula in [format!("({max} / 7) * 8"), format!("0 - ({max} / 7) * 8")] {
         let error = evaluate(
@@ -902,7 +970,7 @@ fn a_fraction_beyond_the_decimal_range_overflows() {
 fn a_written_value_never_strays_from_the_exact_one() {
     // 28 rounded thirds leave -1 + 1/7 = -0.857....
     assert_eq!(
-        value("((1 / 3) * 3 - 1) * 10000000000000000000000000000 + 1 / 7"),
+        value("((1 / 3) * 3 - 1) * 10000000000000000000000000000.0 + 1 / 7"),
         "0.1428571428571428571428571429"
     );
 }
@@ -1186,8 +1254,8 @@ fn formula(tree: &Tree, rules: usize) -> String {
     };
     match tree {
         Tree::Literal(value) => match value.strip_prefix('-') {
-            Some(magnitude) => format!("(0 - {magnitude})"),
-            None => value.to_string(),
+            Some(magnitude) => format!("(0 - {})", literal(magnitude)),
+            None => literal(value),
         },
         Tree::Input(index) => format!("input_{index}"),
         Tree::Rule(index) => match rules {
@@ -1295,15 +1363,20 @@ impl Program {
         let columns = (0..INPUTS)
             .map(|input| self.rows.iter().map(|row| row[input]).collect::<Vec<_>>())
             .collect::<Vec<_>>();
+        let source = self.source();
+        // A dataset may hold only the inputs that the program reads.
         let inputs = INPUT_NAMES
             .iter()
             .zip(&columns)
+            .filter(|(name, _)| source.contains(**name))
             .map(|(name, column)| (*name, column.as_slice()))
             .collect::<Vec<_>>();
         let outputs = self.outputs();
-        evaluate(
-            &self.source(),
+        evaluate_with_members(
+            &source,
             &inputs,
+            &vec![0; self.rows.len()],
+            &[],
             &outputs.iter().map(String::as_str).collect::<Vec<_>>(),
         )
     }
