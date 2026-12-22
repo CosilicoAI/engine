@@ -308,7 +308,7 @@ fn an_interval_tables_own_keys_are_unknown_on_any_other_kind() {
     for rule in [
         "kind: parameter, versions: [{from: 2025-01-01, formula: '1'}]}",
         "kind: derived, entity: Person, dtype: Decimal, period: Year, versions: [{from: 2025-01-01, formula: '1'}]}",
-        "kind: data_relation, data_relation: {arity: 2, arguments: [Person, Household]}}",
+        "kind: data_relation, data_relation: {arity: 2}}",
     ] {
         let module =
             |keys: &str| format!("format: rulespec/v1\nrules:\n  - {{name: p, {keys}{rule}\n");
