@@ -332,6 +332,30 @@ fn an_integer_table_measures_whole_numbers() {
     );
 }
 
+/// Without `kind: interval_table` a list under `values` has no meaning, and a
+/// rule whose `kind` is absent or misspelt is told that it has none.
+#[test]
+fn a_list_of_rows_without_the_kind_is_refused() {
+    let table = bands(&FOUR);
+    assert!(table.contains("    kind: interval_table\n"), "{table}");
+    for (kind, start) in [
+        ("", "rule `bands` has no `kind` but a list under `values`"),
+        (
+            "    kindd: interval_table\n",
+            "rule `bands` has no `kind` but a list under `values`",
+        ),
+        (
+            "    kind: parameter\n",
+            "rule `bands` has a list under `values`",
+        ),
+    ] {
+        let message = refusal(&module(
+            &[table.replace("    kind: interval_table\n", kind)],
+        ));
+        assert!(message.contains(start), "{message}");
+    }
+}
+
 /// A date cell keeps to the dates a version can have, however the table
 /// arrives. A year of more than four digits is written with a sign, which the
 /// Python client, for one, does not read.
@@ -926,7 +950,8 @@ fn an_operation_hands_on_an_exact_fraction() {
 }
 
 /// A fraction's digits can be those of a bound that a row includes, so the
-/// error says that the value is a fraction.
+/// error says that the value is a fraction. The `f64` mode has no fractions,
+/// and its nearest number is in the row.
 #[test]
 fn an_uncovered_fraction_is_named_as_one() {
     let row = format!(
@@ -944,8 +969,8 @@ fn an_uncovered_fraction_is_named_as_one() {
     };
     assert_eq!(values(&artifact, "plain", &[THIRD]), ["0.1"]);
     assert_eq!(
-        error(&artifact, "rate", "1"),
-        no_row(&format!("a fraction written as {THIRD}"))
+        evaluate_exact(&artifact, &year(2026), &["rate"], &[Decimal::ONE]),
+        Err(no_row(&format!("a fraction written as {THIRD}")))
     );
     assert_eq!(error(&artifact, "rate", "3"), no_row("1"));
 }
