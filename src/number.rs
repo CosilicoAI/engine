@@ -1285,8 +1285,16 @@ mod tests {
             ("6", "3", "2"),
             ("0", "7", "0"),
         ] {
+            // The decimal division's own digits, trailing zeros included
+            // (`10 / 4` is written `2.50`), so written values do not change.
+            let plain = checked_div(
+                dividend.parse().expect("decimal"),
+                divisor.parse().expect("decimal"),
+            )
+            .expect("divides");
+            assert_eq!(plain, quotient.parse::<Decimal>().expect("decimal"));
             match decimal(dividend).checked_div(&decimal(divisor)) {
-                Ok(Number::Decimal(value)) => assert_eq!(value.to_string(), quotient),
+                Ok(Number::Decimal(value)) => assert_eq!(value.to_string(), plain.to_string()),
                 other => panic!("{dividend} / {divisor}: {other:?}"),
             }
         }
