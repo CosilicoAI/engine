@@ -221,9 +221,9 @@ everything below holds in all three. `f64` dense stays inexact.
   `66.66666666666666666666666667`. There are three exceptions:
   - A value that a decimal holds is written as itself, so the product above is
     `200`.
-  - Subtraction can leave those digits far from the value. When they are more
-    than one part in 10^18 away (or 10^-18, for a value below one), the decimal
-    nearest the value is written.
+  - Subtraction, or scaling up a very small quotient, can leave those digits far
+    from the value. When they are more than one part in 10^18 away (or 10^-18, for
+    a value below one), the decimal nearest the value is written.
     `((1 / 3) * 3 - 1) * 10000000000000000000000000000.0 + 1 / 7` is one seventh
     and is written as `0.1428571428571428571428571429`; its rounded quotients
     give a value near `-0.857`.

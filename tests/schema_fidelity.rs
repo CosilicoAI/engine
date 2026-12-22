@@ -97,6 +97,11 @@ fn schema_rejects_what_serde_rejects_at_deserialization() {
     );
     assert_agrees(
         &v,
+        "nested-relation-arguments",
+        "format: rulespec/v1\nrules:\n  - name: r\n    kind: data_relation\n    data_relation:\n      arity: 2\n      arguments: [[Person, Household], [Household]]\n",
+    );
+    assert_agrees(
+        &v,
         "rule-missing-name",
         "format: rulespec/v1\nrules:\n  - kind: parameter\n    formula: '1'\n",
     );

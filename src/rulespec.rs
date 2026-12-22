@@ -494,6 +494,18 @@ pub enum RuleSpecError {
         "RuleSpec module `{path}` declares removed plural `corpus_citation_paths`; every source/proof node must declare exactly one singular `corpus_citation_path`"
     )]
     PluralCorpusCitationPaths { path: String },
+    #[error("RuleSpec module `{path}`: {message}")]
+    InvalidKey { path: String, message: String },
+    /// Lowering refused a rule that lacks something it must declare, and the
+    /// rule has unknown keys, which may be why. `error` is the refusal, one of
+    /// the variants that say what a rule must declare. No other error is
+    /// wrapped.
+    #[error("{error}\n{keys}")]
+    WithUnknownKeys {
+        #[source]
+        error: Box<RuleSpecError>,
+        keys: RuleSpecDiagnosticReport,
+    },
     #[error("strict RuleSpec validation failed:\n{0}")]
     StrictDiagnostics(RuleSpecDiagnosticReport),
 }
@@ -634,6 +646,7 @@ impl RuleSpecLoweringOptions {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleSpecDiagnosticCode {
+    UnknownKey,
     NonExhaustiveMatch,
     InvalidRelationArgumentEntityShape,
     UnknownRelationArgumentEntity,
@@ -642,6 +655,7 @@ pub enum RuleSpecDiagnosticCode {
 impl RuleSpecDiagnosticCode {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::UnknownKey => "unknown_rulespec_key",
             Self::NonExhaustiveMatch => "non_exhaustive_match",
             Self::InvalidRelationArgumentEntityShape => "invalid_relation_argument_entity_shape",
             Self::UnknownRelationArgumentEntity => "unknown_relation_argument_entity",
@@ -689,6 +703,9 @@ impl fmt::Display for RuleSpecDiagnosticReport {
             if index > 0 {
                 formatter.write_str("\n")?;
             }
+            if diagnostic.code == RuleSpecDiagnosticCode::UnknownKey {
+                write!(formatter, "[{}] ", diagnostic.code.as_str())?;
+            }
             write!(formatter, "{diagnostic}")?;
         }
         Ok(())
@@ -723,6 +740,9 @@ fn text_sha256(text: &str) -> String {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct RulesDocument {
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub key_diagnostics: Vec<RuleSpecDiagnostic>,
     /// Retained for validation of only_related and selected-year reads, and
     /// for the elections it declares; every other key stays inert.
     #[serde(default)]
@@ -1253,6 +1273,7 @@ pub struct SourceRef {
 #[serde(untagged)]
 enum DataRelationArgumentRef {
     Entity(String),
+    // Keep the fields here: a separate struct would also read a list.
     Named { entity: String },
 }
 
@@ -1365,6 +1386,9 @@ pub struct SourceRelationRef {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct RuleDefinition {
     pub name: String,
+    /// Reserved for opaque tooling records.
+    #[serde(default)]
+    pub metadata: Option<serde::de::IgnoredAny>,
     #[serde(skip)]
     pub origin_target: Option<String>,
     /// `source_verification.corpus_citation_path` of the module the rule was
@@ -1529,8 +1553,168 @@ fn validate_composed_dependency_metadata(source: &str, path: &str) -> Result<(),
     Ok(())
 }
 
-fn validate_recursive_corpus_contract(source: &str, path: &str) -> Result<(), RuleSpecError> {
+// Ask the derived Deserialize implementation for its accepted spellings,
+// including aliases and renames, without decoding any field values.
+fn field_names<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
+    use serde::de::Visitor;
+
+    #[derive(Default)]
+    struct Fields(&'static [&'static str]);
+
+    impl<'de> serde::Deserializer<'de> for &mut Fields {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            names: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.0 = names;
+            self.deserialize_any(visitor)
+        }
+
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom("field discovery complete"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes
+            byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct
+            map enum identifier ignored_any
+        }
+    }
+
+    let mut fields = Fields::default();
+    let _ = T::deserialize(&mut fields);
+    assert!(!fields.0.is_empty(), "expected a named serde struct");
+    fields.0
+}
+
+fn suggestion(key: &str, names: &[&str]) -> String {
+    // The spelling does not tell which end of the period the author meant.
+    if key.starts_with("effective") {
+        return "; use `effective_from` for the first day or `effective_to` for the last day"
+            .to_string();
+    }
+    // Field names are ASCII. Bound the edit distance work for long keys.
+    let closest = names
+        .iter()
+        .filter(|name| key.len().abs_diff(name.len()) <= 4)
+        .map(|&name| {
+            let mut row: Vec<_> = (0..=name.len()).collect();
+            for a in key.bytes() {
+                let mut diagonal = row[0];
+                row[0] += 1;
+                for (i, b) in name.bytes().enumerate() {
+                    let cost = (diagonal + usize::from(a != b)).min(1 + row[i].min(row[i + 1]));
+                    diagonal = std::mem::replace(&mut row[i + 1], cost);
+                }
+            }
+            (row[name.len()], name)
+        })
+        .min();
+    match closest {
+        Some((distance, name)) if distance <= name.len().div_ceil(3) => {
+            format!("; did you mean `{name}`?")
+        }
+        _ => String::new(),
+    }
+}
+
+/// Whether `node` gives `key` a value. The reader takes null as absent.
+fn has_value(node: &serde_yaml::Value, key: &str) -> bool {
+    node.get(key).is_some_and(|value| !value.is_null())
+}
+
+fn has_merge(value: &serde_yaml::Value) -> bool {
+    use serde_yaml::Value;
+    match value {
+        Value::Mapping(map) => map
+            .iter()
+            .any(|(k, v)| k.as_str() == Some("<<") || has_merge(k) || has_merge(v)),
+        Value::Sequence(items) => items.iter().any(has_merge),
+        Value::Tagged(tag) => has_merge(&tag.value),
+        _ => false,
+    }
+}
+
+impl RulesDocument {
+    fn check_keys(&mut self, raw: &serde_yaml::Value, path: &str) -> Result<(), RuleSpecError> {
+        let Some(rules) = raw.get("rules").and_then(serde_yaml::Value::as_sequence) else {
+            return Ok(());
+        };
+        let rule_fields = field_names::<RuleDefinition>();
+        let version_fields = field_names::<RuleVersion>();
+        for (i, (rule, node)) in self.rules.iter().zip(rules).enumerate() {
+            // Names are not checked yet, so bound and escape what is quoted.
+            let name = bounded_for_error(&rule.name);
+            let invalid = |message: String| RuleSpecError::InvalidKey {
+                path: path.to_string(),
+                message: format!("rule {name:?}: {message}"),
+            };
+            let mut inspect = |node: &serde_yaml::Value, prefix: String, fields: &[&str]| {
+                let Some(map) = node.as_mapping() else {
+                    return;
+                };
+                for key in map.keys() {
+                    let spelling = key.as_str().map(str::to_owned).unwrap_or_else(|| {
+                        serde_yaml::to_string(key)
+                            .unwrap_or_default()
+                            .trim()
+                            .to_owned()
+                    });
+                    if fields.contains(&spelling.as_str()) {
+                        continue;
+                    }
+                    let hint = suggestion(&spelling, fields);
+                    let key = format!("{prefix}.{}", bounded_for_error(&spelling));
+                    self.key_diagnostics.push(RuleSpecDiagnostic {
+                        code: RuleSpecDiagnosticCode::UnknownKey,
+                        path: path.to_string(),
+                        rule: rule.name.clone(),
+                        occurrences: 1,
+                        message: format!("rule {name:?}: unknown key {key:?}{hint}"),
+                    });
+                }
+            };
+            inspect(node, format!("rules[{i}]"), rule_fields);
+            if rule.versions.is_empty() {
+                continue;
+            }
+            for key in ["effective_from", "from", "effective_to", "to", "formula"] {
+                if has_value(node, key) {
+                    return Err(invalid(format!("rules[{i}].{key} conflicts with versions")));
+                }
+            }
+            let versions = &node["versions"];
+            let table = (0..rule.versions.len()).any(|j| has_value(&versions[j], "values"));
+            for (j, version) in rule.versions.iter().enumerate() {
+                let prefix = format!("rules[{i}].versions[{j}]");
+                if table && has_value(&versions[j], "formula") {
+                    return Err(invalid(format!("{prefix}.formula conflicts with values")));
+                }
+                if table && version.values.is_empty() {
+                    return Err(invalid(format!("{prefix} needs non-empty values")));
+                }
+                inspect(&versions[j], prefix, version_fields);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_recursive_corpus_contract(
+    source: &str,
+    path: &str,
+) -> Result<serde_yaml::Value, RuleSpecError> {
     let mut value: serde_yaml::Value = serde_yaml::from_str(source)?;
+    if has_merge(&value) {
+        return Err(RuleSpecError::InvalidKey {
+            path: path.to_string(),
+            message: "YAML merge key `<<` is unsupported".to_string(),
+        });
+    }
     // Interpretations have a strict typed contract, validated below before
     // import merging. Let that validator report citation failures with the
     // entry id rather than the generic recursive corpus-path error.
@@ -1540,7 +1724,8 @@ fn validate_recursive_corpus_contract(source: &str, path: &str) -> Result<(), Ru
     {
         module.remove(serde_yaml::Value::String("interpretations".to_string()));
     }
-    validate_recursive_corpus_value(&value, path)
+    validate_recursive_corpus_value(&value, path)?;
+    Ok(value)
 }
 
 fn validate_recursive_corpus_value(
@@ -1727,8 +1912,10 @@ pub fn lower_rulespec_str_with_options(
     reject_removed_extends(source, "<memory>")?;
     reject_removed_schema_discriminator(source, "<memory>")?;
     reject_atomic_metadata_declarations(source, "<memory>")?;
-    validate_recursive_corpus_contract(source, "<memory>")?;
+    let raw = validate_recursive_corpus_contract(source, "<memory>")?;
     let mut document: RulesDocument = serde_yaml::from_str(source)?;
+    document.check_keys(&raw, "<memory>")?;
+    drop(raw);
     document.validate_atomic_module_metadata("<memory>")?;
     document.assign_origin_target(None);
     let mut outcome = document.to_program_spec_with_options(options)?;
@@ -1797,9 +1984,11 @@ pub fn load_composed_rulespec_file_with_options(
         error,
     })?;
     validate_composed_program_discriminator(path, &source)?;
-    validate_recursive_corpus_contract(&source, &path.display().to_string())?;
+    let raw = validate_recursive_corpus_contract(&source, &path.display().to_string())?;
 
     let mut document: RulesDocument = serde_yaml::from_str(&source)?;
+    document.check_keys(&raw, &path.display().to_string())?;
+    drop(raw);
     document.validate_module_metadata(&path.display().to_string())?;
     document.assign_origin_target(None);
 
@@ -1945,13 +2134,15 @@ fn load_rulespec_document_from_source(
         #[cfg(feature = "fs")]
         ModuleSurface::Composed => validate_composed_dependency_metadata(&text, target)?,
     }
-    validate_recursive_corpus_contract(&text, target)?;
+    let raw = validate_recursive_corpus_contract(&text, target)?;
     context.stack.push(target.to_string());
     let mut document: RulesDocument =
         serde_yaml::from_str(&text).map_err(|error| RuleSpecError::ModuleYaml {
             target: target.to_string(),
             error,
         })?;
+    document.check_keys(&raw, target)?;
+    drop(raw);
     match surface {
         ModuleSurface::Atomic => document.validate_atomic_module_metadata(target)?,
         #[cfg(feature = "fs")]
@@ -2072,6 +2263,7 @@ fn merge_rules_documents(mut base: RulesDocument, extension: RulesDocument) -> R
     base.module_imports.extend(extension.module_imports);
     base.units.extend(extension.units);
     base.relations.extend(extension.relations);
+    base.key_diagnostics.extend(extension.key_diagnostics);
     base.rules.extend(extension.rules);
     base
 }
@@ -3105,6 +3297,53 @@ impl RulesDocument {
         &self,
         options: RuleSpecLoweringOptions,
     ) -> Result<RuleSpecLoweringOutcome, RuleSpecError> {
+        self.lower(options)
+            .map_err(|error| self.with_unknown_keys(error))
+    }
+
+    /// List the unknown keys of a rule that lowering refused because it lacks
+    /// something it must declare: a key that is misspelled, or written outside
+    /// its block, is often what the rule lacks. Every other error comes back
+    /// unchanged, so a caller can still match its variant.
+    fn with_unknown_keys(&self, error: RuleSpecError) -> RuleSpecError {
+        let name = match &error {
+            RuleSpecError::MissingRuleKind { name }
+            | RuleSpecError::MissingFormula { name }
+            | RuleSpecError::MissingEffectiveFrom { name }
+            | RuleSpecError::MissingIndexedBy { name }
+            | RuleSpecError::MissingDataRelationArity { name }
+            | RuleSpecError::MissingDerivedRelation { name }
+            | RuleSpecError::MissingDerivedRelationArity { name }
+            | RuleSpecError::MissingDerivedRelationSource { name }
+            | RuleSpecError::RelationPathRequiresBinaryDeclaration { name }
+            | RuleSpecError::InvalidDerivedRelationFormulaVersions { name }
+            | RuleSpecError::MissingSourceRelation { name }
+            | RuleSpecError::MissingSourceRelationType { name }
+            | RuleSpecError::MissingSourceRelationTarget { name }
+            | RuleSpecError::MissingSourceRelationDelegation { name, .. }
+            | RuleSpecError::MissingAmendmentOperation { name }
+            | RuleSpecError::MissingAmendmentEffective { name } => name,
+            _ => return error,
+        };
+        let diagnostics: Vec<_> = self
+            .key_diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.rule == *name)
+            .cloned()
+            .collect();
+        if diagnostics.is_empty() {
+            return error;
+        }
+        RuleSpecError::WithUnknownKeys {
+            error: Box::new(error),
+            keys: RuleSpecDiagnosticReport { diagnostics },
+        }
+    }
+
+    fn lower(
+        &self,
+        options: RuleSpecLoweringOptions,
+    ) -> Result<RuleSpecLoweringOutcome, RuleSpecError> {
         self.check_names()?;
         let mut diagnostics = self.compatibility_diagnostics()?;
         if !self.relations.is_empty() {
@@ -3315,7 +3554,7 @@ impl RulesDocument {
     }
 
     fn compatibility_diagnostics(&self) -> Result<Vec<RuleSpecDiagnostic>, RuleSpecError> {
-        let mut diagnostics = Vec::new();
+        let mut diagnostics = self.key_diagnostics.clone();
         for rule in &self.rules {
             let mut occurrences = 0;
             let versions = rule.effective_versions();
@@ -6079,4 +6318,160 @@ mod source_integrity_properties {
             })
             .expect("a header value without a line feed must keep its exact bytes");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fixture_key_mutations() {
+    use crate::compile::CompiledProgramArtifact as Artifact;
+    use std::path::PathBuf;
+
+    let mut pending = vec![PathBuf::from("tests/fixtures")];
+    let mut seed = 0x5137_u64;
+    let mut checked = 0;
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            let mut children: Vec<_> = std::fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            children.sort();
+            pending.extend(children);
+            continue;
+        }
+        let extension = path.extension().and_then(|s| s.to_str());
+        if !matches!(extension, Some("yaml" | "yml")) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        if !looks_like_rulespec_yaml(&text) {
+            continue;
+        }
+        // Bypass the new checks for the baseline, retaining the original lowerer.
+        let mut doc: RulesDocument = serde_yaml::from_str(&text).unwrap();
+        doc.assign_origin_target(None);
+        let baseline = doc
+            .to_program_spec()
+            .ok()
+            .and_then(|p| Artifact::compile(p).ok());
+        let mut raw: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+        let mut expected = Vec::new();
+        let mut inject = |node: &mut serde_yaml::Value, prefix: String| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let key = format!("probe_{seed:x}");
+            node[key.as_str()] = true.into();
+            expected.push(format!("\"{prefix}.{key}\""));
+        };
+        let rules = raw["rules"].as_sequence_mut().unwrap();
+        for (i, rule) in rules.iter_mut().enumerate() {
+            inject(rule, format!("rules[{i}]"));
+            if let Some(versions) = rule.get_mut("versions").and_then(|v| v.as_sequence_mut()) {
+                for (j, version) in versions.iter_mut().enumerate() {
+                    inject(version, format!("rules[{i}].versions[{j}]"));
+                }
+            }
+        }
+        // Also exercise the reader on fixtures rejected later in compilation.
+        doc.check_keys(&raw, "<memory>").unwrap();
+        assert_eq!(doc.key_diagnostics.len(), expected.len());
+        for (d, key) in doc.key_diagnostics.iter().zip(&expected) {
+            assert!(d.message.contains(key), "{path:?}: {d}");
+        }
+        checked += expected.len();
+        if let Some(original) = baseline {
+            let changed = serde_yaml::to_string(&raw).unwrap();
+            for (yaml, count) in [(&text, 0), (&changed, expected.len())] {
+                let mut artifact = Artifact::from_rulespec_str(yaml).unwrap();
+                let warnings = artifact
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.code == "unknown_rulespec_key");
+                assert_eq!(warnings.count(), count, "{path:?}");
+                // Exact input text hashes necessarily change with injected keys.
+                artifact.source_closure = None;
+                let bytes = serde_json::to_vec(&artifact).unwrap();
+                assert_eq!(bytes, serde_json::to_vec(&original).unwrap(), "{path:?}");
+            }
+        }
+    }
+    assert!(checked >= 529);
+}
+
+#[cfg(all(test, feature = "schema"))]
+#[test]
+fn module_properties_match_serde() {
+    use crate::spec::UnitKindSpec;
+    use serde_json::Value;
+
+    fn keys(node: &Value) -> BTreeSet<&str> {
+        node.as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn check<T: serde::de::DeserializeOwned>(node: &Value) {
+        let expected = field_names::<T>().iter().copied().collect::<BTreeSet<_>>();
+        let name = std::any::type_name::<T>();
+        assert_eq!(keys(&node["properties"]), expected, "{name}");
+    }
+
+    let schema = crate::schema::rulespec_module_schema();
+    check::<RulesDocument>(&schema);
+    let root = &schema["properties"];
+    let module = &root["module"];
+    check::<ModuleMetadata>(module);
+    let m = &module["properties"];
+    check::<EncodingProvenance>(&m["encoding_provenance"]);
+    check::<ValidationRecord>(&m["validation"]["items"]);
+    check::<SourceVerification>(&m["source_verification"]);
+    check::<UpstreamSourceCheck>(&m["source_verification"]["properties"]["upstream_source_check"]);
+    let reading = &m["interpretations"]["items"];
+    check::<Interpretation>(reading);
+    let fields = &reading["properties"];
+    check::<InterpretationText>(&fields["texts"]["items"]);
+    check::<InterpretationAlternative>(&fields["alternatives"]["items"]);
+    check::<InterpretationRuling>(&fields["ruling"]);
+    check::<InterpretationConfirmation>(&fields["confirmation"]);
+    for form in ["items", "additionalProperties"] {
+        check::<InputElection>(&root["inputs"][form]["then"]["properties"]["election"]);
+    }
+    let rule = &root["rules"]["items"];
+    check::<RuleDefinition>(rule);
+    let r = &rule["properties"];
+    check::<RuleVersion>(&r["versions"]["items"]);
+    check::<SourceRef>(&r["sources"]["items"]);
+    check::<DataRelationRef>(&r["data_relation"]);
+    // An untagged variant has no field list to ask for, so name the keys here.
+    let argument = &r["data_relation"]["properties"]["arguments"]["items"]["oneOf"][1];
+    assert_eq!(
+        keys(&argument["properties"]),
+        BTreeSet::from(["entity", "name"])
+    );
+    check::<DerivedRelationRef>(&r["derived_relation"]);
+    check::<RelationPathStepSpec>(&r["derived_relation"]["properties"]["source_path"]["items"]);
+    check::<SourceRelationRef>(&r["source_relation"]);
+    let source = &r["source_relation"]["properties"];
+    check::<SourceRelationBasis>(&source["basis"]);
+    check::<SourceRelationAmendment>(&source["amendment"]);
+
+    // UnitSpec flattens an internally tagged enum, so serde requests a map.
+    let mut units = BTreeSet::new();
+    for kind in [
+        UnitKindSpec::Currency { minor_units: 2 },
+        UnitKindSpec::Count,
+        UnitKindSpec::Ratio,
+        UnitKindSpec::Duration,
+        UnitKindSpec::Custom { label: "x".into() },
+    ] {
+        let unit = UnitSpec {
+            name: "u".into(),
+            kind,
+        };
+        let value = serde_json::to_value(unit).unwrap();
+        units.extend(keys(&value).into_iter().map(str::to_string));
+    }
+    let published = keys(&root["units"]["items"]["properties"]);
+    assert_eq!(published, units.iter().map(String::as_str).collect());
 }

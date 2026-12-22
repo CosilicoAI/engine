@@ -4,6 +4,41 @@ Short decision log for architecture choices. Publicly and internally, this is
 the Axiom Rules Engine; the Rust crate and executable are `axiom-rules-engine`. One
 entry per decision, most recent first.
 
+## 2026-12-22 — RuleSpec reports the keys it does not know
+
+**Decision.** An unknown key in a rule or a version gives an
+`unknown_rulespec_key` diagnostic, which strict loading makes an error. When a
+rule fails to lower because it lacks something it must declare, the error also
+lists that rule's unknown keys. A YAML merge key (`<<`) is an error. So are a
+rule-level date or formula beside a non-empty `versions` list, and a version of
+a table rule that has a formula or no values.
+
+**Why.** An encoder candidate wrote the end date of a version as
+`effective_until`. The loader dropped the key, and the version never ended
+(#317). The loader ignored the refused shapes too, so a module could state
+something the engine never applied. An unknown key stays a warning by default
+because existing modules have some: two in `rulespec-us` have `visibility`.
+
+**Consequences.**
+
+- This breaks Rust callers. `RuleSpecError` gains
+  `InvalidKey { path, message }` and `WithUnknownKeys { error, keys }`, and
+  `RuleSpecDiagnosticCode` gains `UnknownKey`. Neither enum is
+  `#[non_exhaustive]`, so an exhaustive match needs an arm for each.
+- `WithUnknownKeys` holds the original error in `error`, and its `source()`
+  returns that error, as a `Box<RuleSpecError>` to a caller that downcasts it.
+  It wraps only the errors that say what a rule must declare: `MissingRuleKind`,
+  `MissingFormula`, `MissingEffectiveFrom`, `MissingIndexedBy`,
+  `MissingDataRelationArity`, `InvalidDerivedRelationFormulaVersions`,
+  `RelationPathRequiresBinaryDeclaration`, and the variants whose names start
+  with `MissingDerivedRelation`, `MissingSourceRelation` or `MissingAmendment`. A
+  caller that matches one of these must also look inside the wrapper. Every other
+  error, such as `Formula` or `UnsupportedRuleKind`, comes back as it was.
+- `RuleDefinition` gains the field `metadata`, so a struct literal that names
+  every field must add it.
+- An unknown key in a block inside a rule, such as `derived_relation`, is still
+  dropped without a diagnostic.
+
 ## 2026-12-21 — A quotient that is not a decimal stays exact
 
 **Decision.** When a rule states no rounding, the engine keeps the exact value.
