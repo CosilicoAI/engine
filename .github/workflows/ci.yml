@@ -49,7 +49,7 @@ jobs:
           --verbose
 
       - name: cargo test
-        run: cargo test --verbose --no-fail-fast
+        run: cargo test --verbose
 
       # Schema generation lives behind the non-default `schema` feature so
       # pure-runtime consumers stay lean. These tests regenerate the published
@@ -124,7 +124,7 @@ jobs:
           --verbose
 
       - name: cargo test
-        run: cargo test --verbose --no-fail-fast
+        run: cargo test --verbose
 
       - name: cargo test (schema feature)
         run: cargo test --features schema --verbose

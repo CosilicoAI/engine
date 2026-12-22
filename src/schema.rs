@@ -1356,9 +1356,10 @@ fn rule_version_schema() -> Value {
             // string; a string is re-parsed as int/decimal/date/text). This
             // is NOT the internally-tagged {kind: …} ScalarValueSpec used by
             // the artifact — expressing it needs the bare-scalar value shape
-            // and integer-string keys below.
+            // and integer-string keys below. `values:` with nothing after it
+            // is an empty map, and reads as null here.
             "values": {
-                "type": "object",
+                "type": ["object", "null"],
                 "description": "Indexed parameter table: integer keys (as strings in JSON) to bare scalar values. Distinct from the tagged ScalarValueSpec in compiled artifacts.",
                 "propertyNames": { "pattern": "^-?\\d+$" },
                 "additionalProperties": {

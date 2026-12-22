@@ -1562,7 +1562,8 @@ impl<'de> Deserialize<'de> for VersionValues {
                 formatter.write_str("a map")
             }
 
-            /// `values:` with nothing after it.
+            /// `values:` with nothing after it, or a written `null`: no
+            /// values, as for the rule's other optional fields.
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
                 Ok(VersionValues::default())
             }
