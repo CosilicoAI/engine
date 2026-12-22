@@ -35,7 +35,8 @@ processes queries and their outputs in request order.
   (a whole number in a decimal column is a decimal), `lower` and `upper` the
   type of the table's bounds, and `interpolate` and `marginal` decimals.
   `interpolate` returns the row's own values at its ends and
-  `start + (end - start) * (x - lower) / (upper - lower)` between them.
+  `start + (end - start) * (x - lower) / (upper - lower)` between them. A row
+  of one value has one end, and gives its `start`.
   `marginal` adds the lower rows' full slices, lowest first, and then the
   covering row's rate times `x - lower`. The trace lists each operation once,
   with the row it used, and for `marginal` the rows below it, under

@@ -180,6 +180,59 @@ def test_a_row_is_named_by_a_64_bit_integer_and_by_nothing_like_one(annotation, 
             assert read().key == key
 
 
+@pytest.mark.parametrize(
+    ("kind", "good", "bad"),
+    [
+        ("bool", [True, False], [1, 0, "true", 1.0]),
+        ("integer", [1, -(2**63)], [True, "1", 1.0, 2**63]),
+        ("decimal", ["0.1", 1], [0.1, True]),
+        ("text", ["1"], [1, True, 1.0]),
+        ("date", ["2026-01-01"], [20260101, "1 January 2026", True]),
+    ],
+)
+def test_a_cell_holds_a_value_of_its_kind_and_is_not_converted(kind, good, bad) -> None:
+    for held in good:
+        cell = {"kind": kind, "value": held}
+        for read in both_modes(IntervalRow, {**ROW, "values": {"c": cell}}):
+            value = read().values["c"].value
+            assert (type(value), value) == (type(held), held)
+        for read in both_modes(SetIntervalValue, {**CELL, "value": cell}):
+            assert read().value.value == held
+    for held in bad:
+        cell = {"kind": kind, "value": held}
+        for read in (
+            *both_modes(IntervalRow, {**ROW, "values": {"c": cell}}),
+            *both_modes(SetIntervalValue, {**CELL, "value": cell}),
+        ):
+            with pytest.raises(ValidationError, match="is not the value of a cell"):
+                read()
+
+
+def test_a_trace_keeps_what_was_read_from_a_table() -> None:
+    read = {
+        "table": "zz:policies/bands#bands",
+        "name": "bands",
+        "id": "zz:policies/bands#bands",
+        "op": {"kind": "marginal", "column": "rate"},
+        "input": "30",
+        "key": 2,
+        "rows": [
+            {"key": 1, "lower": "0", "upper": "10", "values": {}},
+            {"key": 2, "lower": "10", "upper": None, "values": {}},
+        ],
+        "value": {"kind": "decimal", "value": "5"},
+        "effective_from": "2026-01-01",
+    }
+    node = {"name": "tax", "interval_table_reads": [read]}
+    for each in (
+        {**node, "kind": "scalar", "dtype": "Decimal", "value": read["value"]},
+        {**node, "kind": "judgment", "outcome": "holds"},
+    ):
+        adapter = TypeAdapter(models.DerivedTraceNode)
+        (kept,) = adapter.validate_json(json.dumps(each)).interval_table_reads
+        assert json.loads(kept.model_dump_json(exclude_none=True)) == read
+
+
 def test_a_version_is_named_by_a_date_and_by_nothing_like_one() -> None:
     version = {"values": [ROW]}
     for annotation, good in (

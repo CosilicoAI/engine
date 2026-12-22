@@ -1012,7 +1012,8 @@ program it was given unchanged.
 
 Name the table the formulas read. A `sets` relation copies the local table's
 rows into the upstream table when the program compiles, so an override of the
-local one afterwards changes no answer.
+local one afterwards changes no answer that comes through the upstream table.
+A formula that reads the local table by its own name still sees the override.
 
 There are three ways to apply a list:
 

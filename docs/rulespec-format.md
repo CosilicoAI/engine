@@ -329,15 +329,18 @@ The rule's own keys are:
   dtype is an error) and optional `unit`. No column can be named
   `corpus_citation_path`, `corpus_citation_paths`, `source_sha256` or
   `source_verification` (`interval_table_reserved_column`). The engine checks
-  those keys as provenance wherever they stand in a module, so a column of
-  that name would be read as a citation.
+  the first three as provenance wherever they stand in a module, and all four
+  wherever they stand in an artifact, so a column of that name would be read
+  as a citation.
 - `allow_gaps`: `true` when the law leaves values between two rows
   uncovered.
 - `versions`: each with a list of rows under `values`. A row has a whole
   number `key`, `lower`, `upper`, and one value for each column under
   `values`. `lower: null` or `upper: null` is an open end; leaving the key
   out is an error. `lower_inclusive` and `upper_inclusive` on a row replace
-  the table's setting for that row.
+  the table's setting for that row. Put a number of more than 15 digits in
+  quotes: YAML reads a bare one with a decimal point as a floating-point
+  number, here as under a parameter's `values`.
 
 The rule also takes the descriptive keys every kind has: `entity`, `period`,
 `label`, `description`, `status`, `source`, `source_url`, `sources`,
@@ -376,13 +379,15 @@ scalar expression; column names are string literals.
 |---|---|---|
 | `table.band(x)` | the `key` of the row that covers `x` | |
 | `table.value(x, "column")` | that row's value | |
-| `table.interpolate(x, "start", "end")` | the row's `start` at its lower bound, its `end` at its upper bound, and the straight line between | any row has an open end |
+| `table.interpolate(x, "start", "end")` | the row's `start` at its lower bound, its `end` at its upper bound, and the straight line between; a row of one value gives its `start` | any row has an open end |
 | `table.lower(x)`, `table.upper(x)` | that row's bound | any row leaves that side open |
 | `table.marginal(x, "rate")` | each row's rate times the part of `x` inside the row, added up from the lowest row | the lowest row has no lower bound, a row does not start where the one below it ends, or two rows meet at a bound that neither includes |
 
 `marginal` needs rows that leave out no value, not even the one where two rows
-meet, so of two rows that meet one includes the bound they share. Without that
-it is refused as `interval_table_marginal_gap`, whatever `allow_gaps` says.
+meet, so of two rows that meet one includes the bound they share. A table with
+`allow_gaps: true` that lacks this compiles until a formula reads it with
+`marginal`, which is refused as `interval_table_marginal_gap`. Any other table
+that lacks it is refused as `interval_table_gap`.
 
 `interpolate`'s two columns and `marginal`'s column must hold numbers. Which
 row a value meets is known only when the formula runs, so one open row
@@ -799,6 +804,9 @@ RuleSpec file `<memory>` rule `subject` has effective_from +10000-01-01, outside
 parameters, parameter tables, derived relations and data relations, at every
 place each can hold a date. A rule whose `kind` the loader does not support
 reports its kind, not its date.
+
+Python's own dates start in year 1, so the Python client cannot load an
+artifact whose interval table has a version dated in year 0.
 
 ## Nesting depth and size
 

@@ -44,6 +44,28 @@ def _version_date(value: Any) -> Any:
     raise ValueError("a version's date is a date or its text, YYYY-MM-DD")
 
 
+def _cell(value: Any) -> Any:
+    # ``ScalarValue`` alone would convert a value that isn't its kind's, such
+    # as 1.0 or "1" for an integer, and change what the row holds.
+    if isinstance(value, ScalarValue):
+        kind, held = value.kind, value.value
+    elif isinstance(value, dict):
+        kind, held = value.get("kind"), value.get("value")
+    else:
+        return value
+    good = {
+        "bool": type(held) is bool,
+        "integer": type(held) is int and -(2**63) <= held < 2**63,
+        "decimal": type(held) in (int, str),
+        "text": type(held) is str,
+        "date": type(held) is str
+        and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", held) is not None,
+    }
+    if kind in good and not good[kind]:
+        raise ValueError(f"{held!r} is not the value of a cell of kind {kind!r}")
+    return value
+
+
 def _unreserved_column(name: str) -> str:
     if name in _RESERVED_COLUMNS:
         raise ValueError(
@@ -67,6 +89,7 @@ _RESERVED_COLUMNS = frozenset(
 RowKey = Annotated[int, Field(strict=True, ge=-(2**63), le=2**63 - 1)]
 VersionDate = Annotated[date, BeforeValidator(_version_date)]
 ColumnName = Annotated[str, AfterValidator(_unreserved_column)]
+Cell = Annotated[ScalarValue, BeforeValidator(_cell)]
 
 
 class IntervalRow(_Exact):
@@ -78,7 +101,7 @@ class IntervalRow(_Exact):
     upper: str | None
     lower_inclusive: StrictBool | None = None
     upper_inclusive: StrictBool | None = None
-    values: dict[str, ScalarValue] = Field(default_factory=dict)
+    values: dict[str, Cell] = Field(default_factory=dict)
 
     @model_serializer(mode="wrap")
     def _write_both_bounds(self, handler: SerializerFunctionWrapHandler):
@@ -473,7 +496,7 @@ class SetIntervalValue(_Exact):
     effective_from: VersionDate | None = None
     key: RowKey
     column: str
-    value: ScalarValue
+    value: Cell
 
 
 class ReplaceIntervalTable(_Exact):
@@ -521,6 +544,34 @@ class JudgmentOutput(BaseModel):
 OutputValue = Annotated[ScalarOutput | JudgmentOutput, Field(discriminator="kind")]
 
 
+class IntervalTableOp(BaseModel):
+    """What a formula asked of a table. ``value`` and ``marginal`` name one
+    column, and ``interpolate`` names two in ``start`` and ``end``."""
+
+    kind: Literal["band", "value", "interpolate", "lower", "upper", "marginal"]
+    column: str | None = None
+    start: str | None = None
+    end: str | None = None
+
+
+class TraceIntervalTableRead(BaseModel):
+    """One interval table operation and the rows it used: the row that covers
+    ``input`` and, for ``marginal``, every row below it first."""
+
+    table: str
+    name: str
+    id: str | None = None
+    op: IntervalTableOp
+    input: str
+    key: int
+    rows: list[IntervalRow]
+    value: ScalarValue
+    effective_from: date
+    effective_to: date | None = None
+    source: str | None = None
+    source_url: str | None = None
+
+
 class ScalarTraceNode(BaseModel):
     kind: Literal["scalar"]
     name: str
@@ -530,6 +581,7 @@ class ScalarTraceNode(BaseModel):
     value: ScalarValue
     source: str | None = None
     source_url: str | None = None
+    interval_table_reads: list[TraceIntervalTableRead] = Field(default_factory=list)
     dependencies: list[str] = Field(default_factory=list)
 
 
@@ -541,6 +593,7 @@ class JudgmentTraceNode(BaseModel):
     outcome: Literal["holds", "not_holds", "undetermined"]
     source: str | None = None
     source_url: str | None = None
+    interval_table_reads: list[TraceIntervalTableRead] = Field(default_factory=list)
     dependencies: list[str] = Field(default_factory=list)
 
 
