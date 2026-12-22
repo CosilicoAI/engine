@@ -571,8 +571,9 @@ class IntervalTableOp(BaseModel):
 
 
 class TraceIntervalTableRead(BaseModel):
-    """One interval table operation and the rows it used: the row that covers
-    ``input`` and, for ``marginal``, every row below it first."""
+    """One interval table operation and the rows it used: the row that covers the
+    exact value looked up and, for ``marginal``, every row below it first.
+    ``input`` is that value written as a decimal."""
 
     table: str
     name: str

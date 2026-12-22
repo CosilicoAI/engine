@@ -336,7 +336,7 @@ impl DenseNum for Number {
     }
 
     fn describe(&self) -> String {
-        self.written().normalize().to_string()
+        self.described()
     }
 }
 

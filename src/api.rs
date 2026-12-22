@@ -316,9 +316,9 @@ pub struct TraceIntervalTableRead {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub op: IntervalTableOp,
-    /// The decimal text of the value looked up.
+    /// The value looked up, written as a decimal. Its exact value picked the row.
     pub input: String,
-    /// The key of the row that covers `input`.
+    /// The key of the row that covers the exact value looked up.
     #[cfg_attr(feature = "schema", schemars(range(min = i64::MIN, max = i64::MAX)))]
     pub key: i64,
     /// That row, after every row below it when the operation is `marginal`,

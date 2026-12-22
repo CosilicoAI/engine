@@ -1520,8 +1520,13 @@ impl RuleDefinition {
             self.interval_table = Some(Box::new(table));
         } else if self.versions.iter().any(|version| version.rows.is_some()) {
             return Err(format!(
-                "rule `{}` has a list under `values`; only `kind: interval_table` lists rows there, and any other kind maps whole numbers to values",
-                bounded_for_error(&self.name)
+                "rule `{}` has {}a list under `values`; only `kind: interval_table` lists rows there, and any other kind maps whole numbers to values",
+                bounded_for_error(&self.name),
+                if self.kind.is_none() {
+                    "no `kind` but "
+                } else {
+                    ""
+                }
             ));
         }
         Ok(())

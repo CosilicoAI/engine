@@ -776,11 +776,11 @@
           ]
         },
         "input": {
-          "description": "The decimal text of the value looked up.",
+          "description": "The value looked up, written as a decimal. Its exact value picked the row.",
           "type": "string"
         },
         "key": {
-          "description": "The key of the row that covers `input`.",
+          "description": "The key of the row that covers the exact value looked up.",
           "format": "int64",
           "maximum": 9223372036854775807,
           "minimum": -9223372036854775808,

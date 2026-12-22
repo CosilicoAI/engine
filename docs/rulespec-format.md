@@ -854,9 +854,10 @@ place each can hold a date. The loader does not check the range on a rule whose
 Another mistake in the rule can still come first, such as a rule-level date
 beside a `versions:` list.
 
-A date in a column of an interval table must lie in the same range. One outside
-it fails as `interval_table_value_type`, whether the table comes from a module,
-an artifact or an override.
+A date in a column of an interval table must lie in the same range, and so must
+the dates of a table's versions in an artifact or an override. One outside it
+fails as `interval_table_value_type` in a column and as
+`interval_table_version_dates` in a version.
 
 Python's own dates start in year 1, so the Python client cannot load an
 artifact whose interval table has a version dated in year 0, or name that

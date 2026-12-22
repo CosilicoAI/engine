@@ -925,6 +925,31 @@ fn an_operation_hands_on_an_exact_fraction() {
     assert_eq!(values(&artifact, "tax", &["2", "4"]), ["0.2", "0.5"]);
 }
 
+/// A fraction's digits can be those of a bound that a row includes, so the
+/// error says that the value is a fraction.
+#[test]
+fn an_uncovered_fraction_is_named_as_one() {
+    let row = format!(
+        "key: 1, lower: 0, upper: '{THIRD}', upper_inclusive: true, values: {{ rate: 0.1 }}"
+    );
+    let artifact = compile(&module(&[
+        bands(&[row.as_str()]),
+        rule("rate", "Rate", r#"bands.value(x / 3, "rate")"#),
+        rule("plain", "Rate", r#"bands.value(x, "rate")"#),
+    ]));
+    let no_row = |value: &str| {
+        format!(
+            "interval table `bands` has no row that covers {value} in its version effective from 2020-01-01"
+        )
+    };
+    assert_eq!(values(&artifact, "plain", &[THIRD]), ["0.1"]);
+    assert_eq!(
+        error(&artifact, "rate", "1"),
+        no_row(&format!("a fraction written as {THIRD}"))
+    );
+    assert_eq!(error(&artifact, "rate", "3"), no_row("1"));
+}
+
 /// Two reads are one read when they looked up one exact value.
 #[test]
 fn the_trace_tells_two_values_with_the_same_digits_apart() {
@@ -1012,6 +1037,50 @@ fn a_version_that_starts_inside_a_period_waits_for_the_next_one() {
     let at = |period: i32| evaluate(&artifact, &year(period), &["band"], &[decimal("15")]);
     assert_eq!(at(2027), Ok(vec![vec!["integer 2".to_string()]]));
     assert_eq!(at(2028), Ok(vec![vec!["integer 9".to_string()]]));
+}
+
+/// The loader checks a module's dates. An artifact and an override bring a
+/// version's dates in without it.
+#[test]
+fn a_version_has_a_year_of_four_digits() {
+    let good = compile(&module(&[
+        bands(&FOUR).replace(
+            "      - effective_from: 2020-01-01\n",
+            "      - effective_from: 2020-01-01\n        effective_to: 2026-04-15\n",
+        ),
+        rule("band", "Integer", "bands.band(x)"),
+    ]));
+    let written = serde_json::to_value(&good).unwrap();
+    for (field, date) in [
+        ("effective_from", "-0001-12-31"),
+        ("effective_to", "+10000-01-01"),
+    ] {
+        let refused = |message: String| {
+            for part in [
+                "[interval_table_version_dates] interval table `bands`, version effective from ",
+                &format!(
+                    ": has {field} {date}, outside the dates a version can take (0000-01-01 to 9999-12-31)"
+                ),
+            ] {
+                assert!(message.contains(part), "{message}");
+            }
+        };
+        let mut artifact = written.clone();
+        let version = &mut artifact["program"]["interval_tables"][0]["versions"][0];
+        version[field] = json!(date);
+        let change = json!([{ "kind": "replace_table", "table": "bands", "versions": [version] }]);
+        refused(
+            CompiledProgramArtifact::from_json_str(&artifact.to_string())
+                .expect_err("the loader refuses it")
+                .to_string(),
+        );
+        refused(
+            good.clone()
+                .with_interval_table_overrides(&reform(&change.to_string()))
+                .expect_err("an override cannot bring it in")
+                .to_string(),
+        );
+    }
 }
 
 #[test]

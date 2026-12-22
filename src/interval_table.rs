@@ -579,6 +579,23 @@ impl IntervalTableSpec {
             ))
         };
         for (from, to) in &ranges {
+            // A module's dates were checked when it was read. An artifact's and
+            // an override's were not.
+            for (field, date) in [
+                ("effective_from", Some(from)),
+                ("effective_to", to.as_ref()),
+            ] {
+                if let Some(date) = date
+                    && !(FIRST_FORMULA_DATE..=LAST_FORMULA_DATE).contains(date)
+                {
+                    return problem(
+                        *from,
+                        format!(
+                            "has {field} {date}, outside the dates a version can take (0000-01-01 to 9999-12-31)"
+                        ),
+                    );
+                }
+            }
             if let Some(to) = to
                 && to < from
             {
