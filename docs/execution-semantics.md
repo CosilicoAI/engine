@@ -222,14 +222,16 @@ everything below holds in all three. `f64` dense stays inexact.
   - A value that a decimal holds is written as itself, so the product above is
     `200`.
   - Subtraction can leave those digits far from the value. When they are more
-    than one part in 10^18 away (or 10^-18, for a value below one), the value
-    itself is written, rounded half to even to the digits a decimal holds.
+    than one part in 10^18 away (or 10^-18, for a value below one), the decimal
+    nearest the value is written.
     `((1 / 3) * 3 - 1) * 10000000000000000000000000000.0 + 1 / 7` is one seventh
     and is written as `0.1428571428571428571428571429`; its rounded quotients
     give a value near `-0.857`.
-  - A `min`, a `max`, a ranking or a branch is decided on the exact values. Where
-    that picks another value than the rounded quotients did, that value's digits
-    are the ones written.
+  - A comparison, a branch, a `min`, a `max`, a ranking, `floor`, `ceil`, declared
+    rounding, a table key and a count are decided on the exact value. Where that
+    gives another result than the rounded quotients did, the digits written are
+    those that follow from the new result. `ceil((2 / 3) * 300) / 7` is 200
+    sevenths, where the rounded quotients gave 201.
 - **A written value read back is a decimal.** Inputs, parameter values, literals
   and pins are decimals. Passing a written fraction back as an input, or pinning
   a rule to one, gives the 28 digits and not the fraction.
@@ -263,7 +265,7 @@ everything below holds in all three. `f64` dense stays inexact.
     its error, the first one in the evaluator's order. If the values before it
     are all decimals and their sum has left the range, the overflow comes first.
     Explain and fast now read the values after such an overflow too, since a
-    fraction among them would bring the total back into the range.
+    fraction among them could bring the total back into the range.
 
   When a decimal holds every value, the sum is what it was: the decimals are
   added one at a time in the evaluator's order. That order can show in the last

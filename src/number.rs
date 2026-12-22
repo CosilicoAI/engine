@@ -769,7 +769,7 @@ impl Fraction {
     /// running decimal, whose digits are the ones the engine printed before it
     /// kept fractions; or, should cancellation have left that decimal more
     /// than one part in 10^18 (or 10^-18, for a value below one) away, the
-    /// value rounded half to even to the digits a `Decimal` holds.
+    /// `Decimal` nearest the value.
     pub fn written(&self) -> Decimal {
         let Parts { exact, running } = &*self.0;
         if let Some(value) = exact.as_decimal() {
@@ -863,7 +863,7 @@ impl Number {
         }
     }
 
-    /// The exact value rounded to the digits a `Decimal` holds.
+    /// The `Decimal` nearest the exact value.
     fn nearest(&self) -> Decimal {
         match self {
             Self::Decimal(value) => *value,

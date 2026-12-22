@@ -26,9 +26,10 @@ fraction is a rule of its own.
   decimal holds is written as itself: `(2 / 3) * 300` now writes `200`, not
   `200.00000000000000000000000001`. And where those digits have drifted from the
   exact value by more than one part in 10^18 (or 10^-18, for a value below
-  one), the exact value is written, rounded. And where the exact values make a
-  `min`, `max`, ranking or branch pick another value, that one's digits are
-  written.
+  one), the decimal nearest the exact value is written. And where a comparison,
+  branch, `min`, `max`, ranking, `floor`, `ceil`, declared rounding, table key or
+  count gives another result on the exact value than on the rounded quotients,
+  the digits that follow from the new result are written.
 - Each number carries the decimal it used to be beside its exact value, because
   those digits are what recorded expectations hold. Writing the decimal nearest
   the exact value instead would change the last digit of some of them.
