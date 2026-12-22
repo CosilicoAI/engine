@@ -253,27 +253,41 @@ impl ScalarColumn {
         Ok(selected)
     }
 
-    /// Round decimal values under a rule's currency rounding. Integers pass
-    /// through unchanged, as they do in the explain path.
-    fn rounded(self, rounding: crate::model::Rounding) -> Self {
+    /// Round decimal values under a rule's currency rounding, on the rows in
+    /// `live`. Integers pass through unchanged, as they do in the explain
+    /// path. A row whose value cannot be rounded fails in `errors`.
+    fn rounded(
+        self,
+        rounding: crate::model::Rounding,
+        live: &RowMask,
+        errors: &mut RowErrors,
+    ) -> Self {
         match self {
-            Self::Decimal(values) => Self::Decimal(ExactColumn::from_decimals(
-                (0..values.len())
-                    .map(|row| values.get(row).rounded(rounding))
-                    .collect(),
-            )),
-            Self::Mixed(values) => Self::Mixed(
-                values
-                    .into_iter()
-                    .map(|value| match value {
-                        ScalarValue::Decimal(_) | ScalarValue::Fraction(_) => {
-                            let amount = value.as_number().expect("a number");
-                            ScalarValue::Decimal(amount.rounded(rounding))
+            Self::Decimal(values) => {
+                let mut rounded = vec![Decimal::ZERO; values.len()];
+                for row in live.rows() {
+                    match values.get(row).rounded(rounding) {
+                        Ok(value) => rounded[row] = value,
+                        Err(error) => errors.record(row, error.into()),
+                    }
+                }
+                Self::Decimal(ExactColumn::from_decimals(rounded))
+            }
+            Self::Mixed(mut values) => {
+                for row in live.rows() {
+                    let amount = match &values[row] {
+                        value @ (ScalarValue::Decimal(_) | ScalarValue::Fraction(_)) => {
+                            value.as_number().expect("a number")
                         }
-                        other => other,
-                    })
-                    .collect(),
-            ),
+                        _ => continue,
+                    };
+                    match amount.rounded(rounding) {
+                        Ok(value) => values[row] = ScalarValue::Decimal(value),
+                        Err(error) => errors.record(row, error.into()),
+                    }
+                }
+                Self::Mixed(values)
+            }
             other => other,
         }
     }
@@ -749,11 +763,12 @@ impl<'a> BulkEvaluator<'a> {
             }
             Err(error) => return Ok(self.fail_all(mask, error)),
         };
-        let (mut values, errors) = self.eval_scalar_expr(expr, mask)?;
+        let (mut values, mut errors) = self.eval_scalar_expr(expr, mask)?;
         // Opt-in output rounding, applied before caching so dependents and
         // direct outputs both see rounded values, as on the explain path.
         if let Some(rounding) = self.get_derived(name)?.rounding {
-            values = values.rounded(rounding);
+            let live = mask.without(&errors)?;
+            values = values.rounded(rounding, &live, &mut errors);
         }
         Ok((values, errors))
     }

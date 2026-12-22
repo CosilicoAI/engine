@@ -933,14 +933,13 @@ impl Expr {
     }
 }
 
-/// `docs/execution-semantics.md` ("Exact fractions"): a value is a plain
-/// decimal, or the exact ratio `n / d` beside its running decimal, the one the
-/// same operations give when each quotient is rounded. `d` is positive.
+/// `docs/execution-semantics.md` ("Exact fractions"): a value is the exact
+/// ratio `n / d` beside its running decimal, the one the same operations give
+/// when each quotient is rounded. `d` is positive.
 struct Reference {
     n: BigInt,
     d: BigInt,
     running: Decimal,
-    plain: bool,
 }
 
 impl Reference {
@@ -949,22 +948,34 @@ impl Reference {
             n: BigInt::from(value.mantissa()),
             d: BigInt::from(10).pow(value.scale()),
             running: value,
-            plain: true,
         }
     }
 
+    /// The decimal equal to the value, if there is one.
+    fn held(&self) -> Option<Decimal> {
+        let nearest = rounded(&self.n, &self.d);
+        let held = Self::plain(nearest);
+        (&held.n * &self.d == &self.n * &held.d).then_some(nearest)
+    }
+
     fn apply(&self, op: char, other: &Self) -> Option<Self> {
-        let running = match op {
-            '+' => self.running.checked_add(other.running),
-            '-' => self.running.checked_sub(other.running),
-            '*' => self.running.checked_mul(other.running),
-            _ => self.running.checked_div(other.running),
+        let decimal = |left: Decimal, right: Decimal| match op {
+            '+' => left.checked_add(right),
+            '-' => left.checked_sub(right),
+            '*' => left.checked_mul(right),
+            _ => left.checked_div(right),
         };
-        // Two decimals add, subtract and multiply as decimals. They also
-        // divide as decimals when the quotient has no `Decimal` result.
-        let plain = self.plain && other.plain;
-        if plain && (op != '/' || running.is_none()) {
-            return running.map(Self::plain);
+        let running = decimal(self.running, other.running);
+        // Two values that decimals hold add, subtract and multiply as those
+        // decimals, whatever their running decimals.
+        if op != '/'
+            && let (Some(left), Some(right)) = (self.held(), other.held())
+        {
+            let value = decimal(left, right)?;
+            return Some(Self {
+                running: running.unwrap_or(value),
+                ..Self::plain(value)
+            });
         }
         let (n, d) = match op {
             '+' => (&self.n * &other.d + &other.n * &self.d, &self.d * &other.d),
@@ -985,16 +996,7 @@ impl Reference {
         // A divisor too small for a `Decimal` runs as zero, so the decimal
         // operation can fail where the exact one does not.
         let running = running.unwrap_or_else(|| rounded(&n, &d));
-        let value = Self::plain(running);
-        if &value.n * &d == &n * &value.d {
-            return Some(value);
-        }
-        Some(Self {
-            n,
-            d,
-            running,
-            plain: false,
-        })
+        Some(Self { n, d, running })
     }
 
     /// The value itself where a `Decimal` holds it. Otherwise the running
@@ -1002,10 +1004,8 @@ impl Reference {
     /// a value below one): then the value rounded to the digits a `Decimal`
     /// holds.
     fn written(&self) -> Decimal {
-        let nearest = rounded(&self.n, &self.d);
-        let held = Self::plain(nearest);
-        if &held.n * &self.d == &self.n * &held.d {
-            return nearest;
+        if let Some(value) = self.held() {
+            return value;
         }
         let running = Self::plain(self.running);
         let magnitude = |value: BigInt| {
@@ -1022,7 +1022,7 @@ impl Reference {
         if drift * BigInt::from(10).pow(18) <= bound {
             self.running
         } else {
-            nearest
+            rounded(&self.n, &self.d)
         }
     }
 }

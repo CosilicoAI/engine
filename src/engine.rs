@@ -12,7 +12,7 @@ use crate::model::{
     ComparisonOp, DType, DataSet, Derived, DerivedSemantics, Extreme, JudgmentExpr,
     JudgmentOutcome, Period, Program, RelatedValueRef, ScalarExpr, ScalarValue, Term,
 };
-use crate::number::Number;
+use crate::number::{Number, RelatedSum};
 
 /// Shift by calendar months, clamping a missing target day to month end.
 /// Legal rules decide their own inclusive/exclusive boundaries around this
@@ -968,12 +968,16 @@ struct FoldResume {
 }
 
 /// What an aggregation over related entities has gathered from the members
-/// walked so far. A fold keeps the kind it starts with.
+/// walked so far. A fold keeps the kind it starts with, except that a `sum`
+/// finishes as its total.
 #[derive(Clone, Debug)]
 enum Fold {
-    /// `count` and `sum`: the members selected and the total of their values
-    /// (zero for a count, which reads none).
-    Total { count: usize, total: Number },
+    /// `count`: the number of members selected.
+    Count(usize),
+    /// `sum`: the members selected, by the accumulator dense shares.
+    Sum(RelatedSum),
+    /// A finished `sum`, which no longer holds its members.
+    Total(Number),
     /// `min` / `max`: the extreme value so far, `None` before the first
     /// member. An integer is held as a decimal, as `sum` holds it.
     Extreme {
@@ -998,9 +1002,10 @@ enum MemberPart {
 
 impl Fold {
     /// Take in one selected member. Fails on a value the aggregation cannot
-    /// combine: a non-number for `sum`, an overflowing total, or for
-    /// `min`/`max` a value that is neither a number nor a date, or whose kind
-    /// differs from the members before it.
+    /// combine: a non-number for `sum`, or for `min`/`max` a value that is
+    /// neither a number nor a date, or whose kind differs from the members
+    /// before it. A `sum` out of range fails when it is finished, or with the
+    /// next member that fails (see [`Fold::overflow`]).
     fn add(
         &mut self,
         related_id: &str,
@@ -1009,17 +1014,19 @@ impl Fold {
         filtered: bool,
     ) -> Result<(), EvalError> {
         match self {
-            Self::Total { count, total } => {
-                *count += 1;
-                if let Some(value) = value {
-                    let amount = value.as_number().ok_or_else(|| {
-                        EvalError::TypeMismatch(
+            Self::Count(count) => *count += 1,
+            Self::Sum(sum) => match value.and_then(|value| value.as_number()) {
+                Some(amount) => sum.add(amount),
+                None => {
+                    return Err(match sum.overflow() {
+                        Some(earlier) => earlier.into(),
+                        None => EvalError::TypeMismatch(
                             "related aggregation requires numeric values".to_string(),
-                        )
-                    })?;
-                    *total = total.checked_add(&amount)?;
+                        ),
+                    });
                 }
-            }
+            },
+            Self::Total(_) => unreachable!("a finished sum takes in no member"),
             Self::Extreme { extreme, best } => {
                 let function = extreme.call_name(filtered);
                 let candidate = match value {
@@ -1069,6 +1076,23 @@ impl Fold {
             Self::Select(selected) => selected.push(related_id.to_string()),
         }
         Ok(())
+    }
+
+    /// The error of a `sum` of decimals that has left the range: it comes
+    /// before the error of any later member (see [`RelatedSum::overflow`]).
+    fn overflow(&self) -> Option<ArithmeticError> {
+        match self {
+            Self::Sum(sum) => sum.overflow(),
+            _ => None,
+        }
+    }
+
+    /// The fold once every member is in: a `sum` becomes its total.
+    fn finished(self) -> Result<Self, EvalError> {
+        match self {
+            Self::Sum(sum) => Ok(Self::Total(sum.total()?)),
+            fold => Ok(fold),
+        }
     }
 }
 
@@ -1322,11 +1346,12 @@ impl<'a> Engine<'a> {
                 }
             };
             match interrupt {
-                Interrupt::Error(error) => return Err(error),
+                Interrupt::Error(error) => return Err(self.first_error(error)),
                 // A rule deferred while a task waiting on it is still open
                 // reaches itself.
                 Interrupt::Defer(deferred) if waiting.contains(&deferred) => {
-                    return Err(EvalError::DependencyCycle(deferred.rule().to_string()));
+                    let cycle = EvalError::DependencyCycle(deferred.rule().to_string());
+                    return Err(self.first_error(cycle));
                 }
                 Interrupt::Defer(deferred) => {
                     waiting.insert(deferred.clone());
@@ -1334,6 +1359,22 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+    }
+
+    /// The error to report when `error` ends the drive. A sum that waits for
+    /// one of its members may hold decimals that have already left the range,
+    /// and that comes first (see [`Fold::overflow`]). The error of a rule the
+    /// member deferred, or of members a relation waits for, does not pass
+    /// through the waiting sum, so the driver asks it here. Only sums that
+    /// wait for what failed are still pending, and all overflow alike.
+    fn first_error(&self, error: EvalError) -> EvalError {
+        self.folds
+            .values()
+            .find_map(|progress| match progress {
+                Progress::Pending(resume) => resume.fold.overflow(),
+                Progress::Done(_) => None,
+            })
+            .map_or(error, EvalError::from)
     }
 
     /// Evaluate one expression level: count it for the deferral threshold.
@@ -1401,7 +1442,7 @@ impl<'a> Engine<'a> {
         // dependent rule reads the exact value. When rounding actually moves
         // the value as written, keep the pre-rounding amount so the trace can
         // show the rounding step.
-        let rounded = apply_output_rounding(derived, value.clone());
+        let rounded = apply_output_rounding(derived, value.clone())?;
         if self.tracing && derived.rounding.is_some() {
             let unrounded = value.written();
             if rounded != unrounded {
@@ -2506,14 +2547,11 @@ impl<'a> Engine<'a> {
                     (relation, *current_slot, *related_slot),
                     where_clause.as_deref(),
                     None,
-                    Fold::Total {
-                        count: 0,
-                        total: Number::ZERO,
-                    },
+                    Fold::Count(0),
                     entity_id,
                     period,
                 )?;
-                let Fold::Total { count, .. } = fold else {
+                let Fold::Count(count) = fold else {
                     unreachable!("a fold keeps its kind");
                 };
                 // A count of collected ids fits in i64 on every supported target.
@@ -2531,15 +2569,12 @@ impl<'a> Engine<'a> {
                     (relation, *current_slot, *related_slot),
                     where_clause.as_deref(),
                     Some(value),
-                    Fold::Total {
-                        count: 0,
-                        total: Number::ZERO,
-                    },
+                    Fold::Sum(RelatedSum::new()),
                     entity_id,
                     period,
                 )?;
-                let Fold::Total { total, .. } = fold else {
-                    unreachable!("a fold keeps its kind");
+                let Fold::Total(total) = fold else {
+                    unreachable!("a sum finishes as its total");
                 };
                 Ok(total.into())
             }
@@ -2813,11 +2848,11 @@ impl<'a> Engine<'a> {
 
     /// Walk the related entities of `entity_id` in order, and fold into
     /// `fold` each one `where_clause` selects, with its `value` when one is
-    /// given: a `count` passes no `value` and reads only the count, a `sum`
-    /// reads only the total, a `min`/`max` reads the extreme, and an `only`
-    /// passes no `value` and reads the members selected. The first member
-    /// whose clause or value fails, or that the fold cannot take in, ends the
-    /// walk with its error.
+    /// given: a `count` passes no `value` and reads the count, a `sum` reads
+    /// the total, a `min`/`max` reads the extreme, and an `only` passes no
+    /// `value` and reads the members selected. The first member whose clause
+    /// or value fails, or that the fold cannot take in, ends the walk with its
+    /// error, or with the overflow of the decimals a `sum` added before it.
     ///
     /// When a member defers a rule (see [`crate::depth`]), the fold records
     /// where it stopped before unwinding, and the retry resumes at that member.
@@ -2891,10 +2926,11 @@ impl<'a> Engine<'a> {
                     );
                     return Err(interrupt);
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(fold.overflow().map_or(error, Interrupt::from)),
             }
             next += 1;
         }
+        let fold = fold.finished()?;
         self.folds.insert(key, Progress::Done(fold.clone()));
         Ok(fold)
     }
@@ -4122,19 +4158,23 @@ fn collect_judgment_trace_references(
 /// Apply a derived rule's opt-in currency rounding to a just-computed scalar
 /// value. Rounding is defined only for decimal (currency) outputs; a rule with
 /// no `rounding` declared, or a non-decimal value, passes through unchanged. A
-/// fraction is rounded from its exact value.
+/// fraction is rounded from its exact value, to the declared places, and fails
+/// with `ArithmeticOverflow` when a `Decimal` cannot hold those places of it.
 /// This is the sparse/explain counterpart of the columnar rounding the bulk and
 /// dense paths apply, and both call the same [`crate::model::Rounding::apply`].
-pub fn apply_output_rounding(derived: &Derived, value: ScalarValue) -> ScalarValue {
-    match (derived.rounding, value) {
+pub fn apply_output_rounding(
+    derived: &Derived,
+    value: ScalarValue,
+) -> Result<ScalarValue, EvalError> {
+    Ok(match (derived.rounding, value) {
         (Some(rounding), ScalarValue::Decimal(amount)) => {
             ScalarValue::Decimal(rounding.apply(amount))
         }
         (Some(rounding), ScalarValue::Fraction(amount)) => {
-            ScalarValue::Decimal(Number::Fraction(amount).rounded(rounding))
+            ScalarValue::Decimal(Number::Fraction(amount).rounded(rounding)?)
         }
         (_, value) => value,
-    }
+    })
 }
 
 pub fn expect_decimal(value: ScalarValue) -> Result<Decimal, EvalError> {

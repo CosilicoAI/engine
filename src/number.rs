@@ -8,18 +8,24 @@
 //! it kept fractions (#318). The two have separate jobs:
 //!
 //! * the exact value decides: comparisons, `min` and `max`, `floor` and
-//!   `ceil`, declared rounding, zero tests, table keys and counts;
-//! * [`Fraction::written`] gives the decimal that stands for the value outside
-//!   the evaluators: the exact value when a `Decimal` can hold it, the running
-//!   decimal otherwise.
+//!   `ceil`, declared rounding, zero tests, table keys, counts, and the exact
+//!   value, the size and the range of every later result;
+//! * the running decimal only gives digits to write. [`Fraction::written`] is
+//!   the exact value when a `Decimal` can hold it, and otherwise the running
+//!   decimal, unless that has drifted from the exact value.
 //!
-//! Only division makes a fraction. Two plain decimals add, subtract and
-//! multiply as decimals, rounding in the 28th digit when they must, so a
-//! program that never divides computes exactly what it did.
+//! Nothing decided may depend on the running decimal: a sum over related
+//! entities adds it up in the order an evaluator meets them, and evaluators
+//! differ in that order.
 //!
-//! Explain, fast and decimal dense share this module, so its limits are the
-//! same in all three. `docs/execution-semantics.md` ("Exact fractions") states
-//! them.
+//! Only division makes a fraction. Two values that decimals hold add, subtract
+//! and multiply as those decimals, however they were computed, rounding in the
+//! 28th digit when they must. So a program that never divides computes exactly
+//! what it did.
+//!
+//! Explain, fast and decimal dense share this module, [`RelatedSum`] included,
+//! so its limits are the same in all three. `docs/execution-semantics.md`
+//! ("Exact fractions") states them.
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::borrow::Cow;
@@ -39,9 +45,9 @@ use crate::lazy::{RowMask, copied_rows, filled_rows};
 use crate::model::{Extreme, Rounding, RoundingMode};
 
 /// The longest numerator or denominator a fraction may carry, in bits. An
-/// operation whose exact result is longer gives that result's written decimal
-/// instead, as a plain decimal, which is what every inexact quotient gave
-/// before #318.
+/// operation whose exact result is longer gives that result rounded to the
+/// digits a `Decimal` holds instead (`Ratio::nearest`), and a [`RelatedSum`]
+/// that would be longer adds its members rounded that way.
 ///
 /// A sum of thirty-five yearly amounts, each divided by its own 23-bit wage
 /// index, needs about 800 bits, so a statute stays far below the bound. It
@@ -235,13 +241,8 @@ impl<N: Natural> Terms<N> {
         let right_part = other.denominator.divided(&shared).0;
         let left = self.numerator.times(&right_part)?;
         let right = other.numerator.times(&left_part)?;
-        let (negative, numerator) = if self.negative == other.negative {
-            (self.negative, left.plus(&right)?)
-        } else if left < right {
-            (other.negative, right.minus(&left))
-        } else {
-            (self.negative, left.minus(&right))
-        };
+        let (negative, numerator) =
+            Self::signed_sum((self.negative, left), (other.negative, right))?;
         if numerator.is_zero() {
             return Some(Self {
                 negative: false,
@@ -255,6 +256,59 @@ impl<N: Natural> Terms<N> {
             numerator: numerator.divided(&cancelled).0,
             denominator: left_part.times(&other.denominator.divided(&cancelled).0)?,
         })
+    }
+
+    /// The sum of two integers, each after whether it is negative. Zero is not.
+    fn signed_sum(
+        (left_negative, left): (bool, N),
+        (right_negative, right): (bool, N),
+    ) -> Option<(bool, N)> {
+        let (negative, sum) = if left_negative == right_negative {
+            (left_negative, left.plus(&right)?)
+        } else if left < right {
+            (right_negative, right.minus(&left))
+        } else {
+            (left_negative, left.minus(&right))
+        };
+        Some((negative && !sum.is_zero(), sum))
+    }
+
+    /// The sum over the least common multiple of the two denominators. The
+    /// operands need not be in lowest terms and the sum is not reduced to
+    /// them, so its denominator is the same whatever cancelled on the way.
+    fn over_common(&self, other: &Self) -> Option<Self> {
+        // The members of a sum mostly share a denominator, and then one
+        // division finds that out.
+        let (quotient, rest) = self.denominator.divided(&other.denominator);
+        let (left_factor, right_factor) = if rest.is_zero() {
+            (N::one(), quotient)
+        } else {
+            let shared = other.denominator.gcd(&rest);
+            (
+                other.denominator.divided(&shared).0,
+                self.denominator.divided(&shared).0,
+            )
+        };
+        let left = self.numerator.times(&left_factor)?;
+        let right = other.numerator.times(&right_factor)?;
+        let (negative, numerator) =
+            Self::signed_sum((self.negative, left), (other.negative, right))?;
+        Some(Self {
+            negative,
+            numerator,
+            denominator: self.denominator.times(&left_factor)?,
+        })
+    }
+
+    /// The same value in lowest terms.
+    fn lowest(&self) -> Self {
+        // The common divisor of zero and the denominator is the denominator.
+        let shared = self.numerator.gcd(&self.denominator);
+        Self {
+            negative: self.negative,
+            numerator: self.numerator.divided(&shared).0,
+            denominator: self.denominator.divided(&shared).0,
+        }
     }
 
     /// `(a / b) * (c / d)` in lowest terms, given each factor in lowest terms
@@ -398,6 +452,11 @@ impl Ratio {
             return Self::Small(terms);
         }
         let terms = large(&self.widened(), &other.widened()).expect("a big integer always fits");
+        Self::narrowed(terms)
+    }
+
+    /// `terms`, in 128 bits when both fit.
+    fn narrowed(terms: Terms<BigUint>) -> Self {
         match (terms.numerator.to_u128(), terms.denominator.to_u128()) {
             (Some(numerator), Some(denominator)) => Self::Small(Terms {
                 negative: terms.negative,
@@ -410,6 +469,32 @@ impl Ratio {
 
     fn plus(&self, other: &Self) -> Self {
         self.combine(other, Terms::sum, Terms::sum)
+    }
+
+    /// The sum of `values`, or `None` when the least common multiple of their
+    /// denominators is longer than `MAX_FRACTION_BITS`. Neither depends on the
+    /// order of the values: the multiple only grows as they are taken in, so
+    /// one that is too long at some value is too long at the end. Stopping
+    /// there bounds the work: a value whose denominator divides the multiple
+    /// costs one division to tell, and any other at least doubles the multiple,
+    /// which can happen `MAX_FRACTION_BITS` times.
+    fn total_of<'a>(values: impl Iterator<Item = Cow<'a, Self>>) -> Option<Self> {
+        // Over the common multiple, and so not in lowest terms, until the end.
+        let mut total = Self::integer(0);
+        for value in values {
+            total = total.combine(&value, Terms::over_common, Terms::over_common);
+            let multiple = match &total {
+                Self::Small(terms) => terms.denominator.bits(),
+                Self::Large(terms) => terms.denominator.bits(),
+            };
+            if multiple > MAX_FRACTION_BITS {
+                return None;
+            }
+        }
+        Some(match total {
+            Self::Small(terms) => Self::Small(terms.lowest()),
+            Self::Large(terms) => Self::narrowed(terms.lowest()),
+        })
     }
 
     fn minus(&self, other: &Self) -> Self {
@@ -515,13 +600,39 @@ impl Ratio {
         decimal_of(self.is_negative(), mantissa, scale)
     }
 
-    /// The value rounded under `mode` to `scale` decimal places, or to as many
-    /// as a `Decimal` can hold. The value must not be beyond `Decimal::MAX`,
-    /// an integer, so rounding it to an integer never is either.
-    fn rounded_to_fit(&self, scale: u32, mode: RoundingMode) -> Decimal {
-        (0..=scale.min(MAX_SCALE))
+    /// The value rounded under `mode` to exactly `places` decimal places, or
+    /// `None` when no `Decimal` holds the result. Only zeros at its end are
+    /// dropped to make it fit, so the result is never the value rounded to
+    /// fewer places.
+    fn rounded_to_places(&self, places: u32, mode: RoundingMode) -> Option<Decimal> {
+        if places <= MAX_SCALE
+            && let Some(value) = self.rounded(places, mode)
+        {
+            return Some(value);
+        }
+        let ten = BigUint::from(10_u8);
+        let mut mantissa = self.widened().rounded(&ten.pow(places), mode)?;
+        let mut scale = places;
+        while scale > MAX_SCALE || mantissa > BigUint::from(MAX_MANTISSA) {
+            let (shorter, digit) = mantissa.divided(&ten);
+            if scale == 0 || !digit.is_zero() {
+                return None;
+            }
+            mantissa = shorter;
+            scale = scale.saturating_sub(1);
+        }
+        decimal_of(self.is_negative(), mantissa.to_u128()?, scale)
+    }
+
+    /// The value rounded half to even to as many decimal places as a `Decimal`
+    /// can hold of it: digits to write, or a value to go on with when the
+    /// exact one is too long to carry. The value must not be beyond
+    /// `Decimal::MAX`, an integer, so rounding it to an integer never is
+    /// either.
+    fn nearest(&self) -> Decimal {
+        (0..=MAX_SCALE)
             .rev()
-            .find_map(|scale| self.rounded(scale, mode))
+            .find_map(|scale| self.rounded(scale, RoundingMode::HalfEven))
             .expect("a value within Decimal's range rounds to an integer within it")
     }
 
@@ -624,7 +735,8 @@ fn divides_exactly(dividend: Decimal, divisor: Decimal, quotient: Decimal) -> bo
 // ---------------------------------------------------------------------------
 
 /// A computed value that a `Decimal` does not hold exactly, or that the same
-/// operations on rounded quotients would not reach. Only the engine makes one;
+/// operations on rounded quotients would not reach. One of the second kind
+/// computes as the decimal it equals. Only the engine makes a `Fraction`;
 /// outside it a value is its [`written`](Fraction::written) decimal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fraction(Arc<Parts>);
@@ -656,7 +768,7 @@ impl Fraction {
         if drift.compare(&Ratio::integer(1)).is_le() || drift.compare(&exact.magnitude()).is_le() {
             *running
         } else {
-            exact.rounded_to_fit(MAX_SCALE, RoundingMode::HalfEven)
+            exact.nearest()
         }
     }
 }
@@ -728,6 +840,23 @@ impl Number {
         }
     }
 
+    /// The decimal this number equals, when there is one.
+    #[inline]
+    fn held(&self) -> Option<Decimal> {
+        match self {
+            Self::Decimal(value) => Some(*value),
+            Self::Fraction(fraction) => fraction.0.exact.as_decimal(),
+        }
+    }
+
+    /// The exact value rounded to the digits a `Decimal` holds.
+    fn nearest(&self) -> Decimal {
+        match self {
+            Self::Decimal(value) => *value,
+            Self::Fraction(fraction) => fraction.0.exact.nearest(),
+        }
+    }
+
     /// The decimal written for this number.
     pub(crate) fn written(&self) -> Decimal {
         match self {
@@ -782,17 +911,28 @@ impl Number {
         if divisor.is_zero() {
             return Err(ArithmeticError::DivisionByZero);
         }
-        if let (Self::Decimal(left), Self::Decimal(right)) = (self, divisor) {
-            let quotient = checked_div(*left, *right)?;
-            if divides_exactly(*left, *right, quotient) {
-                return Ok(Self::Decimal(quotient));
-            }
+        // The decimal division has no result when the quotient is out of range,
+        // or when a divisor too small for a `Decimal` runs as zero.
+        let running = checked_div(self.running(), divisor.running()).ok();
+        if let (Self::Decimal(left), Self::Decimal(right), Some(quotient)) =
+            (self, divisor, running)
+            && divides_exactly(*left, *right, quotient)
+        {
+            return Ok(Self::Decimal(quotient));
         }
-        self.combined(divisor, "division", checked_div, Ratio::over)
+        self.quotient(divisor, running)
     }
 
-    /// An operation on at least one fraction, or an inexact quotient: the
-    /// exact result, beside the decimal operation on the running decimals.
+    /// A quotient that is not known to be a decimal.
+    #[inline(never)]
+    fn quotient(&self, divisor: &Self, running: Option<Decimal>) -> Result<Self, ArithmeticError> {
+        Self::settled(self.exact().over(&divisor.exact()), running, "division")
+    }
+
+    /// A sum, difference or product with a fraction in it: the exact result,
+    /// beside the decimal operation on the running decimals. Two values that
+    /// decimals hold combine as those decimals, so the result depends on what
+    /// the two values are and not on how they were computed.
     #[inline(never)]
     fn combined(
         &self,
@@ -801,23 +941,39 @@ impl Number {
         decimal: fn(Decimal, Decimal) -> Result<Decimal, ArithmeticError>,
         ratio: fn(&Ratio, &Ratio) -> Ratio,
     ) -> Result<Self, ArithmeticError> {
-        let exact = ratio(&self.exact(), &other.exact());
+        let exact = if let Some(left) = self.held()
+            && let Some(right) = other.held()
+        {
+            Ratio::from_decimal(decimal(left, right)?)
+        } else {
+            ratio(&self.exact(), &other.exact())
+        };
+        let running = decimal(self.running(), other.running()).ok();
+        Self::settled(exact, running, operation)
+    }
+
+    /// The number whose exact value is `exact`, the result of `operation`.
+    /// `running` is what the operation gives on the running decimals, or
+    /// `None` where it gives no decimal. Only `exact` is tested, so neither
+    /// the value nor an error can come from the running decimal.
+    fn settled(
+        exact: Ratio,
+        running: Option<Decimal>,
+        operation: &'static str,
+    ) -> Result<Self, ArithmeticError> {
         if exact.is_beyond_decimal() {
             return Err(ArithmeticError::Overflow(operation));
         }
-        // The decimal operation can fail where the exact one does not: a
-        // divisor too small for a `Decimal` runs as zero.
-        let running = decimal(self.running(), other.running())
-            .unwrap_or_else(|_| exact.rounded_to_fit(MAX_SCALE, RoundingMode::HalfEven));
-        if exact.compare_decimal(running).is_eq() {
-            return Ok(Self::Decimal(running));
-        }
-        let too_long = exact.bits() > MAX_FRACTION_BITS;
-        let fraction = Fraction(Arc::new(Parts { exact, running }));
-        Ok(if too_long {
-            Self::Decimal(fraction.written())
+        let exact = if exact.bits() > MAX_FRACTION_BITS {
+            Ratio::from_decimal(exact.nearest())
         } else {
-            Self::Fraction(fraction)
+            exact
+        };
+        let running = running.unwrap_or_else(|| exact.nearest());
+        Ok(if exact.compare_decimal(running).is_eq() {
+            Self::Decimal(running)
+        } else {
+            Self::Fraction(Fraction(Arc::new(Parts { exact, running })))
         })
     }
 
@@ -832,18 +988,27 @@ impl Number {
     fn integral(&self, decimal: fn(&Decimal) -> Decimal, mode: RoundingMode) -> Self {
         Self::Decimal(match self {
             Self::Decimal(value) => decimal(value),
-            Self::Fraction(fraction) => fraction.0.exact.rounded_to_fit(0, mode),
-        })
-    }
-
-    /// The exact value under a rule's declared rounding: a plain decimal.
-    pub(crate) fn rounded(&self, rounding: Rounding) -> Decimal {
-        match self {
-            Self::Decimal(value) => rounding.apply(*value),
             Self::Fraction(fraction) => fraction
                 .0
                 .exact
-                .rounded_to_fit(u32::from(rounding.minor_units), rounding.mode),
+                .rounded(0, mode)
+                .expect("a value within Decimal's range rounds to an integer within it"),
+        })
+    }
+
+    /// The exact value under a rule's declared rounding: a plain decimal. A
+    /// fraction is rounded to the places the rule declares and never to fewer,
+    /// so it is an overflow when the rounded value needs more digits than a
+    /// `Decimal` has. A plain decimal is rounded from digits it has, and
+    /// always fits.
+    pub(crate) fn rounded(&self, rounding: Rounding) -> Result<Decimal, ArithmeticError> {
+        match self {
+            Self::Decimal(value) => Ok(rounding.apply(*value)),
+            Self::Fraction(fraction) => fraction
+                .0
+                .exact
+                .rounded_to_places(u32::from(rounding.minor_units), rounding.mode)
+                .ok_or(ArithmeticError::Overflow("rounding")),
         }
     }
 
@@ -891,6 +1056,109 @@ impl Number {
             Ordering::Equal => decimal_tie_prefers(&self.running(), &best.running()),
             order => extreme.improves(&order, &Ordering::Equal),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sums over related entities
+// ---------------------------------------------------------------------------
+
+/// The sum of one number from each of an entity's related entities. Explain
+/// and fast meet the members in the order of their ids, dense in the order of
+/// its batch, and the law gives them none, so the order must not decide.
+///
+/// * While a decimal holds every member's value, they add one at a time in the
+///   order met, as decimals always did. That order can show in the 28th digit
+///   of a sum that needs more, and in whether a sum leaves the range on the
+///   way.
+/// * Once one member's value is a fraction, the total depends on the members
+///   alone. It is their exact sum, with no test on the way, unless the least
+///   common multiple of their denominators is longer than `MAX_FRACTION_BITS`.
+///   Then it is the exact sum of the members each rounded to a decimal
+///   (`Ratio::nearest`), rounded once. Whether it is out of range is judged on
+///   the total. The running decimals still add up in the order met; they give
+///   digits to write and nothing else.
+#[derive(Clone, Debug)]
+pub(crate) struct RelatedSum {
+    in_turn: InTurn,
+    /// Every member so far. That their exact values are needed shows at the
+    /// first fraction, which may come last.
+    members: Vec<Number>,
+}
+
+/// The members of a [`RelatedSum`] so far, added one at a time.
+#[derive(Clone, Debug)]
+enum InTurn {
+    /// A decimal holds each of them: their sum, or the error it ended with.
+    Decimals(Result<Number, ArithmeticError>),
+    /// One of them is a fraction: the sum of their running decimals, or `None`
+    /// once that has left the range.
+    Fractions(Option<Decimal>),
+}
+
+impl RelatedSum {
+    pub(crate) fn new() -> Self {
+        Self {
+            in_turn: InTurn::Decimals(Ok(Number::ZERO)),
+            members: Vec::new(),
+        }
+    }
+
+    /// Take in one member. A sum that leaves the range is no error yet: a
+    /// later member may be a fraction, and then only the total counts.
+    pub(crate) fn add(&mut self, member: Number) {
+        match &mut self.in_turn {
+            InTurn::Decimals(total) if member.held().is_some() => {
+                if let Ok(sum) = total {
+                    *total = sum.checked_add(&member);
+                }
+            }
+            InTurn::Decimals(total) => {
+                let running = match total {
+                    Ok(sum) => checked_add(sum.running(), member.running()).ok(),
+                    Err(_) => None,
+                };
+                self.in_turn = InTurn::Fractions(running);
+            }
+            InTurn::Fractions(running) => {
+                *running = running.and_then(|sum| checked_add(sum, member.running()).ok());
+            }
+        }
+        self.members.push(member);
+    }
+
+    /// The error of a sum of decimals that has left the range. Decimals alone
+    /// stop there, so this error comes before that of any later member: an
+    /// evaluator that meets a failing member reports this one if there is one.
+    pub(crate) fn overflow(&self) -> Option<ArithmeticError> {
+        match &self.in_turn {
+            InTurn::Decimals(Err(error)) => Some(*error),
+            InTurn::Decimals(Ok(_)) | InTurn::Fractions(_) => None,
+        }
+    }
+
+    /// The sum of every member taken in.
+    pub(crate) fn total(self) -> Result<Number, ArithmeticError> {
+        let running = match self.in_turn {
+            InTurn::Decimals(total) => return total,
+            InTurn::Fractions(running) => running,
+        };
+        let exact = match Ratio::total_of(self.members.iter().map(Number::exact)) {
+            Some(exact) => exact,
+            None => {
+                let rounded = self
+                    .members
+                    .iter()
+                    .map(|member| Cow::Owned(Ratio::from_decimal(member.nearest())));
+                let total =
+                    Ratio::total_of(rounded).expect("the denominators of decimals divide 10^28");
+                if total.is_beyond_decimal() {
+                    return Err(ArithmeticError::Overflow("addition"));
+                }
+                Ratio::from_decimal(total.nearest())
+            }
+        };
+        Number::settled(exact, running, "addition")
     }
 }
 
@@ -947,12 +1215,17 @@ impl ExactColumn {
         })
     }
 
+    /// Whether a row holds a fraction, or has held one.
+    pub(crate) fn has_fractions(&self) -> bool {
+        !self.fractions.is_empty()
+    }
+
     /// The decimals, when no row holds a fraction.
     pub(crate) fn plain(self) -> Result<Vec<Decimal>, Self> {
-        if self.fractions.is_empty() {
-            Ok(self.running)
-        } else {
+        if self.has_fractions() {
             Err(self)
+        } else {
+            Ok(self.running)
         }
     }
 
@@ -1117,6 +1390,12 @@ mod tests {
         ]
     }
 
+    /// Members of a sum, and the same members in another order.
+    fn shuffled_members() -> impl Strategy<Value = (Vec<Number>, Vec<Number>)> {
+        prop::collection::vec(numbers(), 1..8)
+            .prop_flat_map(|members| (Just(members.clone()), Just(members).prop_shuffle()))
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig {
             cases: 2_000,
@@ -1274,6 +1553,261 @@ mod tests {
                 }
             }
         }
+
+        /// A number computes as the decimal it equals, whatever its running
+        /// decimal has become.
+        #[test]
+        fn a_number_a_decimal_holds_computes_as_that_decimal(
+            value in decimals(),
+            divisor in 1..500_u16,
+            other in decimals(),
+        ) {
+            let divisor = Number::Decimal(Decimal::from(divisor));
+            let (plain, other) = (Number::Decimal(value), Number::Decimal(other));
+            let back = plain
+                .checked_div(&divisor)
+                .and_then(|quotient| quotient.checked_mul(&divisor))
+                .expect("within range");
+            prop_assert_eq!(&back, &plain);
+            for (actual, expected) in [
+                (back.checked_add(&other), plain.checked_add(&other)),
+                (back.checked_sub(&other), plain.checked_sub(&other)),
+                (back.checked_mul(&other), plain.checked_mul(&other)),
+                (other.checked_sub(&back), other.checked_sub(&plain)),
+            ] {
+                prop_assert_eq!(actual, expected);
+            }
+        }
+
+        /// A sum with a fraction in it is the exact sum of its members, or an
+        /// overflow when that is out of range, in every order.
+        #[test]
+        fn a_related_sum_is_exact_in_every_order((members, shuffled) in shuffled_members()) {
+            prop_assume!(members.iter().any(|member| member.held().is_none()));
+            let (mut n, mut d) = (BigInt::ZERO, BigInt::from(1));
+            for member in &members {
+                let (a, b) = reference(&member.exact());
+                n = &n * &b + &a * &d;
+                d *= b;
+            }
+            let beyond = *n.magnitude() > BigUint::from(MAX_MANTISSA) * d.magnitude();
+            for order in [&members, &shuffled] {
+                match related_sum(order) {
+                    Ok(total) => {
+                        prop_assert!(!beyond);
+                        let exact = total.exact().into_owned();
+                        check_form(&exact);
+                        prop_assert!(compare(&reference(&exact), &(n.clone(), d.clone())).is_eq());
+                    }
+                    Err(error) => {
+                        prop_assert!(beyond);
+                        prop_assert_eq!(error, ArithmeticError::Overflow("addition"));
+                    }
+                }
+            }
+        }
+
+        /// A sum of decimals is what adding them in turn gives, digit for
+        /// digit, or its error.
+        #[test]
+        fn a_related_sum_of_decimals_adds_them_in_turn(
+            members in prop::collection::vec(decimals(), 0..8),
+        ) {
+            let in_turn = members
+                .iter()
+                .try_fold(Decimal::ZERO, |sum, member| checked_add(sum, *member));
+            let members = members.into_iter().map(Number::Decimal).collect::<Vec<_>>();
+            match (related_sum(&members), in_turn) {
+                // The text, so that trailing zeros count.
+                (Ok(Number::Decimal(total)), Ok(in_turn)) => {
+                    prop_assert_eq!(total.to_string(), in_turn.to_string());
+                }
+                (total, in_turn) => {
+                    prop_assert_eq!(total, in_turn.map(Number::Decimal));
+                }
+            }
+        }
+
+        /// Declared rounding gives the value at the declared places, or fails
+        /// when no decimal holds that value. It never gives another value.
+        #[test]
+        fn declared_places_are_kept_or_refused(ratio in ratios(), places in 0..=40_u32) {
+            for mode in [
+                RoundingMode::HalfUp,
+                RoundingMode::HalfEven,
+                RoundingMode::Floor,
+                RoundingMode::Ceil,
+            ] {
+                let power = BigUint::from(10_u8).pow(places);
+                let units = ratio.widened().rounded(&power, mode).expect("a big integer");
+                let (mut digits, mut scale) = (units.clone(), places);
+                while scale > 0 && (&digits % 10_u32).is_zero() {
+                    digits /= 10_u32;
+                    scale -= 1;
+                }
+                let held = scale <= MAX_SCALE && digits <= BigUint::from(MAX_MANTISSA);
+                match ratio.rounded_to_places(places, mode) {
+                    Some(value) => {
+                        let sign = if ratio.is_negative() { Sign::Minus } else { Sign::Plus };
+                        let expected = (BigInt::from_biguint(sign, units), BigInt::from(power));
+                        prop_assert!(compare(&of_decimal(value), &expected).is_eq());
+                    }
+                    None => prop_assert!(!held),
+                }
+            }
+        }
+    }
+
+    fn decimal(value: &str) -> Number {
+        Number::Decimal(value.parse().expect("decimal"))
+    }
+
+    /// `dividend / divisor`.
+    fn quotient(dividend: &str, divisor: &str) -> Number {
+        decimal(dividend)
+            .checked_div(&decimal(divisor))
+            .expect("divides")
+    }
+
+    /// `1 / base` squared `times` times.
+    fn squared(base: &str, times: u32) -> Number {
+        (0..times).fold(quotient("1", base), |value, _| {
+            value.checked_mul(&value).expect("in range")
+        })
+    }
+
+    fn negated(value: &Number) -> Number {
+        Number::ZERO.checked_sub(value).expect("in range")
+    }
+
+    fn related_sum(members: &[Number]) -> Result<Number, ArithmeticError> {
+        let mut sum = RelatedSum::new();
+        for member in members {
+            sum.add(member.clone());
+        }
+        sum.total()
+    }
+
+    /// The sum of three members in each of their six orders.
+    fn sums_in_every_order(members: [&Number; 3]) -> Vec<Result<Number, ArithmeticError>> {
+        [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ]
+        .into_iter()
+        .map(|order| related_sum(&order.map(|index| members[index].clone())))
+        .collect()
+    }
+
+    const MAX: &str = "79228162514264337593543950335";
+
+    #[test]
+    fn only_the_total_of_a_related_sum_can_overflow() {
+        let third = quotient("1", "3");
+        for total in sums_in_every_order([&third, &negated(&third), &decimal(MAX)]) {
+            assert_eq!(total, Ok(decimal(MAX)));
+        }
+        // The decimals alone leave the range, and a fraction brings the total
+        // back into it.
+        let expected = decimal(MAX).checked_sub(&third).expect("in range");
+        for total in sums_in_every_order([&decimal(MAX), &decimal("1"), &quotient("-4", "3")]) {
+            assert_eq!(total, Ok(expected.clone()));
+        }
+        for total in sums_in_every_order([&decimal(MAX), &decimal("1"), &negated(&third)]) {
+            assert_eq!(total, Err(ArithmeticError::Overflow("addition")));
+        }
+    }
+
+    #[test]
+    fn a_related_sum_reports_the_overflow_of_the_decimals_before_a_failure() {
+        let mut sum = RelatedSum::new();
+        sum.add(decimal(MAX));
+        assert_eq!(sum.overflow(), None);
+        sum.add(decimal("1"));
+        assert_eq!(sum.overflow(), Some(ArithmeticError::Overflow("addition")));
+        // From the first fraction on, only the total can overflow.
+        sum.add(quotient("1", "3"));
+        assert_eq!(sum.overflow(), None);
+        assert_eq!(sum.total(), Err(ArithmeticError::Overflow("addition")));
+    }
+
+    #[test]
+    fn a_related_sum_judges_its_size_by_the_members() {
+        // 3^2048 has 3,247 bits and 7^1024 has 2,875, so their product is past
+        // the limit although each of them is not. The first two cancel, but
+        // that does not count: whether the third meets them first or last, the
+        // members are rounded, to zero.
+        let (long, other) = (squared("3", 11), squared("7", 10));
+        for total in sums_in_every_order([&long, &negated(&long), &other]) {
+            assert_eq!(total, Ok(Number::ZERO));
+        }
+        // With a third member whose divisor divides the others', it stays.
+        let kept = squared("3", 10);
+        for total in sums_in_every_order([&long, &negated(&long), &kept]) {
+            let total = total.expect("in range");
+            assert!(matches!(total, Number::Fraction(_)));
+            assert_eq!(total, kept);
+            assert!(total > Number::ZERO);
+        }
+    }
+
+    #[test]
+    fn a_long_related_sum_does_not_depend_on_order() {
+        // Divisors with little in common: the size limit is passed early on.
+        let mut members = (0..5_000_u32)
+            .map(|index| quotient("1", &(1_000_003 + 2 * index).to_string()))
+            .collect::<Vec<_>>();
+        let rounded = members
+            .iter()
+            .map(|member| of_decimal(member.nearest()).0)
+            .sum::<BigInt>();
+        let forward = related_sum(&members).expect("in range");
+        members.reverse();
+        let backward = related_sum(&members).expect("in range");
+        members.rotate_left(1_234);
+        let rotated = related_sum(&members).expect("in range");
+        assert_eq!(forward, backward);
+        assert_eq!(forward, rotated);
+        // Each member rounds at 28 places here, and so does their sum.
+        let total = of_decimal(forward.nearest());
+        assert!(compare(&total, &(rounded, BigInt::from(10).pow(28))).is_eq());
+    }
+
+    #[test]
+    fn a_number_past_the_size_limit_goes_on_as_a_decimal() {
+        let (long, other) = (squared("3", 11), squared("7", 10));
+        assert!(matches!(long, Number::Fraction(_)));
+        assert!(long > Number::ZERO);
+        assert_eq!(long.checked_mul(&other), Ok(Number::ZERO));
+        assert_eq!(long.checked_add(&other), Ok(Number::ZERO));
+        // This is above a half, and its square too long to say by how much it is
+        // above a quarter.
+        let above = decimal("0.5").checked_add(&long).expect("in range");
+        assert!(above > decimal("0.5"));
+        assert_eq!(above.checked_mul(&above), Ok(decimal("0.25")));
+    }
+
+    #[test]
+    fn a_divisor_that_runs_as_zero_divides() {
+        // 1 / (3 * 10^28) is not zero, though its running decimal is.
+        let tiny = quotient("1", "10000000000000000000000000000")
+            .checked_div(&decimal("3"))
+            .expect("divides");
+        assert!(tiny.running().is_zero());
+        assert!(!tiny.is_zero());
+        assert_eq!(tiny.checked_div(&tiny), Ok(decimal("1")));
+        assert_eq!(
+            decimal("1").checked_div(&tiny),
+            Ok(decimal("30000000000000000000000000000"))
+        );
+        assert_eq!(
+            decimal("3").checked_div(&tiny),
+            Err(ArithmeticError::Overflow("division"))
+        );
     }
 
     #[test]

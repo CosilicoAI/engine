@@ -4,16 +4,18 @@
 //!
 //! `docs/execution-semantics.md` ("Exact fractions") is the contract. The
 //! exact value decides every comparison, choice, rounding and key; a written
-//! value shows the exact value when a decimal can hold it, and the digits the
-//! engine printed before otherwise. Explain, fast and decimal dense agree.
+//! value shows the exact value when a decimal can hold it, and otherwise the
+//! digits the engine printed before, unless those have drifted from the value.
+//! Explain, fast and decimal dense agree, and a sum over related entities does
+//! not depend on their order once one of them is a fraction.
 //!
 //! Three parts: the issue's rules at, above and below their thresholds; named
 //! cases for every place a number is read (relations, lifetimes, table keys,
-//! rounding, traces, pins) and every limit; and two properties over random
-//! programs. The first checks programs that divide against an exact rational
-//! evaluator written here, which shares no code with the engine's. The second
-//! checks programs that do not divide against plain decimal arithmetic, which
-//! is how the engine computed all of them before.
+//! rounding, traces, pins) and every limit; and properties over random programs
+//! and members. Programs that divide, and sums with a fraction in them, are
+//! checked against an exact rational evaluator written here, which shares no
+//! code with the engine's, and programs that do not divide against plain decimal
+//! arithmetic, which is how the engine computed all of them before.
 //!
 //! `AXIOM_FRACTION_CASES=<n>` sets each property's case count and
 //! `AXIOM_FRACTION_SEED=<u64>` its seed; the default seed is fixed, so CI is
@@ -31,9 +33,10 @@ use axiom_rules_engine::api::{
 };
 use axiom_rules_engine::compile::CompiledProgramArtifact;
 use axiom_rules_engine::dense::{
-    DenseBatchSpec, DenseColumn, DenseCompiledProgram, DenseOutputValue, DenseRelationBatchSpec,
-    DenseRelationKey,
+    DenseBatchSpec, DenseColumn, DenseCompiledProgram, DenseExecutionResult, DenseOutputValue,
+    DenseRelationBatchSpec, DenseRelationKey,
 };
+use axiom_rules_engine::depth::with_suspend_depth;
 use axiom_rules_engine::model::JudgmentOutcome;
 use axiom_rules_engine::spec::{
     DatasetSpec, InputRecordSpec, IntervalSpec, JudgmentOutcomeSpec, PeriodKindSpec, PeriodSpec,
@@ -287,7 +290,25 @@ fn dense(
     member_inputs: Columns,
     outputs: &[&str],
 ) -> Result<Vec<BTreeMap<String, String>>, String> {
-    let rows = members.len();
+    let result = dense_result(artifact, inputs, members, member_inputs, outputs)?;
+    Ok((0..members.len())
+        .map(|row| {
+            outputs
+                .iter()
+                .map(|name| (name.to_string(), dense_outcome(&result.outputs[*name], row)))
+                .collect::<BTreeMap<_, _>>()
+        })
+        .collect())
+}
+
+/// What dense returns, or its error's text.
+fn dense_result(
+    artifact: &CompiledProgramArtifact,
+    inputs: Columns,
+    members: &[usize],
+    member_inputs: Columns,
+    outputs: &[&str],
+) -> Result<DenseExecutionResult, String> {
     let names = outputs
         .iter()
         .map(|name| name.to_string())
@@ -324,22 +345,12 @@ fn dense(
         .execute(
             &period().to_model().expect("period converts"),
             DenseBatchSpec {
-                row_count: rows,
+                row_count: members.len(),
                 inputs: columns(inputs),
                 relations,
             },
             &names,
         )
-        .map(|result| {
-            (0..rows)
-                .map(|row| {
-                    names
-                        .iter()
-                        .map(|name| (name.clone(), dense_outcome(&result.outputs[name], row)))
-                        .collect::<BTreeMap<_, _>>()
-                })
-                .collect::<Vec<_>>()
-        })
         .map_err(|error| error.to_string())
 }
 
@@ -947,20 +958,35 @@ fn a_pinned_fraction_is_the_decimal_it_names() {
 // Limits.
 // ---------------------------------------------------------------------------
 
+/// The largest decimal, 2^96 - 1.
+const MAX: &str = "79228162514264337593543950335";
+
+/// One formula's error, the same in every evaluator.
+fn error(rules: &[Rule]) -> String {
+    evaluate(&module(rules), &[], &["result"]).expect_err("no answer")
+}
+
 #[test]
 fn a_fraction_beyond_the_decimal_range_overflows() {
-    let digits = "79228162514264337593543950335";
-    let max = literal(digits);
-    assert_eq!(value(&format!("({max} / 7) * 7")), digits);
-    assert!(judgment(&format!("({max} / 7) * 7 == {max}")));
-    for formula in [format!("({max} / 7) * 8"), format!("0 - ({max} / 7) * 8")] {
-        let error = evaluate(
-            &module(&[("result", "Decimal", "", &formula)]),
-            &[],
-            &["result"],
-        )
-        .expect_err("out of range");
-        assert!(error.contains("overflow"), "{error}");
+    // Eleven leaves a remainder, so each of these computes with a fraction.
+    let max = literal(MAX);
+    assert_eq!(value(&format!("({max} / 11) * 11")), MAX);
+    assert!(judgment(&format!("({max} / 11) * 11 == {max}")));
+    assert!(judgment(&format!("({max} / 11) * 11 - 1 / 3 < {max}")));
+    for (formula, operation) in [
+        (format!("({max} / 11) * 12"), "multiplication"),
+        (format!("0 - ({max} / 11) * 12"), "multiplication"),
+        // A third above the largest decimal. The running decimals round that
+        // third away and stay in range, so only the exact value is out of it.
+        (format!("({max} / 11) * 11 + 1 / 3"), "addition"),
+        (format!("0 - {max} - 1 / 3"), "subtraction"),
+        (format!("({max} / 11) / (1 / 12)"), "division"),
+    ] {
+        let error = error(&[("result", "Decimal", "", &formula)]);
+        assert!(
+            error.contains(&format!("overflow: {operation}")),
+            "{formula}: {error}"
+        );
     }
 }
 
@@ -973,6 +999,190 @@ fn a_written_value_never_strays_from_the_exact_one() {
         value("((1 / 3) * 3 - 1) * 10000000000000000000000000000.0 + 1 / 7"),
         "0.1428571428571428571428571429"
     );
+}
+
+/// A divisor too small for a `Decimal` runs as zero. It is not zero.
+#[test]
+fn a_divisor_whose_decimal_is_zero_divides() {
+    let tiny = "(0.0000000000000000000000000001 / 3)";
+    assert!(judgment(&format!("{tiny} > 0")));
+    assert_eq!(value(&format!("{tiny} / {tiny}")), "1");
+    assert_eq!(
+        value(&format!("1 / {tiny}")),
+        "30000000000000000000000000000"
+    );
+    assert!(judgment(&format!("(2 * {tiny}) / {tiny} == 2")));
+    let error = error(&[("result", "Decimal", "", &format!("3 / {tiny}"))]);
+    assert!(error.contains("overflow: division"), "{error}");
+}
+
+/// Declared rounding gives the declared places of a fraction or an error,
+/// never fewer places. A decimal has room for 28 or 29 digits, so from about
+/// 7.9 * 10^26 on, cents may not fit.
+#[test]
+fn declared_rounding_keeps_the_declared_places_or_fails() {
+    let round = |unit: &str, mode: &str, formula: &str| {
+        let extra = format!("    unit: {unit}\n    rounding: {mode}\n");
+        evaluate(
+            &module(&[("result", "Money", &extra, formula)]),
+            &[],
+            &["result"],
+        )
+        .map(|rows| rows[0]["result"].clone())
+    };
+    let wide = "1000000000000000000000000000";
+    let edge = "792281625142643375935439503";
+    for (unit, mode, formula, expected) in [
+        // 0.04, 0.09 and 0.03 above 10^27 need 30 digits.
+        ("USD", "ceil", format!("{wide}.0 + 1 / 30"), None),
+        ("USD", "ceil", format!("{wide}.0 + 1 / 12"), None),
+        ("USD", "floor", format!("{wide}.0 + 1 / 30"), None),
+        ("USD", "half_up", format!("{wide}.0 + 1 / 30"), None),
+        ("USD", "half_even", format!("{wide}.0 + 1 / 30"), None),
+        ("USD", "floor", format!("0 - {wide}.0 - 1 / 30"), None),
+        // 0.10 and 0.00 do not, once the zeros at the end are dropped.
+        (
+            "USD",
+            "ceil",
+            format!("{wide}.0 + 1 / 11"),
+            Some(format!("{wide}.1")),
+        ),
+        (
+            "USD",
+            "half_up",
+            format!("{wide}.0 + 299 / 3000"),
+            Some(format!("{wide}.1")),
+        ),
+        (
+            "USD",
+            "floor",
+            format!("{wide}.0 + 1 / 300"),
+            Some(wide.to_string()),
+        ),
+        // The largest amount in cents that a decimal holds, and one cent more.
+        (
+            "USD",
+            "ceil",
+            format!("{edge}.0 + 104 / 300"),
+            Some(format!("{edge}.35")),
+        ),
+        (
+            "USD",
+            "floor",
+            format!("{edge}.0 + 53 / 150"),
+            Some(format!("{edge}.35")),
+        ),
+        ("USD", "ceil", format!("{edge}.0 + 53 / 150"), None),
+        (
+            "USD",
+            "ceil",
+            format!("{edge}.0 + 119 / 300"),
+            Some(format!("{edge}.4")),
+        ),
+        // Whole units always fit.
+        (
+            "JPY",
+            "ceil",
+            format!("{MAX}.0 - 1 / 3"),
+            Some(MAX.to_string()),
+        ),
+        // A decimal is rounded from the digits it has, as before.
+        (
+            "USD",
+            "ceil",
+            format!("{wide}.1 + 0"),
+            Some(format!("{wide}.1")),
+        ),
+    ] {
+        match (round(unit, mode, &formula), expected) {
+            (Ok(value), Some(expected)) => assert_eq!(value, expected, "{mode} {formula}"),
+            (Err(error), None) => {
+                assert!(error.contains("overflow: rounding"), "{formula}: {error}");
+            }
+            (actual, expected) => panic!("{mode} {formula}: {actual:?}, not {expected:?}"),
+        }
+    }
+}
+
+/// Rounding fails on the row that cannot be rounded, and only where that row
+/// reads the rounded value.
+#[test]
+fn a_rounding_that_fails_fails_its_own_row() {
+    let usd = "    unit: USD\n    rounding: ceil\n";
+    let source = module(&[
+        ("rounded", "Money", usd, "base + 1 / 30"),
+        ("result", "Decimal", "", "if reads_it > 0: rounded\nelse: 0"),
+    ]);
+    let wide = "1000000000000000000000000000";
+    let rows = evaluate(
+        &source,
+        &[("base", &["1", wide]), ("reads_it", &["1", "0"])],
+        &["result"],
+    )
+    .expect("the second household does not read the rounded amount");
+    assert_eq!(rows[0]["result"], "1.04");
+    assert_eq!(rows[1]["result"], "0");
+    let error = evaluate(
+        &source,
+        &[("base", &["1", wide]), ("reads_it", &["1", "1"])],
+        &["result"],
+    )
+    .expect_err("the second household reads it");
+    assert!(error.contains("overflow: rounding"), "{error}");
+}
+
+/// `1 / base^(2^squarings)`, as `squarings + 1` rules named `{name}_0` to
+/// `{name}_{squarings}`.
+fn powers(name: &str, base: &str, squarings: usize) -> Vec<(String, String)> {
+    let mut rules = vec![(format!("{name}_0"), format!("1 / {base}"))];
+    for step in 0..squarings {
+        rules.push((
+            format!("{name}_{}", step + 1),
+            format!("{name}_{step} * {name}_{step}"),
+        ));
+    }
+    rules
+}
+
+fn decimal_rules(rules: &[(String, String)]) -> Vec<Rule<'_>> {
+    rules
+        .iter()
+        .map(|(name, formula)| (name.as_str(), "Decimal", "", formula.as_str()))
+        .collect()
+}
+
+/// Past the size limit a value is the nearest decimal, and evaluation goes on
+/// from that. Each decision here differs between the fraction and the decimal.
+#[test]
+fn a_fraction_past_the_size_limit_becomes_the_nearest_decimal() {
+    // 1 / 9^1024 needs 3,247 bits and 1 / 7^1024 needs 2,875: both are kept.
+    // The square of the first needs 6,493 bits, and their product 6,121.
+    let nines = powers("ninth", "9", 10);
+    let sevens = powers("seventh", "7", 10);
+    let mut rules = decimal_rules(&nines);
+    rules.extend(decimal_rules(&sevens));
+    rules.extend([
+        ("kept", "Judgment", "", "ninth_10 > 0"),
+        ("kept_beside", "Judgment", "", "0.5 + ninth_10 > 0.5"),
+        ("square", "Judgment", "", "ninth_10 * ninth_10 == 0"),
+        ("product", "Judgment", "", "ninth_10 * seventh_10 == 0"),
+        ("added", "Judgment", "", "ninth_10 + seventh_10 == 0"),
+        (
+            "square_beside",
+            "Judgment",
+            "",
+            "(0.5 + ninth_10) * (0.5 + ninth_10) == 0.25",
+        ),
+    ]);
+    let outputs = [
+        "kept",
+        "kept_beside",
+        "square",
+        "product",
+        "added",
+        "square_beside",
+    ];
+    assert_eq!(answers(&rules, &outputs), ["holds"; 6]);
 }
 
 /// `1 / 1000003 + 1 / 1000005 + ...`, `terms` of them, as rules of forty terms
@@ -996,25 +1206,277 @@ fn long_sum(terms: usize) -> (Vec<(String, String)>, Decimal) {
     (rules, total)
 }
 
-/// Past the size limit a value is its written decimal. That is a rounding,
-/// the one each quotient had before, and it is the same in all three
-/// evaluators (`evaluate` asserts so).
+/// A sum below the size limit is written with the digits it had. One that has
+/// passed the limit on its way was rounded there, and stays within the last
+/// digits of them.
 #[test]
-fn a_fraction_past_the_size_limit_becomes_its_written_decimal() {
-    for terms in [40, 200, 400, 1000] {
+fn a_long_sum_is_written_with_the_digits_it_had() {
+    let written = |terms: usize| {
         let (rules, total) = long_sum(terms);
         let last = rules[rules.len() - 1].0.clone();
-        let again = format!("({last} * 7) / 7 == {last}");
-        let mut listed = rules
-            .iter()
-            .map(|(name, formula)| (name.as_str(), "Decimal", "", formula.as_str()))
-            .collect::<Vec<Rule>>();
-        listed.push(("same", "Judgment", "", &again));
-        assert_eq!(
-            answers(&listed, &[&last, "same"]),
-            [total.normalize().to_string(), "holds".to_string()],
-            "{terms} terms"
-        );
+        let written = answers(&decimal_rules(&rules), &[&last]).remove(0);
+        (decimal(&written), total)
+    };
+    let (short, total) = written(40);
+    assert_eq!(short, total);
+    let (long, total) = written(1000);
+    assert!(
+        (long - total).abs() <= decimal("0.0000000000000000000000001"),
+        "{long} against {total}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Sums over related entities, in every order of the members.
+// ---------------------------------------------------------------------------
+
+/// The orders of three members.
+const ORDERS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
+/// The answers, or the error, of one household whose three people have these
+/// `(first, second)` inputs, for each order of the people. A household alone
+/// lets an error be its own.
+fn in_every_order(
+    source: &str,
+    names: (&str, &str),
+    people: [(&str, &str); 3],
+    outputs: &[&str],
+) -> Vec<Result<BTreeMap<String, String>, String>> {
+    ORDERS
+        .into_iter()
+        .map(|order| {
+            evaluate_with_members(
+                source,
+                &[],
+                &[3],
+                &[
+                    (names.0, &order.map(|person| people[person].0)),
+                    (names.1, &order.map(|person| people[person].1)),
+                ],
+                outputs,
+            )
+            .map(|mut rows| rows.remove(0))
+        })
+        .collect()
+}
+
+/// A module whose people have a `share` of `amount / divisor`, summed.
+fn shares(rules: &[Rule]) -> String {
+    let mut all = vec![("total", "Decimal", "", "sum(member_of_household.share)")];
+    all.extend_from_slice(rules);
+    format!(
+        "{}{}",
+        module(&all),
+        rule("Person", &("share", "Decimal", "", "amount / divisor"))
+    )
+}
+
+/// Only the total of a sum with a fraction in it can be out of range, whatever
+/// the order in which the sum would leave the range and come back.
+#[test]
+fn a_related_sum_with_a_fraction_overflows_in_every_order_or_in_none() {
+    let source = shares(&[
+        (
+            "largest",
+            "Judgment",
+            "",
+            &format!("total == {}", literal(MAX)),
+        ),
+        (
+            "a_third_less",
+            "Judgment",
+            "",
+            &format!("total == {} - 1 / 3", literal(MAX)),
+        ),
+    ]);
+    let names = ("amount", "divisor");
+    let outputs = ["largest", "a_third_less"];
+    for answer in in_every_order(
+        &source,
+        names,
+        [("1", "3"), ("-1", "3"), (MAX, "1")],
+        &["total", "largest"],
+    ) {
+        let answer = answer.expect("the total is the largest decimal");
+        assert_eq!(answer["total"], MAX);
+        assert_eq!(answer["largest"], "holds");
+    }
+    // The two decimals alone are out of range.
+    for answer in in_every_order(
+        &source,
+        names,
+        [(MAX, "1"), ("1", "1"), ("-4", "3")],
+        &outputs,
+    ) {
+        let answer = answer.expect("the total is in range");
+        assert_eq!(answer["largest"], "not_holds");
+        assert_eq!(answer["a_third_less"], "holds");
+    }
+    // The total is two thirds above the range.
+    for answer in in_every_order(
+        &source,
+        names,
+        [(MAX, "1"), ("1", "1"), ("-1", "3")],
+        &outputs,
+    ) {
+        let error = answer.expect_err("the total is out of range");
+        assert!(error.contains("overflow: addition"), "{error}");
+    }
+}
+
+/// The size limit judges the members of a sum, not the sums on the way.
+#[test]
+fn a_related_sum_past_the_size_limit_is_the_same_in_every_order() {
+    let mut people = decimal_rules(&powers("power", "base", 10))
+        .iter()
+        .map(|each| rule("Person", each))
+        .collect::<String>();
+    people.push_str(&rule(
+        "Person",
+        &("share", "Decimal", "", "power_10 * sign"),
+    ));
+    let source = format!(
+        "{}{people}",
+        module(&[
+            ("total", "Decimal", "", "sum(member_of_household.share)"),
+            ("positive", "Judgment", "", "total > 0"),
+            ("zero", "Judgment", "", "total == 0"),
+        ])
+    );
+    for (bases, positive, zero) in [
+        // 9^1024 and 7^1024 have 6,121 bits together, so each member is
+        // rounded, to zero, although the first two cancel.
+        (["9", "9", "7"], "not_holds", "holds"),
+        // 3^1024 divides 9^1024, so the third member is kept, and is not zero.
+        (["9", "9", "3"], "holds", "not_holds"),
+    ] {
+        for answer in in_every_order(
+            &source,
+            ("base", "sign"),
+            [(bases[0], "1"), (bases[1], "-1"), (bases[2], "1")],
+            &["positive", "zero"],
+        ) {
+            let answer = answer.expect("evaluates");
+            assert_eq!(answer["positive"], positive, "{bases:?}");
+            assert_eq!(answer["zero"], zero, "{bases:?}");
+        }
+    }
+}
+
+/// A thousand members whose divisors have little in common are past the size
+/// limit early on. Explain meets `p10` before `p2`, dense after it.
+#[test]
+fn a_related_sum_of_many_members_is_the_sum_of_their_decimals() {
+    let divisors = (0..1_000)
+        .map(|member| (1_000_003 + 2 * member).to_string())
+        .collect::<Vec<_>>();
+    let total = divisors
+        .iter()
+        .map(|divisor| Decimal::ONE / decimal(divisor))
+        .sum::<Decimal>();
+    let rows = evaluate_with_members(
+        &shares(&[]),
+        &[],
+        &[divisors.len()],
+        &[
+            ("amount", &vec!["1"; divisors.len()]),
+            (
+                "divisor",
+                &divisors.iter().map(String::as_str).collect::<Vec<_>>(),
+            ),
+        ],
+        &["total"],
+    )
+    .expect("evaluates");
+    assert_eq!(rows[0]["total"], total.normalize().to_string());
+}
+
+/// A member that fails ends the sum with its own error, or with the overflow of
+/// the decimals before it, which used to end the sum there. That holds too
+/// where explain puts the member's rule off and evaluates it apart.
+#[test]
+fn a_failing_member_keeps_its_place_among_the_errors() {
+    let source = shares(&[]);
+    for (people, expected) in [
+        (
+            vec![(MAX, "1"), ("1", "1"), ("1", "0")],
+            "overflow: addition",
+        ),
+        (
+            vec![(MAX, "1"), ("1", "1"), ("1", "0"), ("1", "3")],
+            "overflow: addition",
+        ),
+        (vec![(MAX, "1"), ("1", "0"), ("1", "1")], "division by zero"),
+        // From the first fraction on, only the total can be out of range.
+        (
+            vec![("1", "3"), (MAX, "1"), ("1", "1"), ("1", "0")],
+            "division by zero",
+        ),
+    ] {
+        let (amounts, divisors): (Vec<_>, Vec<_>) = people.iter().copied().unzip();
+        for threshold in [1, usize::MAX] {
+            let error = with_suspend_depth(threshold, || {
+                evaluate_with_members(
+                    &source,
+                    &[],
+                    &[people.len()],
+                    &[("amount", &amounts), ("divisor", &divisors)],
+                    &["total"],
+                )
+            })
+            .expect_err("a member divides by zero");
+            assert!(error.contains(expected), "{people:?}: {error}");
+        }
+    }
+}
+
+/// Decimals add in turn, as they did, down to the zeros at the end. The other
+/// tests compare numbers without those.
+#[test]
+fn a_related_sum_of_decimals_keeps_every_digit() {
+    let source = module(&[("total", "Decimal", "", "sum(member_of_household.amount)")]);
+    let artifact = compile(&source);
+    for amounts in [
+        &["1.10", "2.200", "3"][..],
+        &["0.00", "0.000"],
+        &["100", "200"],
+        &["1.50", "-1.50"],
+        // Past 28 digits, where the order shows.
+        &["79228162514264337593543950334", "0.3", "0.3", "0.20"],
+        &["0.3", "0.3", "0.20", "79228162514264337593543950334"],
+    ] {
+        let expected = amounts.iter().fold(Decimal::ZERO, |total, amount| {
+            total.checked_add(decimal(amount)).expect("in range")
+        });
+        let result = dense_result(
+            &artifact,
+            &[],
+            &[amounts.len()],
+            &[("amount", amounts)],
+            &["total"],
+        )
+        .expect("evaluates");
+        let DenseOutputValue::Scalar(DenseColumn::Decimal(totals)) = &result.outputs["total"]
+        else {
+            panic!("expected decimals");
+        };
+        assert_eq!(totals[0].to_string(), expected.to_string(), "{amounts:?}");
+        let rows = evaluate_with_members(
+            &source,
+            &[],
+            &[amounts.len()],
+            &[("amount", amounts)],
+            &["total"],
+        )
+        .expect("evaluates");
+        assert_eq!(rows[0]["total"], expected.normalize().to_string());
     }
 }
 
@@ -1104,9 +1566,27 @@ impl Exact {
             .expect("in range")
     }
 
-    /// The value rounded to `places` decimal places, by the definition of each
-    /// mode: `floor` and `ceil` by direction, the half modes by distance.
+    /// The value rounded to `places` decimal places, or `None` when a
+    /// `Decimal` cannot hold that many.
     fn rounded_to(&self, places: u32, mode: Mode) -> Option<Decimal> {
+        let units = i128::try_from(self.units(places, mode)).ok()?;
+        Decimal::try_from_i128_with_scale(units, places).ok()
+    }
+
+    /// The value rounded to `places` decimal places as a rule declares them:
+    /// `None` when no `Decimal` equals that, zeros at its end or not.
+    fn declared(&self, places: u32, mode: Mode) -> Option<Decimal> {
+        Self {
+            n: self.units(places, mode),
+            d: power(10, places),
+        }
+        .as_decimal()
+    }
+
+    /// The value in units of the last of `places` decimal places, rounded by
+    /// the definition of each mode: `floor` and `ceil` by direction, the half
+    /// modes by distance.
+    fn units(&self, places: u32, mode: Mode) -> BigInt {
         let scaled = self.times(&Self {
             n: power(10, places),
             d: BigInt::from(1),
@@ -1126,8 +1606,7 @@ impl Exact {
             Mode::HalfUp => half.is_ge(),
             Mode::HalfEven => half.is_gt() || (half.is_eq() && &below % 2 != BigInt::from(0)),
         };
-        let units = if up { below + 1 } else { below };
-        Decimal::try_from_i128_with_scale(i128::try_from(units).ok()?, places).ok()
+        if up { below + 1 } else { below }
     }
 
     /// The value as a `Decimal`, if one holds it.
@@ -1400,7 +1879,7 @@ impl Program {
                     };
                     let mut value = N::of(branch, inputs, &values)?;
                     if let Some((_, places, mode)) = definition.rounding {
-                        value = value.rounded(places, mode);
+                        value = value.rounded(places, mode)?;
                     }
                     answers.insert(format!("value_{index}"), value.written()?);
                     values.push(value);
@@ -1445,7 +1924,8 @@ trait Reference: Clone {
     /// The order of the values, and that `min` and `max` choose by.
     fn compare(&self, other: &Self) -> Ordering;
     fn choose(&self, other: &Self) -> Ordering;
-    fn rounded(&self, places: u32, mode: Mode) -> Self;
+    /// Declared rounding, `floor` and `ceil`: exactly `places` places.
+    fn rounded(&self, places: u32, mode: Mode) -> Result<Self, Stop>;
     fn written(&self) -> Result<String, Stop>;
 
     fn of(tree: &Tree, inputs: &[&str; INPUTS], rules: &[Self]) -> Result<Self, Stop> {
@@ -1481,8 +1961,8 @@ trait Reference: Clone {
                     left
                 }
             }
-            Tree::Floor(value) => of(value)?.rounded(0, Mode::Floor),
-            Tree::Ceil(value) => of(value)?.rounded(0, Mode::Ceil),
+            Tree::Floor(value) => of(value)?.rounded(0, Mode::Floor)?,
+            Tree::Ceil(value) => of(value)?.rounded(0, Mode::Ceil)?,
         })
     }
 }
@@ -1507,9 +1987,8 @@ impl Contract {
         if exact.compare(&bound).is_gt() || exact.compare(&bound.negated()).is_lt() {
             return Err(Stop::Overflow);
         }
-        // An operation other than division on two decimals is a decimal's.
-        // Values a decimal holds count as decimals here even when the engine
-        // still carries them as fractions, which only skips more cases.
+        // An operation other than division on two values that decimals hold is
+        // the decimals' operation, which may round.
         if !divides
             && self.exact.as_decimal().is_some()
             && other.exact.as_decimal().is_some()
@@ -1567,8 +2046,9 @@ impl Reference for Contract {
             .then_with(|| self.running.cmp(&other.running))
     }
 
-    fn rounded(&self, places: u32, mode: Mode) -> Self {
-        Self::literal(self.exact.rounded(places, mode))
+    fn rounded(&self, places: u32, mode: Mode) -> Result<Self, Stop> {
+        let rounded = self.exact.declared(places, mode);
+        rounded.map(Self::literal).ok_or(Stop::Overflow)
     }
 
     fn written(&self) -> Result<String, Stop> {
@@ -1629,8 +2109,9 @@ impl Reference for Decimal {
         self.cmp(other)
     }
 
-    fn rounded(&self, places: u32, mode: Mode) -> Self {
-        Exact::of(*self).rounded(places, mode)
+    fn rounded(&self, places: u32, mode: Mode) -> Result<Self, Stop> {
+        // A decimal without room for more places has no digits there to round.
+        Ok(Exact::of(*self).rounded(places, mode))
     }
 
     fn written(&self) -> Result<String, Stop> {
@@ -1883,4 +2364,107 @@ fn programs_that_do_not_divide_compute_in_plain_decimals() {
             check(&program, expected)
         })
         .unwrap_or_else(|failure| panic!("{failure}"));
+}
+
+/// Amounts of the members of a sum, up to the ends of the decimal range.
+const AMOUNTS: &[&str] = &[
+    "0",
+    "1",
+    "-1",
+    "2",
+    "200",
+    "-0.01",
+    "0.0000000000000000000000000001",
+    "3.1415926535897932384626433833",
+    "39614081257132168796771975168",
+    "-39614081257132168796771975168",
+    MAX,
+    "-79228162514264337593543950335",
+];
+
+const DIVISORS: &[&str] = &["1", "1", "2", "3", "7", "11", "12", "1000003"];
+
+/// The `(amount, divisor)` of up to fourteen members in a random order. One of
+/// them at least is a fraction.
+fn sum_members() -> impl Strategy<Value = Vec<(&'static str, &'static str)>> {
+    let member = (
+        proptest::sample::select(AMOUNTS),
+        proptest::sample::select(DIVISORS),
+    );
+    let fraction = (
+        proptest::sample::select(&["1", "-2", "200"][..]),
+        proptest::sample::select(&["3", "7", "11"][..]),
+    );
+    (fraction, proptest::collection::vec(member, 0..14))
+        .prop_map(|(fraction, mut members)| {
+            members.push(fraction);
+            members
+        })
+        .prop_shuffle()
+}
+
+/// What is decided on a sum with a fraction in it, and whether it is out of
+/// range, follows from the exact sum of its members in every evaluator,
+/// whatever their order. Of more than ten members, explain meets `p10` before
+/// `p2` and dense after it.
+#[test]
+fn related_sums_match_an_exact_sum_in_every_order() {
+    let source = shares(&[
+        ("at_least", "Judgment", "", "total >= part"),
+        ("equal", "Judgment", "", "total == part"),
+        ("whole", "Decimal", "", "floor(total)"),
+    ]);
+    let (answered, failed) = (Cell::new(0_u32), Cell::new(0_u32));
+    let mut runner = runner(4);
+    runner
+        .run(&sum_members(), |members| {
+            let mut total = Exact::of(Decimal::ZERO);
+            for (amount, divisor) in &members {
+                let divisor = Exact::of(decimal(divisor)).inverse().expect("not zero");
+                total = total.plus(&Exact::of(decimal(amount)).times(&divisor));
+            }
+            let bound = Exact::of(Decimal::MAX);
+            let in_range = total.compare(&bound).is_le() && total.compare(&bound.negated()).is_ge();
+            // The nearest decimal, a hair to one side of the total or on it.
+            let part = if in_range {
+                total.rounded(28, Mode::HalfEven)
+            } else {
+                Decimal::ZERO
+            };
+            let written = part.to_string();
+            let (amounts, divisors): (Vec<_>, Vec<_>) = members.iter().copied().unzip();
+            let actual = evaluate_with_members(
+                &source,
+                &[("part", &[written.as_str()])],
+                &[members.len()],
+                &[("amount", &amounts), ("divisor", &divisors)],
+                &["at_least", "equal", "whole"],
+            );
+            if in_range {
+                answered.set(answered.get() + 1);
+                let order = total.compare(&Exact::of(part));
+                let whole = total.rounded(0, Mode::Floor);
+                let expected = [
+                    ("at_least", word(order.is_ge()).to_string()),
+                    ("equal", word(order.is_eq()).to_string()),
+                    ("whole", whole.normalize().to_string()),
+                ]
+                .map(|(name, answer)| (name.to_string(), answer));
+                prop_assert_eq!(actual, Ok(vec![BTreeMap::from(expected)]), "{:?}", members);
+            } else {
+                failed.set(failed.get() + 1);
+                let error = actual.expect_err("the total is out of range");
+                prop_assert!(
+                    error.contains("overflow: addition"),
+                    "{}\n{:?}",
+                    error,
+                    members
+                );
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    let (answered, failed) = (answered.get(), failed.get());
+    println!("{answered} answered, {failed} out of range");
+    assert!(answered > failed / 4 && failed > answered / 100);
 }

@@ -204,29 +204,67 @@ everything below holds in all three. `f64` dense stays inexact.
   declared rounding, the zero-divisor check, table keys, and the counts of
   `sum_top_n_over_periods` and `calendar_years_to_months` all read it. No
   comparison has a tolerance.
-- **Only division makes a fraction.** Two decimals add, subtract and multiply as
-  decimals: a result that needs more than 28 digits is rounded, and the
-  rounded value is the exact one from then on. A program that does not divide
-  computes in decimals throughout.
+- **Only division makes a fraction.** Two values that decimals hold add, subtract
+  and multiply as those decimals, however they were computed: a result that
+  needs more than 28 digits is rounded, and the rounded value is the exact one
+  from then on. A program that does not divide computes in decimals throughout.
+- **Declared rounding keeps the declared places.** A fraction is rounded from its
+  exact value to the places the rule's currency has. If the rounded value needs
+  more digits than a decimal holds, zeros at its end aside, the row fails with
+  `ArithmeticOverflow` and is never rounded to fewer places. For cents that
+  can happen from about 7.9 * 10^26 on. A decimal is rounded from the digits it
+  has, and always fits.
 - **A value is written as a decimal** in a response, a trace and a dense column.
-  A value that a decimal holds is written as itself, so the product above is
-  `200`. Any other is written with the digits the same operations give when each
-  quotient is rounded to a decimal: `2 / 3` is `0.6666666666666666666666666667`
-  and `(2 / 3) * 100` is `66.66666666666666666666666667`. Subtraction can leave
-  those digits far from the value. When they are more than one part in 10^18 away
-  (or 10^-18, for a value below one), the value itself is written, rounded
-  half to even to the digits a decimal holds.
+  The written value keeps the digits it had before there were fractions, those
+  the same operations give when each quotient is rounded to a decimal: `2 / 3` is
+  `0.6666666666666666666666666667` and `(2 / 3) * 100` is
+  `66.66666666666666666666666667`. There are two exceptions:
+  - A value that a decimal holds is written as itself, so the product above is
+    `200`.
+  - Subtraction can leave those digits far from the value. When they are more
+    than one part in 10^18 away (or 10^-18, for a value below one), the value
+    itself is written, rounded half to even to the digits a decimal holds.
+    `((1 / 3) * 3 - 1) * 10000000000000000000000000000.0 + 1 / 7` is one seventh
+    and is written as `0.1428571428571428571428571429`; its rounded quotients
+    give a value near `-0.857`.
 - **A written value read back is a decimal.** Inputs, parameter values, literals
   and pins are decimals. Passing a written fraction back as an input, or pinning
   a rule to one, gives the 28 digits and not the fraction.
 - **Size is bounded.** A result beyond the decimal range (about 7.9 * 10^28)
   fails with `ArithmeticOverflow`, as it does for decimals. A result whose
-  numerator or denominator, in lowest terms, is longer than 4,096 bits becomes
-  its written decimal, and evaluation continues from that. A sum gets there
-  after some two hundred terms whose divisors share nothing and have six
-  digits, and a value squared again and again after about a dozen squarings.
-  Past the bound, as with any rounded decimal, the order of the operands can
-  change the last digit, and a comparison at a threshold can go either way.
+  numerator or denominator, in lowest terms, is longer than 4,096 bits is
+  rounded half to even to the digits a decimal holds, and evaluation continues
+  from that decimal. A sum gets there after a little over two hundred terms
+  whose divisors share nothing and have six digits, and `1 / 3` at its twelfth
+  squaring. Each evaluator applies a formula's operations in the order the
+  formula gives, so all of them round at the same step. Lifetime reductions,
+  which only dense has, add their periods in time order, or from the largest
+  value down for `sum_top_n_over_periods`.
+- **A sum over related entities does not depend on their order** once the value
+  of one of them is a fraction. Explain and fast meet related entities in the
+  order of their ids, dense in the order of its batch, and the law gives them
+  no order. So the exact total, whether it is rounded and whether it overflows
+  follow from the values alone, and so does every decision on the total:
+  - The total is the exact sum of the values. Nothing is rounded or refused on
+    the way, and only a total beyond the decimal range is an
+    `ArithmeticOverflow`.
+  - The size bound applies to the least common multiple of the values'
+    denominators, in lowest terms. When that is longer than 4,096 bits, each
+    value is rounded half to even to the digits a decimal holds, and the total
+    is the exact sum of those decimals, rounded once in the same way.
+  - A total that no decimal holds is written like any other value: with the
+    digits that adding the rounded values one at a time gives, unless those are
+    too far from the total or out of range. The last digits can depend on the
+    order, as they could before, within one part in 10^18 of the total (or
+    10^-18, for a total below one). They decide nothing.
+  - A related entity whose `where` clause or value fails still ends the sum with
+    its error, the first one in the evaluator's order. If the values before it
+    are all decimals and their sum has left the range, the overflow comes first.
+
+  When a decimal holds every value, the sum is what it was: the decimals are
+  added one at a time in the evaluator's order. That order can show in the last
+  digit of a total that needs more than 28 digits, and in whether a sum leaves
+  the decimal range on the way.
 
 ### Relation predicate compilation
 
@@ -422,7 +460,8 @@ Dense holds a column per node for every row, so it sizes each buffer by the
 batch's root row count or a relation's related count. Binding refuses a count
 nothing confirms, and execution reserves every such buffer fallibly. (A row
 that holds a [fraction](#exact-fractions) also allocates that fraction, about
-100 bytes, which is not reserved ahead.) When the
+100 bytes, and a sum with a fraction in it holds one root row's values while it
+adds them. Neither is reserved ahead.) When the
 allocator refuses one, the call fails with a `TypeMismatch` naming the count,
 whichever rows reach it. On a host that overcommits memory, a large but
 possible count can pass its reservation and still exhaust memory as the buffer

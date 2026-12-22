@@ -26,7 +26,7 @@ use crate::model::{
     SCALAR_ENTITY, ScalarExpr, ScalarValue, Term,
 };
 pub use crate::number::ExactColumn;
-use crate::number::{Fraction, Number};
+use crate::number::{Fraction, Number, RelatedSum};
 
 #[cfg(test)]
 #[path = "dense_relation_chain_tests.rs"]
@@ -115,10 +115,11 @@ trait DenseNum: Clone + PartialOrd {
     fn ceil(&self) -> Self;
     fn floor(&self) -> Self;
     /// Round to a currency scale under a declared mode. `Number` rounds
-    /// exactly (identical to the sparse and bulk paths); `f64` is best-effort,
-    /// consistent with this mode being for throughput, not exact legal
-    /// determinations.
-    fn round_to(&self, rounding: Rounding) -> Self;
+    /// exactly (identical to the sparse and bulk paths), or reports an
+    /// `ArithmeticOverflow` when a `Decimal` cannot hold the declared places;
+    /// `f64` is best-effort, consistent with this mode being for throughput,
+    /// not exact legal determinations.
+    fn round_to(&self, rounding: Rounding) -> Result<Self, ArithmeticError>;
     /// Truncate toward zero to an exact `i64`, or `None` when the value is
     /// non-finite or lies beyond the `i64` range. Used to read the `n` of
     /// `sum_top_n_over_periods`: `None` (and any out-of-range integer) is a hard
@@ -155,6 +156,9 @@ trait NumberRows<N>: Sized {
     fn set(&mut self, row: usize, value: N) -> Result<(), EvalError>;
     /// Move `source`'s values on `rows` into this column.
     fn assign(&mut self, source: Self, rows: &RowMask) -> Result<(), EvalError>;
+    /// The column's exact numbers, when it may hold a fraction. A sum over
+    /// related entities then goes by [`RelatedSum`]. `f64` holds none.
+    fn with_fractions(&self) -> Option<&ExactColumn>;
 }
 
 impl NumberRows<f64> for Vec<f64> {
@@ -192,6 +196,10 @@ impl NumberRows<f64> for Vec<f64> {
     fn assign(&mut self, source: Self, rows: &RowMask) -> Result<(), EvalError> {
         assign_rows(self, source, rows);
         Ok(())
+    }
+
+    fn with_fractions(&self) -> Option<&ExactColumn> {
+        None
     }
 }
 
@@ -233,6 +241,10 @@ impl NumberRows<Number> for ExactColumn {
 
     fn assign(&mut self, source: Self, rows: &RowMask) -> Result<(), EvalError> {
         ExactColumn::assign(self, source, rows)
+    }
+
+    fn with_fractions(&self) -> Option<&ExactColumn> {
+        self.has_fractions().then_some(self)
     }
 }
 
@@ -286,8 +298,8 @@ impl DenseNum for Number {
         Number::floor(self)
     }
 
-    fn round_to(&self, rounding: Rounding) -> Self {
-        Number::Decimal(self.rounded(rounding))
+    fn round_to(&self, rounding: Rounding) -> Result<Self, ArithmeticError> {
+        self.rounded(rounding).map(Number::Decimal)
     }
 
     fn exceeds(&self, best: &Self) -> bool {
@@ -372,7 +384,7 @@ impl DenseNum for f64 {
         f64::floor(*self)
     }
 
-    fn round_to(&self, rounding: Rounding) -> Self {
+    fn round_to(&self, rounding: Rounding) -> Result<Self, ArithmeticError> {
         // Best-effort f64 rounding at the currency scale. f64 cannot represent
         // most decimal fractions exactly, so this is intentionally not the
         // exact Decimal path; the f64 mode is documented as throughput-oriented,
@@ -387,7 +399,7 @@ impl DenseNum for f64 {
             RoundingMode::Floor => scaled.floor(),
             RoundingMode::Ceil => scaled.ceil(),
         };
-        rounded / scale
+        Ok(rounded / scale)
     }
 
     fn exceeds(&self, best: &Self) -> bool {
@@ -430,7 +442,7 @@ impl DenseNum for f64 {
 /// Currency formulas evaluate to numeric columns (`Integer`/`Decimal`/`Float`),
 /// which are read as `N`, rounded elementwise, and rebuilt in `N`'s column
 /// variant; non-numeric columns are impossible for a currency rule and pass
-/// through unchanged.
+/// through unchanged. A row whose value cannot be rounded fails in `errors`.
 fn round_dense_column<N: DenseNum>(
     column: DenseColumn,
     rounding: Rounding,
@@ -442,7 +454,10 @@ fn round_dense_column<N: DenseNum>(
         numeric => {
             let mut values = numeric_values::<N>(&numeric, live, errors)?;
             for row in live.without(errors)?.rows() {
-                values.set(row, values.get(row).round_to(rounding))?;
+                match values.get(row).round_to(rounding) {
+                    Ok(rounded) => values.set(row, rounded)?,
+                    Err(error) => errors.record(row, error.into()),
+                }
             }
             N::into_column(values)
         }
@@ -4889,6 +4904,30 @@ fn eval_extremum<N: DenseNum, E, A: ColumnAxis<N, E>>(
     Ok((N::into_column(best), errors))
 }
 
+/// One root's sum over its related rows `members`: those in `live`, by
+/// explain's accumulator. A member in `failures` ends the walk with its error,
+/// or with the overflow of the decimals before it.
+fn exact_related_total(
+    amounts: &ExactColumn,
+    members: std::ops::Range<usize>,
+    live: &RowMask,
+    failures: &RowErrors,
+) -> Result<Number, RowError> {
+    let mut sum = RelatedSum::new();
+    for related in members {
+        if let Some(error) = failures.get(related) {
+            return Err(match sum.overflow() {
+                Some(earlier) => RowError::Ready(earlier.into()),
+                None => error.clone(),
+            });
+        }
+        if live.contains(related) {
+            sum.add(amounts.get(related));
+        }
+    }
+    sum.total().map_err(|error| RowError::Ready(error.into()))
+}
+
 fn eval_round<N: DenseNum, E, A: ColumnAxis<N, E>>(
     axis: &mut A,
     value: &E,
@@ -5905,11 +5944,25 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
         related_errors.absorb(value_errors);
         let numbers = numeric_values::<N>(&values, &live, &mut related_errors)?;
         let live = live.without(&related_errors)?;
-        // Explain adds each member in turn and stops a root at its first
-        // member whose `where` clause or value fails, or whose addition
-        // overflows, whichever comes first; relation-filter errors (already in
-        // `errors`) come before all of them. So walk the live and failed
-        // members together in batch order.
+        // A member may be a fraction, so each root adds its members up as
+        // explain does.
+        if let Some(amounts) = numbers.with_fractions() {
+            let offsets = &self.batch.relations[relation].offsets;
+            let mut totals = ExactColumn::filled(self.batch.row_count, Decimal::ZERO)?;
+            for row in mask.without(&errors)?.rows() {
+                let members = offsets[row]..offsets[row + 1];
+                match exact_related_total(amounts, members, &live, &related_errors) {
+                    Ok(total) => totals.set(row, total)?,
+                    Err(error) => errors.record_error(row, error),
+                }
+            }
+            return Ok((Number::into_column(totals), errors));
+        }
+        // Among decimals, explain stops a root at its first member whose
+        // `where` clause or value fails, or whose addition overflows,
+        // whichever comes first; relation-filter errors (already in `errors`)
+        // come before all of them. So walk the live and failed members
+        // together in batch order.
         let owners = &self.batch.relations[relation].owners;
         let mut totals = N::Rows::filled(self.batch.row_count, &N::ZERO)?;
         let mut stopped = RowErrors::new();
