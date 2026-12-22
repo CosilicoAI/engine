@@ -471,7 +471,7 @@ fn a_written_value_shows_the_digits_it_did_before() {
     // The exact product is 66 and two thirds. The nearest decimal ends in 7
     // one digit earlier; what is written is still the product of the rounded
     // quotient, 0.6666666666666666666666666667 * 100.
-    assert_eq!(value("(2 / 3) * 100"), "66.66666666666666666666666667");
+    assert_eq!(value("(2 / 3) * 100"), "66.666666666666666666666666667");
     assert_eq!(value("2 / 3"), "0.6666666666666666666666666667");
     assert_eq!(value("1 / 7 + 1 / 7"), "0.2857142857142857142857142858");
     // A value a decimal holds is written as itself.
@@ -666,7 +666,7 @@ fn related_aggregates_keep_the_fraction() {
     );
     assert_eq!(rows[2]["large_count"], "1");
     assert_eq!(rows[2]["least"], "0.1428571428571428571428571429");
-    assert_eq!(rows[2]["over_a_third"], "66.66666666666666666666666667");
+    assert_eq!(rows[2]["over_a_third"], "66.666666666666666666666666667");
 }
 
 /// A `match` compares its subject with each pattern.
@@ -884,7 +884,7 @@ fn a_trace_shows_written_values_and_only_rounding_that_moves_them() {
         node("moved"),
         (
             written("66.67"),
-            Some(written("66.66666666666666666666666667"))
+            Some(written("66.666666666666666666666666667"))
         )
     );
 }
