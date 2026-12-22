@@ -4,6 +4,42 @@ Short decision log for architecture choices. Publicly and internally, this is
 the Axiom Rules Engine; the Rust crate and executable are `axiom-rules-engine`. One
 entry per decision, most recent first.
 
+## 2026-12-21 — A quotient that is not a decimal stays exact
+
+**Decision.** When a rule states no rounding, the engine keeps the exact value.
+A division whose quotient a `Decimal` cannot hold gives a fraction, and explain,
+fast and decimal dense compute with it exactly until a rule rounds it or it is
+written. Comparisons get no tolerance. `f64` dense stays inexact.
+
+**Why.** `2 / 3` rounded to 28 digits is a little above two thirds, so
+`200 >= (2 / 3) * 300` was false and a rule decided against the household at its
+own threshold (#318). A tolerance would trade that error for another one nobody
+wrote into the law, and rewriting each rule to multiply first fails where the
+fraction is a rule of its own.
+
+**Consequences.**
+
+- A comparison, `min`, `max`, `floor`, `ceil`, declared rounding, zero-divisor
+  check or table key downstream of an inexact quotient can change, and only
+  where the 28 digits fell on the wrong side of the exact value.
+- A value is written with the digits it had, except that one a decimal holds is
+  written as itself: `(2 / 3) * 300` now writes `200`, not
+  `200.00000000000000000000000001`.
+- Each number carries the decimal it used to be beside its exact value, because
+  those digits are what recorded expectations hold. Writing the decimal nearest
+  the exact value instead would change the last digit of some of them.
+- Fractions are bounded at 4,096 bits a term, in every evaluator, and fall back
+  to the written decimal past it.
+- Decimal products and sums still round in the 28th digit. Making them exact too
+  would change what programs that never divide compute.
+- `num-bigint`, until now a dependency of the `unit-derivation` feature alone, is
+  a dependency of the core, with `num-integer`, which it already used.
+- `ScalarValue` and `DenseColumn` each gain a variant for values inside an
+  evaluation. No request, response, artifact or public method returns one, but
+  an exhaustive `match` in Rust needs an arm. The artifact format is unchanged:
+  compiling and loading do not evaluate.
+- [Exact fractions](docs/execution-semantics.md#exact-fractions) is the contract.
+
 ## 2026-11-05 — Lifetime requests compile only what their outputs reach
 
 **Decision.** Both lifetime wire versions bind each requested output's durable

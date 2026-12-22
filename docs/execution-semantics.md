@@ -189,6 +189,45 @@ is total. So are `household_size > 0 and income / household_size < limit`, an
 input that is read only on one branch, and a derived rule that is referenced
 only from a branch no row selects.
 
+### Exact fractions
+
+A `Decimal` holds 28 significant digits, so `2 / 3` is not one. When a quotient
+is not a decimal, explain, fast and decimal dense keep it as a fraction: the
+exact ratio of two integers. They share one number type (`src/number.rs`), so
+everything below holds in all three. `f64` dense stays inexact.
+
+- **A fraction stays exact.** Arithmetic on one is exact, and so is what a rule,
+  a `sum`, `min`, `max` or `only` over related entities, or a lifetime reduction
+  hands on. `(2 / 3) * 300` is 200, whether `2 / 3` is written there or is its
+  own rule.
+- **The exact value decides.** Comparisons, `min` and `max`, `floor` and `ceil`,
+  declared rounding, the zero-divisor check, table keys, and the counts of
+  `sum_top_n_over_periods` and `calendar_years_to_months` all read it. No
+  comparison has a tolerance.
+- **Only division makes a fraction.** Two decimals add, subtract and multiply as
+  decimals: a result that needs more than 28 digits is rounded, and the
+  rounded value is the exact one from then on. A program that does not divide
+  computes in decimals throughout.
+- **A value is written as a decimal** in a response, a trace and a dense column.
+  A value that a decimal holds is written as itself, so the product above is
+  `200`. Any other is written with the digits the same operations give when each
+  quotient is rounded to a decimal: `2 / 3` is `0.6666666666666666666666666667`
+  and `(2 / 3) * 100` is `66.66666666666666666666666667`. Subtraction can leave
+  those digits far from the value. When they are more than one part in 10^18 away
+  (or 10^-18, for a value below one), the value itself is written, rounded
+  half to even to the digits a decimal holds.
+- **A written value read back is a decimal.** Inputs, parameter values, literals
+  and pins are decimals. Passing a written fraction back as an input, or pinning
+  a rule to one, gives the 28 digits and not the fraction.
+- **Size is bounded.** A result beyond the decimal range (about 7.9 * 10^28)
+  fails with `ArithmeticOverflow`, as it does for decimals. A result whose
+  numerator or denominator, in lowest terms, is longer than 4,096 bits becomes
+  its written decimal, and evaluation continues from that. A sum gets there
+  after some two hundred terms whose divisors share nothing and have six
+  digits, and a value squared again and again after about a dozen squarings.
+  Past the bound, as with any rounded decimal, the order of the operands can
+  change the last digit, and a comparison at a threshold can go either way.
+
 ### Relation predicate compilation
 
 Terms carry their relation slot's kind; a bound variable carries its
@@ -328,7 +367,9 @@ batch happens to look up.
    `dense if() branches must have the same dtype`. A branch that no row selects
    never constrains the dtype.
 2. **`f64` mode is inexact.** `execute_f64` and `execute_lifetime_f64` trade
-   exactness for throughput; they are not for published amounts.
+   exactness for throughput; they are not for published amounts. They keep no
+   [fractions](#exact-fractions), so a comparison at a threshold can go the
+   other way.
 3. **Absent columns are missing for every row.** A root or related input
    column the caller does not supply is a missing input on every row. It is an
    error only if a live row reads it, exactly as a missing input record is in
@@ -379,7 +420,9 @@ it for the related entity.
 A dense call can also fail where explain would not, for want of memory.
 Dense holds a column per node for every row, so it sizes each buffer by the
 batch's root row count or a relation's related count. Binding refuses a count
-nothing confirms, and execution reserves every such buffer fallibly. When the
+nothing confirms, and execution reserves every such buffer fallibly. (A row
+that holds a [fraction](#exact-fractions) also allocates that fraction, about
+100 bytes, which is not reserved ahead.) When the
 allocator refuses one, the call fails with a `TypeMismatch` naming the count,
 whichever rows reach it. On a host that overcommits memory, a large but
 possible count can pass its reservation and still exhaust memory as the buffer
@@ -651,5 +694,8 @@ permuting the queries permutes the results, and that every response, trace
 and error is identical with deferral at every rule reference and with none.
 `src/api/trace_tests.rs` compares member queries with a fresh engine's
 entity-wide trace and checks the complete results in both query orders.
+`tests/exact_fractions.rs` checks random programs that divide against an exact
+rational evaluator of its own, and random programs that do not against plain
+decimal arithmetic, in explain, fast and dense.
 `tests/lazy_branches.rs` holds
 named cases for the `rulespec-us` idioms that failed before masking.

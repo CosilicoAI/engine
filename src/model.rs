@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{Datelike, Duration, NaiveDate};
-use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use thiserror::Error;
+
+pub use crate::number::Fraction;
+use crate::number::Number;
 
 /// Pseudo-entity assigned to formula parameters with no declared entity.
 /// Rules at this entity are row-constant.
@@ -184,16 +186,36 @@ pub enum ScalarValue {
     Bool(bool),
     Integer(i64),
     Decimal(Decimal),
+    /// A number inside an evaluation that is not a decimal, such as `2 / 3`.
+    /// Only the evaluators make one, and what they return holds its
+    /// [`Fraction::written`] decimal instead (see [`ScalarValue::written`]).
+    Fraction(Fraction),
     Text(String),
     Date(NaiveDate),
 }
 
 impl ScalarValue {
+    /// The value as a decimal: a number's written decimal.
     pub fn as_decimal(&self) -> Option<Decimal> {
+        self.as_number().map(|number| number.written())
+    }
+
+    /// The value as the exact number the evaluators compute with.
+    pub(crate) fn as_number(&self) -> Option<Number> {
         match self {
-            ScalarValue::Integer(value) => Some(Decimal::from(*value)),
-            ScalarValue::Decimal(value) => Some(*value),
-            _ => None,
+            ScalarValue::Integer(value) => Some(Number::Decimal(Decimal::from(*value))),
+            ScalarValue::Decimal(value) => Some(Number::Decimal(*value)),
+            ScalarValue::Fraction(value) => Some(Number::Fraction(value.clone())),
+            ScalarValue::Bool(_) | ScalarValue::Text(_) | ScalarValue::Date(_) => None,
+        }
+    }
+
+    /// The value outside an evaluation: a fraction becomes its written
+    /// decimal, and anything else is unchanged.
+    pub fn written(self) -> Self {
+        match self {
+            ScalarValue::Fraction(value) => ScalarValue::Decimal(value.written()),
+            other => other,
         }
     }
 
@@ -214,8 +236,19 @@ impl ScalarValue {
     pub fn as_index(&self) -> Option<i64> {
         match self {
             ScalarValue::Integer(value) => Some(*value),
-            ScalarValue::Decimal(value) if value.fract().is_zero() => value.to_i64(),
+            ScalarValue::Decimal(_) | ScalarValue::Fraction(_) => {
+                self.as_number().and_then(|number| number.as_index())
+            }
             _ => None,
+        }
+    }
+}
+
+impl From<Number> for ScalarValue {
+    fn from(value: Number) -> Self {
+        match value {
+            Number::Decimal(value) => ScalarValue::Decimal(value),
+            Number::Fraction(value) => ScalarValue::Fraction(value),
         }
     }
 }
