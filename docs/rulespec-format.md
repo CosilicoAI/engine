@@ -61,6 +61,18 @@ Rule records share these fields:
   inclusive `effective_to`, and either a `formula` (expression source) or,
   for indexed parameters, a `values` table.
 
+The loader rejects YAML merge keys (`<<`) anywhere, including inside
+`metadata`. Write the supplied fields explicitly. With a non-empty `versions`
+list, put dates (`effective_from` or `from`, `effective_to` or `to`) and
+`formula` on the entries only. If any entry has `values`, every entry must
+have a non-empty `values` table and none may have a `formula`.
+
+Unknown rule and version keys produce an `unknown_rulespec_key` warning
+with the module, rule and key path. For example, use `effective_to` for
+the end date. A misspelling such as `effective_until` has no effect.
+`RuleSpecLoweringOptions::strict()` makes these warnings errors, including
+in imports. Put tool records such as `proof` inside rule `metadata`.
+
 ## Interpretations
 
 `module.interpretations` records each reading an encoding adopts when its

@@ -1033,13 +1033,11 @@ fn unit_spec_schema() -> Value {
 /// A `rules[]` entry — [`crate::rulespec::RuleDefinition`]. `name` is the only
 /// required field; `kind` is required by the *loader* (a missing kind is an
 /// error) but is modeled here as optional-with-open-string because its
-/// hand-written deserializer accepts any string. Unknown keys (e.g.
-/// `metadata`) are ignored.
+/// hand-written deserializer accepts any string. Lowering diagnoses unknown keys.
 fn rule_definition_schema() -> Value {
     json!({
         "type": "object",
-        // RuleDefinition has no deny_unknown_fields; per-rule `metadata:` and
-        // other tooling keys deserialize and are ignored.
+        // Compatibility mode allows unknown fields with a diagnostic.
         "additionalProperties": true,
         "required": ["name"],
         "properties": {
@@ -1086,6 +1084,7 @@ fn rule_definition_schema() -> Value {
             "source_relation": nullable_object(source_relation_ref_schema()),
             // Free-form; parsed as an opaque YAML value and not interpreted by
             // the engine.
+            "metadata": true,
             "verification": true,
             // Top-level `arity` deserializes but is rejected at lowering
             // (TopLevelArityUnsupported); real arity goes under

@@ -681,6 +681,7 @@
               "null"
             ]
           },
+          "metadata": true,
           "name": {
             "type": "string"
           },
