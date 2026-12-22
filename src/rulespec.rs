@@ -3298,9 +3298,15 @@ impl RulesDocument {
     }
 
     /// Add the unknown keys of the rule that `error` names in backticks. A
-    /// misspelled key is often why a rule does not lower.
+    /// misspelled key is often why a rule does not lower. It is not the reason
+    /// for an unsupported kind, whose own keys are all unknown here.
     fn with_unknown_keys(&self, error: RuleSpecError) -> RuleSpecError {
-        if self.key_diagnostics.is_empty() || matches!(error, RuleSpecError::StrictDiagnostics(_)) {
+        if self.key_diagnostics.is_empty()
+            || matches!(
+                error,
+                RuleSpecError::StrictDiagnostics(_) | RuleSpecError::UnsupportedRuleKind { .. }
+            )
+        {
             return error;
         }
         let text = error.to_string();
