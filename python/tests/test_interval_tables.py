@@ -227,7 +227,7 @@ def test_a_dense_program_is_reformed_before_it_compiles(tmp_path: Path) -> None:
             inputs={"wages": np.array([35.0]), "deduction": np.array([5.0])},
             outputs=["tax"],
         )
-        return float(result["tax"][0])
+        return float(result["outputs"]["tax"][0])
 
     assert dense_tax([]) == 5.0
     assert dense_tax(STEPS) == dense_tax(WHOLE) == 7.0
