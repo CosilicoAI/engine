@@ -129,6 +129,69 @@ fn lowering_errors_add_the_unknown_keys_of_their_rule() {
     }
 }
 
+/// The errors for a module with this one rule: as written, then with an
+/// unknown key added.
+fn errors(rule: &str) -> [RuleSpecError; 2] {
+    ["{name: p", "{name: p, stray: 1"].map(|start| {
+        let rule = rule.replacen("{name: p", start, 1);
+        lower_rulespec_str(&format!("format: rulespec/v1\nrules:\n  - {rule}\n")).unwrap_err()
+    })
+}
+
+#[test]
+fn an_error_for_something_a_rule_lacks_wraps_the_original() {
+    let mut variants = std::collections::HashSet::new();
+    for rule in [
+        "{name: p, from: 2025-01-01, formula: '1'}",
+        "{name: p, kind: parameter, from: 2025-01-01}",
+        "{name: p, kind: parameter, formula: '1'}",
+        "{name: p, kind: parameter, versions: [{from: 2025-01-01, values: {1: 10}}]}",
+        "{name: p, kind: data_relation}",
+        "{name: p, kind: derived_relation}",
+        "{name: p, kind: derived_relation, derived_relation: {source_relation: q}}",
+        "{name: p, kind: derived_relation, derived_relation: {arity: 2}}",
+        "{name: p, kind: derived_relation, derived_relation: {source_path: []}}",
+        "{name: p, kind: derived_relation, derived_relation: {arity: 2, source_relation: q}}",
+        "{name: p, kind: source_relation}",
+        "{name: p, kind: source_relation, source_relation: {target: 'us:policies/a#b'}}",
+        "{name: p, kind: source_relation, source_relation: {type: restates}}",
+        "{name: p, kind: source_relation, source_relation: {type: sets, target: 'us:policies/a#b'}}",
+        "{name: p, kind: source_relation, source_relation: {type: amends, target: 'us:policies/a#b'}}",
+        "{name: p, kind: source_relation, source_relation: {type: amends, target: 'us:policies/a#b', amendment: {operation: replace}}}",
+    ] {
+        let [plain, listed] = errors(rule);
+        // Each rule lacks something else, so each has a variant of its own.
+        assert!(
+            variants.insert(std::mem::discriminant(&plain)),
+            "{rule}: {plain}"
+        );
+        let source = std::error::Error::source(&listed).map(|error| error.to_string());
+        assert_eq!(source, Some(plain.to_string()), "{rule}");
+        let RuleSpecError::WithUnknownKeys { error, keys } = listed else {
+            panic!("{rule}: expected the unknown keys");
+        };
+        assert_eq!(format!("{error:?}"), format!("{plain:?}"), "{rule}");
+        assert_eq!(keys.diagnostics.len(), 1, "{rule}");
+        assert!(keys.to_string().contains("rules[0].stray"), "{keys}");
+    }
+}
+
+#[test]
+fn every_other_lowering_error_comes_back_unchanged() {
+    for rule in [
+        "{name: p, kind: mystery, from: 2025-01-01, formula: '1'}",
+        "{name: p, kind: parameter, from: 2025-01-01, formula: '1 $'}",
+        r#"{name: p, kind: parameter, from: 2025-01-01, formula: "'a\nb'"}"#,
+        "{name: p, kind: parameter, from: 2025-01-01, formula: '1', default: 0}",
+        "{name: p, kind: parameter, versions: [{from: 2025-01-01, formula: '1'}, {from: 2025-01-01, formula: '2'}]}",
+        "{name: p, kind: source_relation, entity: Person}",
+    ] {
+        let [plain, listed] = errors(rule);
+        assert!(plain.to_string().contains("`p`"), "{plain}");
+        assert_eq!(format!("{listed:?}"), format!("{plain:?}"), "{rule}");
+    }
+}
+
 #[test]
 fn null_fields_conflict_with_nothing() {
     for key in ["from", "effective_from", "to", "effective_to", "formula"] {

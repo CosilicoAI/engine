@@ -70,14 +70,22 @@ have a non-empty `values` table and none may have a `formula`. An empty
 
 Unknown rule and version keys produce an `unknown_rulespec_key` warning
 with the module, rule and key path. For example, use `effective_to` for
-the end date. A misspelling such as `effective_until` has no effect. A lowering
-error that names such a rule also lists its unknown keys. Put tool records such
-as `proof` inside rule `metadata`.
+the end date. A misspelling such as `effective_until` has no effect. Put tool
+records such as `proof` inside rule `metadata`.
 
-The `compile` and `compile-composed` commands print the warning, and Rust
-callers get it in `diagnostics` or on standard error. The Python wrapper, the
-dense extension and the WebAssembly build do not show it. Only Rust code can
-turn these warnings into errors, with `RuleSpecLoweringOptions::strict()`, which
+A rule may fail to lower because it lacks something it must declare: its `kind`,
+a formula version, a start date, `indexed_by`, its relation block, or a field of
+that block. That error also lists the rule's unknown keys, since a misspelled or
+misplaced key is often the cause. Other errors about a rule, such as an
+unsupported kind or a formula that does not parse, do not list them.
+
+The `compile` and `compile-composed` commands print the warning when the compile
+succeeds. A module that lowers and then fails to compile gives only the compile
+error. For example, when a rule that sums over a relation misspells `entity`, the
+error says that the rule has no entity and does not name the key. Rust callers
+get the warning in `diagnostics` or on standard error. The Python wrapper, the
+dense extension and the WebAssembly build do not show it. Only Rust code can turn
+these warnings into errors, with `RuleSpecLoweringOptions::strict()`, which
 covers imports too. The loader still drops unknown keys in `derived_relation`,
 `source_relation` and `data_relation` without a warning.
 
@@ -662,8 +670,10 @@ RuleSpec file `<memory>` rule `subject` has effective_from +10000-01-01, outside
 
 `tests/effective_date_range.rs` checks this for derived rules, scalar
 parameters, parameter tables, derived relations and data relations, at every
-place each can hold a date. A rule whose `kind` the loader does not support
-reports its kind, not its date.
+place each can hold a date. The loader does not check the range on a rule whose
+`kind` it does not support, so a date outside it does not hide that error.
+Another mistake in the rule can still come first, such as a rule-level date
+beside a `versions:` list.
 
 ## Nesting depth and size
 

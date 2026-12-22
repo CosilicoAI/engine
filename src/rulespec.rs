@@ -496,9 +496,13 @@ pub enum RuleSpecError {
     PluralCorpusCitationPaths { path: String },
     #[error("RuleSpec module `{path}`: {message}")]
     InvalidKey { path: String, message: String },
-    /// Lowering failed on a rule that also has unknown keys, which may be why.
+    /// Lowering refused a rule that lacks something it must declare, and the
+    /// rule has unknown keys, which may be why. `error` is the refusal, one of
+    /// the variants that say what a rule must declare. No other error is
+    /// wrapped.
     #[error("{error}\n{keys}")]
     WithUnknownKeys {
+        #[source]
         error: Box<RuleSpecError>,
         keys: RuleSpecDiagnosticReport,
     },
@@ -3297,23 +3301,34 @@ impl RulesDocument {
             .map_err(|error| self.with_unknown_keys(error))
     }
 
-    /// Add the unknown keys of the rule that `error` names in backticks. A
-    /// misspelled key is often why a rule does not lower. It is not the reason
-    /// for an unsupported kind, whose own keys are all unknown here.
+    /// List the unknown keys of a rule that lowering refused because it lacks
+    /// something it must declare: a key that is misspelled, or written outside
+    /// its block, is often what the rule lacks. Every other error comes back
+    /// unchanged, so a caller can still match its variant.
     fn with_unknown_keys(&self, error: RuleSpecError) -> RuleSpecError {
-        if self.key_diagnostics.is_empty()
-            || matches!(
-                error,
-                RuleSpecError::StrictDiagnostics(_) | RuleSpecError::UnsupportedRuleKind { .. }
-            )
-        {
-            return error;
-        }
-        let text = error.to_string();
+        let name = match &error {
+            RuleSpecError::MissingRuleKind { name }
+            | RuleSpecError::MissingFormula { name }
+            | RuleSpecError::MissingEffectiveFrom { name }
+            | RuleSpecError::MissingIndexedBy { name }
+            | RuleSpecError::MissingDataRelationArity { name }
+            | RuleSpecError::MissingDerivedRelation { name }
+            | RuleSpecError::MissingDerivedRelationArity { name }
+            | RuleSpecError::MissingDerivedRelationSource { name }
+            | RuleSpecError::RelationPathRequiresBinaryDeclaration { name }
+            | RuleSpecError::InvalidDerivedRelationFormulaVersions { name }
+            | RuleSpecError::MissingSourceRelation { name }
+            | RuleSpecError::MissingSourceRelationType { name }
+            | RuleSpecError::MissingSourceRelationTarget { name }
+            | RuleSpecError::MissingSourceRelationDelegation { name, .. }
+            | RuleSpecError::MissingAmendmentOperation { name }
+            | RuleSpecError::MissingAmendmentEffective { name } => name,
+            _ => return error,
+        };
         let diagnostics: Vec<_> = self
             .key_diagnostics
             .iter()
-            .filter(|diagnostic| text.contains(&format!("`{}`", diagnostic.rule)))
+            .filter(|diagnostic| diagnostic.rule == *name)
             .cloned()
             .collect();
         if diagnostics.is_empty() {
