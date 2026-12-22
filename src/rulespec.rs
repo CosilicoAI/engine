@@ -1266,7 +1266,7 @@ enum DataRelationArgumentRef {
     Named(NamedArgument),
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct NamedArgument {
     entity: String,
     #[serde(rename = "name", default)]
