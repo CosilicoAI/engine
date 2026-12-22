@@ -433,8 +433,13 @@ open end; a row without its `lower` or `upper` key is refused.
 Neither addition raises the format version. An engine without interval
 tables refuses every artifact that has one: the interface refuses the unknown
 key `interval_tables`, whether or not a formula reads the table, and a
-formula that does has the unknown expression kind `interval_table`. An
-artifact without one is byte for byte what it was.
+formula that does has the unknown expression kind `interval_table`.
+
+A program without an interval table has neither key, and no explanation or
+response of one has a field about tables. One engine build writes the rest of
+its artifact as if the kind did not exist. The artifact records the build in
+`engine_build`, so two builds differ there, and this addition makes them
+differ nowhere else.
 
 ### Relations
 

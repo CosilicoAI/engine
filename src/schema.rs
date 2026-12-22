@@ -611,6 +611,55 @@ pub fn dtype_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Sch
     })
 }
 
+/// The spellings [`dtype_schema`] lists for a type that an interval table's
+/// bounds may have ([`crate::interval_table`]).
+#[cfg(feature = "schema")]
+pub fn table_boundary_dtype_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "string",
+        "enum": [
+            "integer", "Integer",
+            "decimal", "Decimal", "Money", "money", "Rate", "rate"
+        ]
+    })
+}
+
+/// The spellings [`dtype_schema`] lists for a type that an interval table's
+/// column may have: any but a judgment.
+#[cfg(feature = "schema")]
+pub fn table_column_dtype_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "string",
+        "enum": [
+            "bool", "Bool", "Boolean", "boolean",
+            "integer", "Integer",
+            "decimal", "Decimal", "Money", "money", "Rate", "rate",
+            "text", "Text",
+            "date", "Date"
+        ]
+    })
+}
+
+/// [`table_boundary_dtype_schema`] in `program.interface`, which the loader
+/// compares as written, so it holds no alias.
+#[cfg(feature = "schema")]
+pub fn interface_boundary_dtype_schema(
+    _generator: &mut schemars::SchemaGenerator,
+) -> schemars::Schema {
+    schemars::json_schema!({ "type": "string", "enum": ["integer", "decimal"] })
+}
+
+/// [`table_column_dtype_schema`] in `program.interface`, with no alias.
+#[cfg(feature = "schema")]
+pub fn interface_column_dtype_schema(
+    _generator: &mut schemars::SchemaGenerator,
+) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "string",
+        "enum": ["bool", "integer", "decimal", "text", "date"]
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Shared hand-written fragments.
 // ---------------------------------------------------------------------------
@@ -1114,8 +1163,10 @@ fn rule_definition_schema() -> Value {
 }
 
 /// The rest of a `rules[]` entry of `kind: interval_table`, read by
-/// [`crate::interval_table`], which refuses an unknown key at every level.
-/// What the rows must satisfy together is checked at lowering.
+/// [`crate::interval_table`], which refuses an unknown key in the rule, in
+/// `rows`, in a column, in a version and in a row. What `sources`,
+/// `verification` and `metadata` hold is left as open as for every other
+/// kind. What the rows must satisfy together is checked at lowering.
 fn interval_table_rule_schema() -> Value {
     let boundary_dtypes = [
         "Money", "money", "Rate", "rate", "Decimal", "decimal", "float", "Integer", "integer",
@@ -1217,6 +1268,9 @@ fn interval_table_rule_schema() -> Value {
             },
             "columns": {
                 "type": ["object", "null"],
+                "propertyNames": {
+                    "not": { "enum": crate::interval_table::RESERVED_COLUMNS }
+                },
                 "additionalProperties": {
                     "type": "object",
                     "additionalProperties": false,

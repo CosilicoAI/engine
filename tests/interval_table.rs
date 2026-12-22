@@ -10,14 +10,18 @@ use std::collections::HashMap;
 use axiom_rules_engine::api::{
     CompiledExecutionRequest, ExecutionMode, execute_compiled_request, execute_request,
 };
-use axiom_rules_engine::compile::{ARTIFACT_FORMAT_VERSION, CompiledProgramArtifact};
+use axiom_rules_engine::compile::{ARTIFACT_FORMAT_VERSION, CompileError, CompiledProgramArtifact};
 use axiom_rules_engine::dense::{
     CalculationLifetimePlan, DenseBatchSpec, DenseColumn, DenseCompiledProgram, DenseOutputValue,
     DenseRelationBatchSpec, DenseRelationKey,
 };
 use axiom_rules_engine::engine::Engine;
-use axiom_rules_engine::interval_table::{IntervalTableOverride, overrides_from_json};
+use axiom_rules_engine::interface::{InterfaceEntity, InterfaceInput, InterfaceRelation};
+use axiom_rules_engine::interval_table::{
+    IntervalTableOverride, apply_overrides, overrides_from_json,
+};
 use axiom_rules_engine::rulespec::CanonicalRuleSpecRoots;
+use axiom_rules_engine::spec::ProgramSpec;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use support::{compile, date, decimal, evaluate, refusal, request, rule, year};
@@ -546,6 +550,23 @@ fn marginal_needs_a_floor_and_rows_that_touch() {
         "interval_table_marginal_gap",
         &format!("{VERSION}, rows 1 and 2"),
     );
+    // Rows that meet at 10 but both leave it out: what is above 10 has a
+    // rate, and 10 itself has none.
+    let missed = [
+        "key: 1, lower: 0, upper: 10, values: { rate: 0.1 }",
+        "key: 2, lower: 10, lower_inclusive: false, upper: 20, upper_inclusive: true, values: { rate: 0.2 }",
+    ];
+    let missed = table("bands", "Decimal", "    allow_gaps: true\n", &missed);
+    assert_refused(
+        &module(&[missed.clone(), tax.clone()]),
+        "interval_table_marginal_gap",
+        &format!("{VERSION}, rows 1 and 2"),
+    );
+    // Its other operations still work.
+    compile(&module(&[
+        missed,
+        rule("rate", "Rate", r#"bands.value(x, "rate")"#),
+    ]));
     // Whole-number rows 1-10 and 11-20 hold every whole number, but nothing
     // says what the unit between 10 and 11 is taxed at.
     let closed = "upper_inclusive: true, values: { rate: 0.1 }";
@@ -678,6 +699,80 @@ fn a_float_that_is_not_a_number_is_in_no_row() {
     assert_eq!(run(f64::INFINITY), Ok(()));
     let error = run(f64::NAN).expect_err("NaN is in no row");
     assert!(error.contains("no row that covers NaN"), "{error}");
+}
+
+/// 2^53 and the whole number after it are one `f64`. That mode would read
+/// 2^53 in row 3, which starts one above it, so it does not read the version
+/// at all, whatever the value is.
+#[test]
+fn a_version_whose_bounds_merge_as_floats_is_not_read_as_floats() {
+    let rows = [
+        "key: 1, lower: 0, upper: 9007199254740992, values: { rate: 0.1 }",
+        "key: 2, lower: 9007199254740992, upper: 9007199254740993, values: { rate: 0.2 }",
+        "key: 3, lower: 9007199254740993, upper: null, values: { rate: 0.3 }",
+    ];
+    let later = "      - effective_from: 2027-01-01\n        values:\n          - { key: 9, lower: 0, upper: null, values: { rate: 0.5 } }\n";
+    let artifact = compile(&module(&[
+        bands(&rows) + later,
+        rule("rate", "Rate", r#"bands.value(x, "rate")"#),
+        rule("double", "Money", "x * 2"),
+    ]));
+    let dense = DenseCompiledProgram::from_artifact(&artifact, Some("Person")).expect("dense");
+    let batch = |x: &str| DenseBatchSpec {
+        row_count: 1,
+        inputs: HashMap::from([("x".to_string(), DenseColumn::Decimal(vec![decimal(x)]))]),
+        relations: HashMap::new(),
+    };
+    let names = |output: &str| vec![output.to_string()];
+    let period = |of: i32| year(of).to_model().expect("a period");
+
+    // Decimals tell the two apart, in every evaluator that has them.
+    for (x, rate) in [
+        ("9007199254740991", "0.1"),
+        ("9007199254740992", "0.2"),
+        ("9007199254740993", "0.3"),
+    ] {
+        let exact = dense
+            .execute(&period(2026), batch(x), &names("rate"))
+            .expect("the decimal mode answers");
+        match &exact.outputs["rate"] {
+            DenseOutputValue::Scalar(DenseColumn::Decimal(rates)) => {
+                assert_eq!(rates, &[decimal(rate)], "x = {x}");
+            }
+            other => panic!("expected decimals, got {other:?}"),
+        }
+        let explained = execute_request(request(
+            &artifact.program,
+            ExecutionMode::Explain,
+            &year(2026),
+            &["rate"],
+            &[decimal(x)],
+        ))
+        .expect("explain answers");
+        let explained = serde_json::to_value(&explained.results[0].outputs["rate"]).unwrap();
+        assert_eq!(explained["value"]["value"], json!(rate), "x = {x}");
+    }
+
+    for x in ["5", "9007199254740992", "9007199254740993"] {
+        let error = dense
+            .execute_f64(&period(2026), batch(x), &names("rate"))
+            .map(|_| ())
+            .expect_err("the version is refused")
+            .to_string();
+        assert!(
+            error.contains(
+                "interval table `bands` cannot be read as f64 in its version effective from 2020-01-01: its bounds 9007199254740992 and 9007199254740993 are different numbers"
+            ),
+            "{error}"
+        );
+    }
+    // Nothing else in the program is: neither another version of the table
+    // nor a rule that does not read it.
+    for (of, output) in [(2027, "rate"), (2026, "double")] {
+        dense
+            .execute_f64(&period(of), batch("5"), &names(output))
+            .unwrap_or_else(|error| panic!("{output} in {of}: {error}"));
+    }
 }
 
 #[test]
@@ -1358,6 +1453,113 @@ fn an_override_of_a_table_with_versions_says_which() {
     assert_eq!(at(2027), Ok(vec![vec!["decimal 0.6".to_string()]]));
 }
 
+/// A reference that is one table's name and another's public id names
+/// neither, whichever of the two is declared first. A module cannot write
+/// such a pair, but a program built in Rust or an artifact can.
+#[test]
+fn one_reference_never_names_two_tables() {
+    const ID: &str = "zz:policies/a#bands";
+    let artifact = compile(&module(&[
+        bands(&FOUR),
+        table("other", "Decimal", "", &SEVEN),
+        rule("rate", "Rate", r#"bands.value(x, "rate")"#),
+    ]));
+    let change = reform(&format!(
+        r#"[{{"kind": "set_value", "table": "{ID}", "key": 1, "column": "rate",
+             "value": {{"kind": "decimal", "value": "0.9"}}}}]"#
+    ));
+    let ambiguous = |message: String| {
+        assert!(
+            message.contains("[interval_table_ambiguous_reference] interval table `"),
+            "{message}"
+        );
+    };
+    let mut program = artifact.program.clone();
+    for table in &mut program.interval_tables {
+        if table.name == "bands" {
+            table.id = Some(ID.to_string());
+        }
+    }
+    apply_overrides(&mut program.clone(), &change).expect("the id names one table");
+    CompiledProgramArtifact::compile(program.clone()).expect("each reference names one table");
+    for table in &mut program.interval_tables {
+        if table.name == "other" {
+            table.name = ID.to_string();
+        }
+    }
+    for _ in 0..2 {
+        program.interval_tables.reverse();
+        ambiguous(
+            CompiledProgramArtifact::compile(program.clone())
+                .expect_err("compilation refuses it")
+                .to_string(),
+        );
+        let mut written = serde_json::to_value(&artifact).unwrap();
+        written["program"]["interval_tables"] =
+            serde_json::to_value(&program.interval_tables).unwrap();
+        ambiguous(
+            CompiledProgramArtifact::from_json_str(&written.to_string())
+                .expect_err("the loader refuses it")
+                .to_string(),
+        );
+        ambiguous(
+            execute_request(request(
+                &program,
+                ExecutionMode::Explain,
+                &year(2026),
+                &["rate"],
+                &[Decimal::ONE],
+            ))
+            .expect_err("a request refuses it")
+            .to_string(),
+        );
+        ambiguous(
+            apply_overrides(&mut program.clone(), &change)
+                .expect_err("an override of it is refused")
+                .to_string(),
+        );
+    }
+}
+
+/// A caller that keeps its program after a refusal keeps the one it had.
+#[test]
+fn a_refused_override_leaves_the_program_as_it_was() {
+    let mut program = schedule().program;
+    let written = |program: &ProgramSpec| serde_json::to_value(program).unwrap();
+    let before = written(&program);
+    let good = r#"{"kind": "set_value", "table": "bands", "key": 1, "column": "rate",
+                   "value": {"kind": "decimal", "value": "0.15"}}"#;
+    let cases = [
+        // Every row exists, and two of them now overlap.
+        (
+            "interval_table_overlapping_rows",
+            format!(
+                r#"[{good}, {{"kind": "set_bound", "table": "bands", "key": 1, "end": "upper", "value": "14"}}]"#
+            ),
+        ),
+        // A good table that a formula of this program cannot read.
+        (
+            "interval_table_open_row_read",
+            r#"[{"kind": "replace_table", "table": "bands", "versions": [{"effective_from": "2020-01-01", "values": [
+                {"key": 1, "lower": null, "upper": null, "values": {"rate": {"kind": "decimal", "value": "0.1"}}}]}]}]"#
+                .to_string(),
+        ),
+        (
+            "interval_table_unknown_row",
+            format!(r#"[{good}, {}]"#, good.replace(r#""key": 1"#, r#""key": 5"#)),
+        ),
+    ];
+    for (code, changes) in cases {
+        let message = apply_overrides(&mut program, &reform(&changes))
+            .expect_err("the result is refused")
+            .to_string();
+        assert!(message.contains(&format!("[{code}]")), "{message}");
+        assert_eq!(written(&program), before, "{code}");
+    }
+    apply_overrides(&mut program, &reform(&format!("[{good}]"))).expect("a good table");
+    assert_ne!(written(&program), before);
+}
+
 // ---------------------------------------------------------------------------
 // Trace, artifact and modules
 // ---------------------------------------------------------------------------
@@ -1450,96 +1652,246 @@ fn the_artifact_carries_and_lists_the_table_and_reads_back() {
         .expect_err("the interface lists every table")
         .to_string();
     assert!(message.contains("program.interface"), "{message}");
-
-    // A program with no table says nothing about tables.
-    let without = compile(&module(&[rule("double", "Money", "x * 2")]));
-    assert!(
-        !serde_json::to_string(&without)
-            .unwrap()
-            .contains("interval_table")
-    );
 }
+
+/// The provenance checks read these keys as citations wherever they stand,
+/// so no column can have one, and the refusal says that and not that a
+/// citation is malformed.
+#[test]
+fn a_column_cannot_have_a_provenance_keys_name() {
+    let good = module(&[bands(&FOUR)]);
+    let artifact = compile(&good);
+    let written = serde_json::to_string(&artifact).unwrap();
+    for name in [
+        "corpus_citation_path",
+        "corpus_citation_paths",
+        "source_sha256",
+        "source_verification",
+    ] {
+        let refused = |message: String| {
+            assert!(
+                message.contains(&format!(
+                    "[interval_table_reserved_column] interval table `bands`: a column cannot be named `{name}`, because that key is checked as a citation of the law"
+                )),
+                "{message}"
+            );
+        };
+        refused(refusal(&good.replace("rate:", &format!("{name}:"))));
+        refused(
+            CompiledProgramArtifact::from_json_str(
+                &written.replace(r#""rate""#, &format!("{name:?}")),
+            )
+            .expect_err("the loader refuses it")
+            .to_string(),
+        );
+        let mut program = artifact.program.clone();
+        let table = &mut program.interval_tables[0];
+        let column = table.columns.remove("rate").expect("the column");
+        table.columns.insert(name.to_string(), column);
+        for row in &mut table.versions[0].values {
+            let cell = row.values.remove("rate").expect("its cell");
+            row.values.insert(name.to_string(), cell);
+        }
+        refused(
+            CompiledProgramArtifact::compile(program)
+                .expect_err("compilation refuses it")
+                .to_string(),
+        );
+    }
+    compile(&good.replace("rate:", "citation:"));
+}
+
+/// One engine build writes a program without a table as if there were no
+/// tables: no artifact, explanation or response has a field for them.
+#[test]
+fn a_program_without_a_table_says_nothing_about_tables() {
+    let double = rule("double", "Money", "x * 2");
+    let without = compile(&module(std::slice::from_ref(&double)));
+    let with = compile(&module(&[bands(&FOUR), double]));
+    let answers = |artifact: &CompiledProgramArtifact| {
+        [ExecutionMode::Explain, ExecutionMode::Fast].map(|mode| {
+            let response = execute_request(request(
+                &artifact.program,
+                mode,
+                &year(2026),
+                &["double"],
+                &[decimal("5")],
+            ))
+            .expect("answers");
+            serde_json::to_string(&response).unwrap()
+        })
+    };
+    let written = serde_json::to_string(&without).unwrap();
+    let responses = answers(&without);
+    assert!(responses[0].contains(r#""trace""#), "{}", responses[0]);
+    for text in responses.iter().chain([&written]) {
+        assert!(!text.contains("interval_table"), "{text}");
+    }
+    // A table nothing reads adds its two lists to the artifact, changes the
+    // record of the source, and leaves the rest and every answer alone.
+    assert_eq!(responses, answers(&with));
+    let mut with = serde_json::to_value(&with).unwrap();
+    let mut without: Value = serde_json::from_str(&written).unwrap();
+    for at in ["/program", "/program/interface"] {
+        let object = with.pointer_mut(at).and_then(Value::as_object_mut);
+        let tables = object.expect("an object").remove("interval_tables");
+        assert_eq!(tables.expect("a list")[0]["name"], json!("bands"));
+    }
+    for artifact in [&mut with, &mut without] {
+        let artifact = artifact.as_object_mut().expect("an object");
+        artifact.remove("source_closure").expect("its source");
+    }
+    assert_eq!(with, without);
+}
+
+/// What `program.interface` held before there were interval tables.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EarlierInterface {
+    entities: Vec<InterfaceEntity>,
+    inputs: Vec<InterfaceInput>,
+    relations: Vec<InterfaceRelation>,
+}
+
+/// An engine that does not know tables refuses a program that has one,
+/// because its interface has no such key, and reads every other program's.
+#[test]
+fn an_interface_without_the_field_refuses_an_artifact_with_a_table() {
+    let interface = |artifact: &CompiledProgramArtifact| {
+        serde_json::to_value(artifact).unwrap()["program"]["interface"].clone()
+    };
+    let without = compile(&module(&[rule("double", "Money", "x * 2")]));
+    let earlier: EarlierInterface = serde_json::from_value(interface(&without)).expect("it reads");
+    assert_eq!(
+        (
+            earlier.entities.len(),
+            earlier.inputs.len(),
+            earlier.relations.len()
+        ),
+        (1, 1, 0)
+    );
+    let error = serde_json::from_value::<EarlierInterface>(interface(&schedule()))
+        .map(|_| ())
+        .expect_err("it has a table")
+        .to_string();
+    assert!(error.contains("unknown field `interval_tables`"), "{error}");
+}
+
+/// Compile the last of these files of the made-up country `zz`.
+fn compile_last(
+    label: &str,
+    files: &[(&str, String)],
+) -> Result<CompiledProgramArtifact, CompileError> {
+    let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "axiom-rules-engine-interval-table-{label}-{}",
+        std::process::id()
+    ));
+    let country = root.join("rulespec-zz");
+    for (path, text) in files {
+        let path = country.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+    }
+    let roots = CanonicalRuleSpecRoots::new([&country]).expect("a canonical root");
+    let last = country.join(files.last().expect("a file").0);
+    let compiled = CompiledProgramArtifact::from_rulespec_file(&last, &roots);
+    std::fs::remove_dir_all(&root).unwrap();
+    compiled
+}
+
+const NATIONAL: &str = "zz/policies/national/bands.yaml";
+
+/// The national table with these rows, which a state may set.
+fn national(rows: &[&str]) -> String {
+    module(&[
+        bands(rows),
+        "  - name: bands_delegation\n    kind: source_relation\n    source_relation:\n      type: delegates\n      target: zz:policies/national/bands#bands\n      authority: federal\n".to_string(),
+    ])
+}
+
+/// A state module whose own table, with these rows, takes the place of the
+/// national one that its `rate` reads.
+fn setter(rows: &[&str]) -> String {
+    let inclusive = "    rows: { lower_inclusive: false, upper_inclusive: true }\n";
+    format!(
+        "format: rulespec/v1\nimports:\n  - zz:policies/national/bands\nrules:\n{}{}{}",
+        table("state_bands", "Decimal", inclusive, rows),
+        "  - name: state_sets_bands\n    kind: source_relation\n    source_relation:\n      type: sets\n      target: zz:policies/national/bands#bands\n      authority: state\n      value: zz-aa:policies/state/own#state_bands\n      basis:\n        delegation: zz:policies/national/bands#bands_delegation\n",
+        rule("rate", "Rate", r#"bands.value(x, "rate")"#)
+    )
+}
+
+const STATE: [&str; 2] = [
+    "key: 1, lower: 0, upper: 30, values: { rate: 0.01 }",
+    "key: 2, lower: 30, upper: null, values: { rate: 0.02 }",
+];
 
 /// A table declared in one module is read by another, under its public id,
 /// and a `sets` relation puts a state's table in a federal table's place.
 #[test]
 fn a_table_crosses_modules_and_can_be_set_by_another() {
-    let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
-        "axiom-rules-engine-interval-table-{}",
-        std::process::id()
-    ));
-    let country = root.join("rulespec-zz");
-    let write = |path: &str, text: &str| {
-        let path = country.join(path);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, text).unwrap();
-        path
-    };
-    let delegates = "  - name: bands_delegation\n    kind: source_relation\n    source_relation:\n      type: delegates\n      target: zz:policies/national/bands#bands\n      authority: federal\n";
-    write(
-        "zz/policies/national/bands.yaml",
-        &module(&[bands(&FOUR), delegates.to_string()]),
+    let reader = format!(
+        "format: rulespec/v1\nimports:\n  - zz:policies/national/bands\nrules:\n{}",
+        rule("rate", "Rate", r#"bands.value(x, "rate")"#)
     );
-    let inclusive = "    rows: { lower_inclusive: false, upper_inclusive: true }\n";
-    let state = [
-        "key: 1, lower: 0, upper: 30, values: { rate: 0.01 }",
-        "key: 2, lower: 30, upper: null, values: { rate: 0.02 }",
-    ];
-    let reader = write(
-        "zz-aa/policies/state/tax.yaml",
-        &format!(
-            "format: rulespec/v1\nimports:\n  - zz:policies/national/bands\nrules:\n{}",
-            rule("rate", "Rate", r#"bands.value(x, "rate")"#)
-        ),
-    );
-    let setter = write(
-        "zz-aa/policies/state/own.yaml",
-        &format!(
-            "format: rulespec/v1\nimports:\n  - zz:policies/national/bands\nrules:\n{}{}{}",
-            table("state_bands", "Decimal", inclusive, &state),
-            "  - name: state_sets_bands\n    kind: source_relation\n    source_relation:\n      type: sets\n      target: zz:policies/national/bands#bands\n      authority: state\n      value: zz-aa:policies/state/own#state_bands\n      basis:\n        delegation: zz:policies/national/bands#bands_delegation\n",
-            rule("rate", "Rate", r#"bands.value(x, "rate")"#)
-        ),
-    );
-    let roots = CanonicalRuleSpecRoots::new([&country]).expect("a canonical root");
-    let compile = |path: &std::path::Path| {
-        CompiledProgramArtifact::from_rulespec_file(path, &roots)
-            .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
-    };
-    let (reader, setter) = (compile(&reader), compile(&setter));
-    std::fs::remove_dir_all(&root).unwrap();
+    let reader = compile_last(
+        "reader",
+        &[
+            (NATIONAL, national(&FOUR)),
+            ("zz-aa/policies/state/tax.yaml", reader),
+        ],
+    )
+    .unwrap_or_else(|error| panic!("the reader compiles: {error}"));
+    let setter = compile_last(
+        "setter",
+        &[
+            (NATIONAL, national(&FOUR)),
+            ("zz-aa/policies/state/own.yaml", setter(&STATE)),
+        ],
+    )
+    .unwrap_or_else(|error| panic!("the setter compiles: {error}"));
     assert_eq!(
         reader.program.interval_tables[0].id.as_deref(),
         Some("zz:policies/national/bands#bands")
     );
-    let rates = |artifact: &CompiledProgramArtifact, xs: &[&str]| {
-        let output = "zz-aa:policies/state/";
-        let name = artifact.program.derived[0].id.clone().unwrap();
-        assert!(name.starts_with(output), "{name}");
-        let xs: Vec<Decimal> = xs.iter().map(|x| decimal(x)).collect();
-        // Requests name a slot by its public id.
-        let model = artifact.program.to_program().unwrap();
-        let table = &model.interval_tables["bands"];
-        let (_, version) = table.version_at(date("2026-01-01")).unwrap();
-        xs.iter()
-            .map(|x| {
-                version
-                    .rows
-                    .iter()
-                    .find(|row| {
-                        row.lower
-                            .is_none_or(|l| *x > l || (row.lower_inclusive && *x == l))
-                            && row
-                                .upper
-                                .is_none_or(|u| *x < u || (row.upper_inclusive && *x == u))
-                    })
-                    .map(|row| row.key)
-            })
-            .collect::<Vec<_>>()
+    // Run the formula, in both modes. A request names a rule and an input by
+    // their public ids.
+    let rate = |artifact: &CompiledProgramArtifact, module: &str, x: &str| {
+        let output = format!("zz-aa:policies/state/{module}#rate");
+        let [explain, fast] = [ExecutionMode::Explain, ExecutionMode::Fast].map(|mode| {
+            let mut asked = request(
+                &artifact.program,
+                mode,
+                &year(2026),
+                &[output.as_str()],
+                &[decimal(x)],
+            );
+            for input in &mut asked.dataset.inputs {
+                input.name = format!("zz-aa:policies/state/{module}#input.x");
+            }
+            execute_request(asked)
+                .map(|response| {
+                    let answer = serde_json::to_value(&response.results[0].outputs).unwrap();
+                    answer[&output]["value"]["value"].clone()
+                })
+                .map_err(|error| error.to_string())
+        });
+        assert_eq!(explain, fast, "{module}, explain and fast, x = {x}");
+        explain
     };
-    assert_eq!(rates(&reader, &["0", "30"]), [Some(1), Some(3)]);
-    // The state's rows keep the state's inclusivity: 0 is out, 30 is in row 1.
-    assert_eq!(rates(&setter, &["0", "30", "31"]), [None, Some(1), Some(2)]);
+    for (x, expected) in [("0", "0.1"), ("30", "0.3"), ("40", "0.4")] {
+        assert_eq!(rate(&reader, "tax", x), Ok(json!(expected)), "x = {x}");
+    }
+    // The state's rows keep the state's inclusivity: 30 is in row 1 and 0 in
+    // none.
+    for (x, expected) in [("0.01", "0.01"), ("30", "0.01"), ("30.01", "0.02")] {
+        assert_eq!(rate(&setter, "own", x), Ok(json!(expected)), "x = {x}");
+    }
+    let message = rate(&setter, "own", "0").expect_err("0 is in no row");
+    assert!(
+        message.contains("interval table `bands` has no row that covers 0"),
+        "{message}"
+    );
 
     // An override finds the table by its public id too.
     let by_id = reader
@@ -1548,11 +1900,42 @@ fn a_table_crosses_modules_and_can_be_set_by_another() {
                  "column": "rate", "value": {"kind": "decimal", "value": "0.9"}}]"#,
         ))
         .expect("the public id names it");
-    let spec = serde_json::to_value(&by_id.program.interval_tables[0]).unwrap();
-    assert_eq!(
-        spec["versions"][0]["values"][0]["values"]["rate"]["value"],
-        json!("0.9")
-    );
+    assert_eq!(rate(&by_id, "tax", "0"), Ok(json!("0.9")));
+}
+
+/// A `sets` replaces the rows of the national table, which must not hide
+/// that those rows were wrong.
+#[test]
+fn a_table_is_checked_as_declared_before_sets_replaces_it() {
+    let overlapping = [
+        "key: 1, lower: 0, upper: 20, values: { rate: 0.1 }",
+        "key: 2, lower: 10, upper: null, values: { rate: 0.2 }",
+    ];
+    let own = "zz-aa/policies/state/own.yaml";
+    for (label, rows, state, module) in [
+        (
+            "bad-national",
+            &overlapping[..],
+            &STATE[..],
+            "zz:policies/national/bands",
+        ),
+        (
+            "bad-state",
+            &FOUR[..],
+            &overlapping[..],
+            "zz-aa:policies/state/own",
+        ),
+    ] {
+        let message = compile_last(label, &[(NATIONAL, national(rows)), (own, setter(state))])
+            .map(|_| ())
+            .expect_err("two rows overlap")
+            .to_string();
+        assert!(
+            message.contains("[interval_table_overlapping_rows]")
+                && message.contains(&format!("RuleSpec module `{module}`")),
+            "{message}"
+        );
+    }
 }
 
 /// A `Program` built in Rust skips the compile-time checks, so an evaluator

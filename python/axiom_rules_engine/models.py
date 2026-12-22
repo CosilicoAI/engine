@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import re
 from datetime import date
 from typing import Annotated, Any, Literal
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     SerializerFunctionWrapHandler,
+    StrictBool,
     field_validator,
     model_serializer,
 )
@@ -17,6 +21,122 @@ ExecutionMode = Literal["explain", "fast"]
 RelationBinding = Literal["strict", "lenient"]
 
 
+class _Exact(BaseModel):
+    """Format-3 identity and interface objects, interval tables and their
+    overrides have exactly their keys: an unknown key is refused, and so is a
+    missing one that has no default, a nullable one included."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ScalarValue(BaseModel):
+    kind: Literal["bool", "integer", "decimal", "text", "date"]
+    value: bool | int | str
+
+
+def _version_date(value: Any) -> Any:
+    # Pydantic would read a number as a timestamp and name a version nobody
+    # wrote.
+    if type(value) is date:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        return value
+    raise ValueError("a version's date is a date or its text, YYYY-MM-DD")
+
+
+def _unreserved_column(name: str) -> str:
+    if name in _RESERVED_COLUMNS:
+        raise ValueError(
+            f"a column cannot be named {name!r}, because that key is checked as "
+            "a citation of the law wherever it stands; rename the column"
+        )
+    return name
+
+
+# The engine's list, in src/interval_table.rs.
+_RESERVED_COLUMNS = frozenset(
+    {
+        "corpus_citation_path",
+        "corpus_citation_paths",
+        "source_sha256",
+        "source_verification",
+    }
+)
+# A row and a version are found by these, so a value of another type is
+# refused rather than converted into the name of one.
+RowKey = Annotated[int, Field(strict=True, ge=-(2**63), le=2**63 - 1)]
+VersionDate = Annotated[date, BeforeValidator(_version_date)]
+ColumnName = Annotated[str, AfterValidator(_unreserved_column)]
+
+
+class IntervalRow(_Exact):
+    """One row of an interval table. Both bounds are always given, ``None``
+    for an open end; an inclusivity left out takes the table's default."""
+
+    key: RowKey
+    lower: str | None
+    upper: str | None
+    lower_inclusive: StrictBool | None = None
+    upper_inclusive: StrictBool | None = None
+    values: dict[str, ScalarValue] = Field(default_factory=dict)
+
+    @model_serializer(mode="wrap")
+    def _write_both_bounds(self, handler: SerializerFunctionWrapHandler):
+        # A request is written without its ``None`` values, and the engine
+        # refuses a row that does not say what its bounds are.
+        return {**handler(self), "lower": self.lower, "upper": self.upper}
+
+
+class IntervalTableVersion(_Exact):
+    effective_from: VersionDate
+    effective_to: VersionDate | None = None
+    values: list[IntervalRow] = Field(min_length=1)
+
+
+class IntervalColumn(_Exact):
+    # The engine writes the lower-case name of each type and also reads the
+    # others.
+    dtype: Literal[
+        "bool", "Bool", "Boolean", "boolean",
+        "integer", "Integer",
+        "decimal", "Decimal", "Money", "money", "Rate", "rate",
+        "text", "Text",
+        "date", "Date",
+    ]
+    unit: str | None = None
+
+
+class IntervalRowDefaults(_Exact):
+    lower_inclusive: StrictBool = True
+    upper_inclusive: StrictBool = False
+
+
+class IntervalTable(_Exact):
+    """One of a program's ``interval_tables``. This checks its shape; the
+    engine also checks what its rows must satisfy together."""
+
+    id: str | None = None
+    name: str
+    input: str
+    boundary_dtype: Literal[
+        "integer", "Integer",
+        "decimal", "Decimal", "Money", "money", "Rate", "rate",
+    ]
+    rows: IntervalRowDefaults = Field(default_factory=IntervalRowDefaults)
+    allow_gaps: StrictBool = False
+    columns: dict[ColumnName, IntervalColumn] = Field(default_factory=dict)
+    source: str | None = None
+    source_url: str | None = None
+    corpus_citation_path: str | None = None
+    versions: list[IntervalTableVersion] = Field(min_length=1)
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_provenance(self, handler: SerializerFunctionWrapHandler):
+        # The engine leaves out what a table does not have, and refuses an
+        # artifact with a null `corpus_citation_path`.
+        return {key: value for key, value in handler(self).items() if value is not None}
+
+
 class Program(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -24,6 +144,16 @@ class Program(BaseModel):
     relations: list[dict[str, Any]] = Field(default_factory=list)
     parameters: list[dict[str, Any]] = Field(default_factory=list)
     derived: list[dict[str, Any]] = Field(default_factory=list)
+    interval_tables: list[IntervalTable] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_interval_tables(self, handler: SerializerFunctionWrapHandler):
+        # The engine writes the key only for a program that has a table, and
+        # refuses it in a format-2 artifact.
+        data = handler(self)
+        if not self.interval_tables:
+            data.pop("interval_tables", None)
+        return data
 
 
 class Interval(BaseModel):
@@ -36,11 +166,6 @@ class Period(BaseModel):
     start: date
     end: date
     name: str | None = None
-
-
-class ScalarValue(BaseModel):
-    kind: Literal["bool", "integer", "decimal", "text", "date"]
-    value: bool | int | str
 
 
 class InputRecord(BaseModel):
@@ -101,14 +226,6 @@ class CompiledProgramMetadata(BaseModel):
     evaluation_order: list[str]
     fast_path: FastPathMetadata
     input_catalog: list[CompiledInputCatalogEntry]
-
-
-class _Exact(BaseModel):
-    """Format-3 identity and interface objects have exactly their keys: an
-    unknown key is refused, and so is a missing one, a nullable one
-    included."""
-
-    model_config = ConfigDict(extra="forbid")
 
 
 class EngineBuild(_Exact):
@@ -236,7 +353,7 @@ class InterfaceIntervalTable(_Exact):
     name: str
     id: str | None
     boundary_dtype: Literal["integer", "decimal"]
-    columns: dict[str, InterfaceIntervalColumn]
+    columns: dict[ColumnName, InterfaceIntervalColumn]
 
 
 class ProgramInterface(_Exact):
@@ -335,41 +452,17 @@ class LegacyCompiledProgramV2(BaseModel):
     metadata: LegacyCompiledProgramMetadataV2
 
 
-class IntervalRow(_Exact):
-    """One row of an interval table. Both bounds are always given, ``None``
-    for an open end; an inclusivity left out takes the table's default."""
-
-    key: int
-    lower: str | None
-    upper: str | None
-    lower_inclusive: bool | None = None
-    upper_inclusive: bool | None = None
-    values: dict[str, ScalarValue] = Field(default_factory=dict)
-
-    @model_serializer(mode="wrap")
-    def _write_both_bounds(self, handler: SerializerFunctionWrapHandler):
-        # A request is written without its ``None`` values, and the engine
-        # refuses a row that does not say what its bounds are.
-        return {**handler(self), "lower": self.lower, "upper": self.upper}
-
-
-class IntervalTableVersion(_Exact):
-    effective_from: date
-    effective_to: date | None = None
-    values: list[IntervalRow]
-
-
 class SetIntervalBound(_Exact):
     """Give one end of one row a bound, as decimal text. ``effective_from``
     names the version and may be left out when the table has one."""
 
     kind: Literal["set_bound"] = "set_bound"
     table: str
-    effective_from: date | None = None
-    key: int
+    effective_from: VersionDate | None = None
+    key: RowKey
     end: Literal["lower", "upper"]
     value: str
-    inclusive: bool | None = None
+    inclusive: StrictBool | None = None
 
 
 class SetIntervalValue(_Exact):
@@ -377,8 +470,8 @@ class SetIntervalValue(_Exact):
 
     kind: Literal["set_value"] = "set_value"
     table: str
-    effective_from: date | None = None
-    key: int
+    effective_from: VersionDate | None = None
+    key: RowKey
     column: str
     value: ScalarValue
 
@@ -388,7 +481,7 @@ class ReplaceIntervalTable(_Exact):
 
     kind: Literal["replace_table"] = "replace_table"
     table: str
-    versions: list[IntervalTableVersion]
+    versions: list[IntervalTableVersion] = Field(min_length=1)
 
 
 IntervalTableOverride = Annotated[

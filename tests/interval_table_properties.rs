@@ -114,11 +114,12 @@ impl Table {
         self.rows[self.rows.len() - 1].upper.is_none()
     }
 
-    /// Whether each row starts where the one below it ends.
+    /// Whether each row starts where the one below it ends, and one of the two
+    /// holds that bound.
     fn touching(&self) -> bool {
-        self.rows
-            .windows(2)
-            .all(|pair| pair[0].upper == pair[1].lower)
+        self.rows.windows(2).all(|pair| {
+            pair[0].upper == pair[1].lower && (pair[0].upper_inclusive || pair[1].lower_inclusive)
+        })
     }
 
     /// The operations every row of this table allows, by output name.

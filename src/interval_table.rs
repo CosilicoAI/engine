@@ -13,6 +13,7 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
 
@@ -26,7 +27,7 @@ use crate::engine::EvalError;
 use crate::formula::dtype_named;
 use crate::model::{DType, ScalarValue};
 use crate::rulespec::{RuleDefinition, RuleVersion};
-use crate::spec::{DTypeSpec, ProgramSpec, ScalarValueSpec, bounded_for_error};
+use crate::spec::{DTypeSpec, ProgramSpec, ScalarValueSpec, SpecError, bounded_for_error};
 
 // ---------------------------------------------------------------------------
 // Compiled form
@@ -45,6 +46,10 @@ pub struct IntervalTableSpec {
     /// value it looks up.
     pub input: String,
     /// `integer` or `decimal`.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema::table_boundary_dtype_schema")
+    )]
     pub boundary_dtype: DTypeSpec,
     /// Which ends a row includes when it does not say so itself.
     #[serde(default)]
@@ -54,6 +59,7 @@ pub struct IntervalTableSpec {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_gaps: bool,
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(transform = reserve_column_names))]
     pub columns: BTreeMap<String, IntervalColumnSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
@@ -61,6 +67,7 @@ pub struct IntervalTableSpec {
     pub source_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corpus_citation_path: Option<String>,
+    #[cfg_attr(feature = "schema", schemars(length(min = 1)))]
     pub versions: Vec<IntervalTableVersionSpec>,
 }
 
@@ -87,6 +94,10 @@ impl Default for IntervalRowDefaults {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct IntervalColumnSpec {
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema::table_column_dtype_schema")
+    )]
     pub dtype: DTypeSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
@@ -100,6 +111,7 @@ pub struct IntervalTableVersionSpec {
     pub effective_from: NaiveDate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_to: Option<NaiveDate>,
+    #[cfg_attr(feature = "schema", schemars(length(min = 1)))]
     pub values: Vec<IntervalRowSpec>,
 }
 
@@ -110,6 +122,7 @@ pub struct IntervalTableVersionSpec {
 #[cfg_attr(feature = "schema", schemars(transform = require_bounds))]
 #[serde(deny_unknown_fields)]
 pub struct IntervalRowSpec {
+    #[cfg_attr(feature = "schema", schemars(range(min = i64::MIN, max = i64::MAX)))]
     pub key: i64,
     /// The decimal text of the row's lower bound. `null` leaves it open.
     #[serde(deserialize_with = "crate::interface::required_nullable")]
@@ -139,6 +152,25 @@ fn require_bounds(schema: &mut schemars::Schema) {
             }
         }
     }
+}
+
+/// Names no column can have. The provenance checks read these keys as
+/// citations wherever they stand in a module or an artifact, so a column of
+/// that name would be taken for a malformed one.
+pub(crate) const RESERVED_COLUMNS: [&str; 4] = [
+    "corpus_citation_path",
+    "corpus_citation_paths",
+    "source_sha256",
+    "source_verification",
+];
+
+/// Refuse [`RESERVED_COLUMNS`] in a schema whose keys are column names.
+#[cfg(feature = "schema")]
+pub(crate) fn reserve_column_names(schema: &mut schemars::Schema) {
+    schema.insert(
+        "propertyNames".to_string(),
+        serde_json::json!({ "not": { "enum": RESERVED_COLUMNS } }),
+    );
 }
 
 /// What a formula asks of a table for one value.
@@ -246,6 +278,8 @@ pub enum IntervalTableErrorCode {
     Shape,
     BoundaryDtype,
     ColumnDtype,
+    /// A column has a name the provenance checks reserve.
+    ReservedColumn,
     NoVersions,
     VersionDates,
     NoRows,
@@ -261,13 +295,15 @@ pub enum IntervalTableErrorCode {
     ExtraColumn,
     ValueType,
     DuplicateName,
+    /// One reference names two tables: it is one's name and another's id.
+    AmbiguousReference,
     NameClash,
     UnknownTable,
     UnknownColumn,
     ColumnNotNumeric,
     /// An operation needs a bound that some row leaves open.
     OpenRowRead,
-    /// `marginal` over rows that do not touch.
+    /// `marginal` over rows that leave a value between them out.
     MarginalGap,
     /// A formula reads the table's name as if it were a value.
     NameRead,
@@ -283,6 +319,7 @@ impl IntervalTableErrorCode {
             Self::Shape => "interval_table_shape",
             Self::BoundaryDtype => "interval_table_boundary_dtype",
             Self::ColumnDtype => "interval_table_column_dtype",
+            Self::ReservedColumn => "interval_table_reserved_column",
             Self::NoVersions => "interval_table_no_versions",
             Self::VersionDates => "interval_table_version_dates",
             Self::NoRows => "interval_table_no_rows",
@@ -298,6 +335,7 @@ impl IntervalTableErrorCode {
             Self::ExtraColumn => "interval_table_extra_column",
             Self::ValueType => "interval_table_value_type",
             Self::DuplicateName => "interval_table_duplicate_name",
+            Self::AmbiguousReference => "interval_table_ambiguous_reference",
             Self::NameClash => "interval_table_name_clash",
             Self::UnknownTable => "interval_table_unknown_table",
             Self::UnknownColumn => "interval_table_unknown_column",
@@ -469,6 +507,7 @@ impl IntervalTableSpec {
             ));
         }
         for (column, spec) in &self.columns {
+            check_column_name(name, column)?;
             if matches!(spec.dtype, DTypeSpec::Judgment) {
                 return Err(refuse(
                     Code::ColumnDtype,
@@ -932,9 +971,13 @@ pub(crate) fn name_read(reader: &str, table: &str) -> IntervalTableError {
 }
 
 /// A table's name and public id belong to it alone: a reference that also
-/// named a parameter, a rule or a relation would be ambiguous.
-pub(crate) fn reject_name_collisions(program: &ProgramSpec) -> Result<(), IntervalTableError> {
-    if program.interval_tables.is_empty() {
+/// named a parameter, a rule, a relation or another table would be ambiguous.
+/// `tables` are `program`'s own, or those an override would give it.
+pub(crate) fn reject_name_collisions(
+    program: &ProgramSpec,
+    tables: &[IntervalTableSpec],
+) -> Result<(), IntervalTableError> {
+    if tables.is_empty() {
         return Ok(());
     }
     let mut taken = HashMap::new();
@@ -959,9 +1002,12 @@ pub(crate) fn reject_name_collisions(program: &ProgramSpec) -> Result<(), Interv
             taken.insert(reference.as_str(), kind);
         }
     }
-    let mut ids = HashMap::new();
-    for table in &program.interval_tables {
-        for reference in std::iter::once(&table.name).chain(&table.id) {
+    // The first table each reference names, and whether as its public id.
+    let mut owners = HashMap::new();
+    for (index, table) in tables.iter().enumerate() {
+        let references =
+            std::iter::once((&table.name, false)).chain(table.id.iter().map(|id| (id, true)));
+        for (reference, is_id) in references {
             if let Some(kind) = taken.get(reference.as_str()) {
                 return Err(refuse(
                     Code::NameClash,
@@ -971,20 +1017,95 @@ pub(crate) fn reject_name_collisions(program: &ProgramSpec) -> Result<(), Interv
                     format!("`{}` also names a {kind}", bounded_for_error(reference)),
                 ));
             }
-        }
-        if let Some(id) = &table.id
-            && let Some(other) = ids.insert(id.as_str(), table.name.as_str())
-        {
-            return Err(refuse(
-                Code::DuplicateName,
-                &table.name,
-                None,
-                &[],
-                format!(
-                    "shares the public id `{}` with interval table `{other}`",
-                    bounded_for_error(id)
+            let (owner, other, other_is_id) =
+                *owners
+                    .entry(reference.as_str())
+                    .or_insert((index, table.name.as_str(), is_id));
+            if owner == index {
+                continue;
+            }
+            let shown = bounded_for_error(reference);
+            let (code, problem) = match (other_is_id, is_id) {
+                // `Program::add_interval_table` refuses two of one name.
+                (false, false) => continue,
+                (true, true) => (
+                    Code::DuplicateName,
+                    format!(
+                        "shares the public id `{shown}` with interval table `{}`",
+                        bounded_for_error(other)
+                    ),
                 ),
-            ));
+                (true, false) => (
+                    Code::AmbiguousReference,
+                    format!(
+                        "its name is also the public id of interval table `{}`, so a reference to it could mean either",
+                        bounded_for_error(other)
+                    ),
+                ),
+                (false, true) => (
+                    Code::AmbiguousReference,
+                    format!(
+                        "its public id `{shown}` is also the name of another interval table, so a reference to it could mean either"
+                    ),
+                ),
+            };
+            return Err(refuse(code, &table.name, None, &[], problem));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a column named by one of [`RESERVED_COLUMNS`].
+fn check_column_name(table: &str, column: &str) -> Result<(), IntervalTableError> {
+    if RESERVED_COLUMNS.contains(&column) {
+        return Err(refuse(
+            Code::ReservedColumn,
+            table,
+            None,
+            &[],
+            format!(
+                "a column cannot be named `{column}`, because that key is checked as a citation of the law wherever it stands; rename the column"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// [`check_column_name`] for each table in a module's YAML. It runs before
+/// the module's provenance is checked, which would report the column as a
+/// malformed citation.
+pub(crate) fn check_module_column_names(module: &Value) -> Result<(), IntervalTableError> {
+    let rules = module.get("rules").and_then(Value::as_sequence);
+    for rule in rules.into_iter().flatten() {
+        if rule.get("kind").and_then(Value::as_str) != Some("interval_table") {
+            continue;
+        }
+        let name = rule.get("name").and_then(Value::as_str).unwrap_or_default();
+        let columns = rule.get("columns").and_then(Value::as_mapping);
+        for (column, _) in columns.into_iter().flatten() {
+            if let Some(column) = column.as_str() {
+                check_column_name(name, column)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`check_module_column_names`] for the `program` in an artifact's JSON.
+pub(crate) fn check_artifact_column_names(
+    program: &serde_json::Value,
+) -> Result<(), IntervalTableError> {
+    use serde_json::Value;
+
+    let tables = program.get("interval_tables").and_then(Value::as_array);
+    for table in tables.into_iter().flatten() {
+        let name = table
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let columns = table.get("columns").and_then(Value::as_object);
+        for (column, _) in columns.into_iter().flatten() {
+            check_column_name(name, column)?;
         }
     }
     Ok(())
@@ -1039,14 +1160,18 @@ fn check_bounds_read(
     }
     if matches!(op, IntervalTableOp::Marginal { .. }) {
         for pair in version.rows.windows(2) {
-            if pair[0].upper != pair[1].lower {
+            let (row, next) = (&pair[0], &pair[1]);
+            // One of the two holds the bound they share. Both never do:
+            // `check_neighbours` refuses that whatever the table allows.
+            let touch = row.upper == next.lower && (row.upper_inclusive || next.lower_inclusive);
+            if !touch {
                 return refuse(
                     Code::MarginalGap,
-                    &[pair[0].key, pair[1].key],
+                    &[row.key, next.key],
                     format!(
-                        "{by} with `marginal`, which needs each row to start at the bound where the row before it ends; {} and {} do not, so part of a value would carry no rate",
-                        pair[0].range(),
-                        pair[1].range()
+                        "{by} with `marginal`, which needs each row to start at the bound where the row before it ends and one of the two to include that bound; {} and {} do not, so part of a value would carry no rate",
+                        row.range(),
+                        next.range()
                     ),
                 );
             }
@@ -1172,6 +1297,9 @@ impl IntervalTable {
         }
     }
 
+    /// The version in force at `at`, ready to read. It refuses a version with
+    /// two bounds that `N` cannot tell apart, as `f64` may not: a value at one
+    /// of them would be read in the other's row.
     pub(crate) fn prepare<N: DenseNum>(
         &self,
         op: &IntervalTableOp,
@@ -1185,10 +1313,29 @@ impl IntervalTable {
                 })?;
         // What `marginal` charges on the rows below the next one.
         let mut below = Ok(N::ZERO);
+        // The bound before this one, as written and as an `N`.
+        let mut last: Option<(Decimal, N)> = None;
         let mut rows = Vec::with_capacity(version.rows.len());
         for row in &version.rows {
             let lower = row.lower.as_ref().map(N::from_decimal);
             let upper = row.upper.as_ref().map(N::from_decimal);
+            for (bound, number) in [(row.lower, lower), (row.upper, upper)] {
+                let (Some(bound), Some(number)) = (bound, number) else {
+                    continue;
+                };
+                if let Some((before, before_number)) = last
+                    && before < bound
+                    && before_number.partial_cmp(&number) != Some(Ordering::Less)
+                {
+                    return Err(EvalError::IntervalTableBoundsMerge {
+                        table: self.name.clone(),
+                        version: version.effective_from,
+                        lower: before.normalize().to_string(),
+                        upper: bound.normalize().to_string(),
+                    });
+                }
+                last = Some((bound, number));
+            }
             let answer = match op {
                 IntervalTableOp::Band {} => Ok(Answer::Fixed(TableValue::Integer(row.key))),
                 IntervalTableOp::Value { column } => self.cell(row, column).map(Answer::Fixed),
@@ -1370,6 +1517,7 @@ pub enum IntervalTableOverride {
         /// the table has one version.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effective_from: Option<NaiveDate>,
+        #[cfg_attr(feature = "schema", schemars(range(min = i64::MIN, max = i64::MAX)))]
         key: i64,
         end: IntervalRowEnd,
         /// Decimal text, as in a compiled table.
@@ -1383,6 +1531,7 @@ pub enum IntervalTableOverride {
         table: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effective_from: Option<NaiveDate>,
+        #[cfg_attr(feature = "schema", schemars(range(min = i64::MIN, max = i64::MAX)))]
         key: i64,
         column: String,
         value: ScalarValueSpec,
@@ -1391,6 +1540,7 @@ pub enum IntervalTableOverride {
     /// table's defaults stay, so formulas that read the table still fit.
     ReplaceTable {
         table: String,
+        #[cfg_attr(feature = "schema", schemars(length(min = 1)))]
         versions: Vec<IntervalTableVersionSpec>,
     },
 }
@@ -1409,13 +1559,13 @@ pub fn overrides_from_json(source: &str) -> Result<Vec<IntervalTableOverride>, s
 }
 
 /// Apply `overrides` in order. An override that names a table, version, row
-/// or column the program does not have is an error, and a refusal changes
-/// nothing. The result is checked where every program is, in
-/// `ProgramSpec::to_program`.
+/// or column the program does not have is an error. The tables they give must
+/// then pass every check `ProgramSpec::to_program` makes of tables and of the
+/// formulas that read them. A refusal changes nothing.
 pub fn apply_overrides(
     program: &mut ProgramSpec,
     overrides: &[IntervalTableOverride],
-) -> Result<(), IntervalTableError> {
+) -> Result<(), SpecError> {
     if overrides.is_empty() {
         return Ok(());
     }
@@ -1424,18 +1574,7 @@ pub fn apply_overrides(
         let (IntervalTableOverride::SetBound { table: name, .. }
         | IntervalTableOverride::SetValue { table: name, .. }
         | IntervalTableOverride::ReplaceTable { table: name, .. }) = change;
-        let table = tables
-            .iter_mut()
-            .find(|table| table.id.as_deref() == Some(name) || table.name == *name)
-            .ok_or_else(|| {
-                refuse(
-                    Code::UnknownTable,
-                    name,
-                    None,
-                    &[],
-                    "an override names it, but the program declares no such interval table",
-                )
-            })?;
+        let table = named_table(&mut tables, name)?;
         match change {
             IntervalTableOverride::SetBound {
                 effective_from,
@@ -1471,7 +1610,8 @@ pub fn apply_overrides(
                         format!(
                             "an override names column `{column}`, which the table does not have"
                         ),
-                    ));
+                    )
+                    .into());
                 }
                 table
                     .row_mut(*effective_from, *key)?
@@ -1483,8 +1623,39 @@ pub fn apply_overrides(
             }
         }
     }
+    // The checks walk every formula, so bound how deep that goes first.
+    program.check_expression_depth()?;
+    program.check_interval_tables(&tables)?;
     program.interval_tables = tables;
     Ok(())
+}
+
+/// The one table `reference` names, by its public id or its name. When two
+/// answer to it neither is picked, whichever the program declares first.
+fn named_table<'t>(
+    tables: &'t mut [IntervalTableSpec],
+    reference: &str,
+) -> Result<&'t mut IntervalTableSpec, IntervalTableError> {
+    let mut named = tables
+        .iter_mut()
+        .filter(|table| table.id.as_deref() == Some(reference) || table.name == reference);
+    match (named.next(), named.next()) {
+        (Some(table), None) => Ok(table),
+        (None, _) => Err(refuse(
+            Code::UnknownTable,
+            reference,
+            None,
+            &[],
+            "an override names it, but the program declares no such interval table",
+        )),
+        (Some(_), Some(_)) => Err(refuse(
+            Code::AmbiguousReference,
+            reference,
+            None,
+            &[],
+            "an override names it, but two interval tables have it as their name or public id",
+        )),
+    }
 }
 
 impl IntervalTableSpec {
@@ -1572,8 +1743,10 @@ const RULE_KEYS: [&str; 18] = [
     "verification",
 ];
 
-/// Read a rule of `kind: interval_table`. It refuses a key it does not know,
-/// at every level. The loader adds the id and provenance, and the rows are
+/// Read a rule of `kind: interval_table`. It refuses a key it does not know
+/// in the rule, in `rows`, in a column, in a version and in a row. What
+/// `sources`, `verification` and `metadata` hold is not checked, as for every
+/// other kind. The loader adds the id and provenance, and the rows are
 /// checked in [`IntervalTableSpec::to_model`] with every other program's.
 pub(crate) fn from_rule(rule: &RuleDefinition) -> Result<IntervalTableSpec, IntervalTableError> {
     let name = rule.name.as_str();
@@ -1589,6 +1762,7 @@ pub(crate) fn from_rule(rule: &RuleDefinition) -> Result<IntervalTableSpec, Inte
             .mapping("columns", value)?
             .into_iter()
             .map(|(column, value)| {
+                check_column_name(name, column)?;
                 let place = format!("column `{column}`");
                 let entry = at.mapping(&place, value)?;
                 at.check_keys(&place, entry.keys().copied(), &["dtype", "unit"])?;

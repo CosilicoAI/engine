@@ -98,6 +98,8 @@
       "properties": {
         "key": {
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         },
         "lower": {
@@ -185,6 +187,8 @@
             },
             "key": {
               "format": "int64",
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
               "type": "integer"
             },
             "kind": {
@@ -224,6 +228,8 @@
             },
             "key": {
               "format": "int64",
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
               "type": "integer"
             },
             "kind": {
@@ -261,6 +267,7 @@
               "items": {
                 "$ref": "#/$defs/IntervalTableVersionSpec"
               },
+              "minItems": 1,
               "type": "array"
             }
           },
@@ -292,6 +299,7 @@
           "items": {
             "$ref": "#/$defs/IntervalRowSpec"
           },
+          "minItems": 1,
           "type": "array"
         }
       },

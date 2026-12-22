@@ -319,6 +319,7 @@ pub struct TraceIntervalTableRead {
     /// The decimal text of the value looked up.
     pub input: String,
     /// The key of the row that covers `input`.
+    #[cfg_attr(feature = "schema", schemars(range(min = i64::MIN, max = i64::MAX)))]
     pub key: i64,
     /// That row, after every row below it when the operation is `marginal`,
     /// which charges those rows too.
@@ -691,8 +692,7 @@ pub fn execute_compiled_request(
     let mut program = artifact.program;
     // Check caller-built artifacts before pinning copies an expression.
     program.check_expressions()?;
-    apply_overrides(&mut program, &request.interval_table_overrides)
-        .map_err(crate::spec::SpecError::from)?;
+    apply_overrides(&mut program, &request.interval_table_overrides)?;
     match apply_pins(&mut program, &request.pins) {
         Ok(()) => {}
         Err(ApiError::Spec(error @ crate::spec::SpecError::InvalidDecimal { .. })) => {

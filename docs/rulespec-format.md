@@ -326,7 +326,11 @@ The rule's own keys are:
 - `rows`: which bounds a row includes unless it says otherwise. Without it a
   row includes its lower bound and not its upper.
 - `columns`: each column's `dtype` (any but `Judgment`, and here a misspelt
-  dtype is an error) and optional `unit`.
+  dtype is an error) and optional `unit`. No column can be named
+  `corpus_citation_path`, `corpus_citation_paths`, `source_sha256` or
+  `source_verification` (`interval_table_reserved_column`). The engine checks
+  those keys as provenance wherever they stand in a module, so a column of
+  that name would be read as a citation.
 - `allow_gaps`: `true` when the law leaves values between two rows
   uncovered.
 - `versions`: each with a list of rows under `values`. A row has a whole
@@ -338,8 +342,12 @@ The rule's own keys are:
 The rule also takes the descriptive keys every kind has: `entity`, `period`,
 `label`, `description`, `status`, `source`, `source_url`, `sources`,
 `verification` and `metadata`, which holds proof atoms. `entity` and `period`
-restrict nothing. Unlike the other kinds, this one refuses a key it does not
-know, at every level.
+restrict nothing.
+
+Unlike the other kinds, this one refuses a key it does not know
+(`interval_table_unknown_key`) in five places: the rule, `rows`, a column, a
+version and a row. What `sources`, `verification` and `metadata` hold is not
+checked for unknown keys, as in every other kind.
 
 Rows may be written in any order. Compilation refuses a version whose rows
 do not cover each value once, and names the table, the version and the rows:
@@ -370,7 +378,11 @@ scalar expression; column names are string literals.
 | `table.value(x, "column")` | that row's value | |
 | `table.interpolate(x, "start", "end")` | the row's `start` at its lower bound, its `end` at its upper bound, and the straight line between | any row has an open end |
 | `table.lower(x)`, `table.upper(x)` | that row's bound | any row leaves that side open |
-| `table.marginal(x, "rate")` | each row's rate times the part of `x` inside the row, added up from the lowest row | the lowest row has no lower bound, or a row does not start where the one below it ends |
+| `table.marginal(x, "rate")` | each row's rate times the part of `x` inside the row, added up from the lowest row | the lowest row has no lower bound, a row does not start where the one below it ends, or two rows meet at a bound that neither includes |
+
+`marginal` needs rows that leave out no value, not even the one where two rows
+meet, so of two rows that meet one includes the bound they share. Without that
+it is refused as `interval_table_marginal_gap`, whatever `allow_gaps` says.
 
 `interpolate`'s two columns and `marginal`'s column must hold numbers. Which
 row a value meets is known only when the formula runs, so one open row
@@ -385,7 +397,10 @@ with `levy_schedule.marginal(max(0, taxable_income), "rate")`. An operation
 is a value and not a judgment, so a `Bool` column is compared, as in
 `table.value(x, "exempt") == true`. A table's name is not a value, so a
 formula that reads it any other way does not compile, and a table shares its
-name with no parameter, rule or relation.
+name with no parameter, rule or relation. In a program or an artifact that did
+not come from modules, one table's name could also be another's public id. A
+reference to it would name two tables, so such a program does not compile or
+load (`interval_table_ambiguous_reference`), whichever table comes first.
 
 `tests/interval_table.rs` and `tests/interval_table_properties.rs` check
 these rules. [Reforming an interval table](rulespec.md#reforming-an-interval-table)

@@ -974,7 +974,10 @@ A `sets` relation can also put a local `interval_table` in an upstream one's
 place. The two must have the same columns, units and type of bounds. The
 upstream table keeps its name, public id and source, and takes the local
 table's versions with its `rows` and `allow_gaps` settings, since a row's
-unwritten inclusivity comes from them.
+unwritten inclusivity comes from them. Each table is checked as its module
+declares it before any `sets` applies, and the program that results is checked
+again. An upstream table whose rows overlap is therefore an error even where a
+`sets` replaces them, and the error names the module that declares the table.
 
 ### Reforming an interval table
 
@@ -1004,7 +1007,8 @@ left out only when the table has one version. The list applies in order and
 the result is checked once, by the checks a module's tables meet, so the two
 overrides that move a shared bound can pass together where either alone
 leaves a gap or an overlap. An override that names a table, version, row or
-column the program does not have is an error.
+column the program does not have is an error. A list that is refused leaves the
+program it was given unchanged.
 
 Name the table the formulas read. A `sets` relation copies the local table's
 rows into the upstream table when the program compiles, so an override of the

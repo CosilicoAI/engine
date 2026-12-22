@@ -269,6 +269,8 @@
       "properties": {
         "key": {
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         },
         "lower": {
@@ -780,6 +782,8 @@
         "key": {
           "description": "The key of the row that covers `input`.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         },
         "name": {

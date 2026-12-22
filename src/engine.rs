@@ -232,6 +232,17 @@ pub enum EvalError {
         value: String,
         version: chrono::NaiveDate,
     },
+    /// Only in `f64` mode: a value at one of the two bounds would be read in
+    /// the other's row, so the version is not read at all.
+    #[error(
+        "interval table `{table}` cannot be read as f64 in its version effective from {version}: its bounds {lower} and {upper} are different numbers that f64 cannot tell apart; use decimal arithmetic"
+    )]
+    IntervalTableBoundsMerge {
+        table: String,
+        version: chrono::NaiveDate,
+        lower: String,
+        upper: String,
+    },
     #[error("derived `{derived}` has no formula version at {at}")]
     MissingDerivedFormulaVersion {
         derived: String,

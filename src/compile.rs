@@ -8,7 +8,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::interface::ProgramInterface;
-use crate::interval_table::{IntervalTableOverride, IntervalTableSpec, apply_overrides};
+use crate::interval_table::{
+    IntervalTableOverride, IntervalTableSpec, apply_overrides, check_artifact_column_names,
+};
 pub use crate::json::MAX_JSON_DEPTH;
 use crate::rulespec::ModuleMetadata;
 use crate::spec::{
@@ -771,7 +773,7 @@ impl CompiledProgramArtifact {
         if overrides.is_empty() {
             return Ok(self);
         }
-        apply_overrides(&mut self.program, overrides).map_err(crate::spec::SpecError::from)?;
+        apply_overrides(&mut self.program, overrides)?;
         let compiled =
             Self::compile_at(self.program, "<program>", CompileOptions::default(), None)?;
         self.diagnostics.extend(compiled.diagnostics);
@@ -1628,6 +1630,10 @@ fn validate_raw_artifact_contract(
                 "program.module.id was removed; canonical source target is the sole identity",
             ));
         }
+    }
+    // A column the next check would report as a malformed citation.
+    if let Some(program) = value.get("program") {
+        check_artifact_column_names(program).map_err(crate::spec::SpecError::from)?;
     }
     validate_raw_provenance_value(value, path)
 }

@@ -534,6 +534,25 @@ impl ProgramSpec {
         Ok(())
     }
 
+    /// Check `tables` as this program's interval tables: what each is called,
+    /// what it holds, and every formula that reads one.
+    /// [`Self::to_program`] passes the program's own and an override passes
+    /// the ones it would put in their place, so both meet the same checks.
+    pub(crate) fn check_interval_tables(
+        &self,
+        tables: &[IntervalTableSpec],
+    ) -> Result<HashMap<String, IntervalTable>, SpecError> {
+        reject_name_collisions(self, tables)?;
+        let mut checked = Program::default();
+        for table in tables {
+            checked.add_interval_table(table.to_model()?)?;
+        }
+        for (name, id, expression) in self.expressions() {
+            expression.check_interval_tables(name, id, &checked.interval_tables)?;
+        }
+        Ok(checked.interval_tables)
+    }
+
     pub fn to_program(&self) -> Result<Program, SpecError> {
         self.to_program_with(|_| Ok(()))
     }
@@ -566,13 +585,7 @@ impl ProgramSpec {
             program.add_parameter(parameter.to_model()?)?;
         }
 
-        reject_name_collisions(self)?;
-        for table in &self.interval_tables {
-            program.add_interval_table(table.to_model()?)?;
-        }
-        for (name, id, expression) in self.expressions() {
-            expression.check_interval_tables(name, id, &program.interval_tables)?;
-        }
+        program.interval_tables = self.check_interval_tables(&self.interval_tables)?;
 
         // Units are already in `program`, so a derived rule's `rounding:` mode
         // can be resolved against its currency unit here. A rule that declares

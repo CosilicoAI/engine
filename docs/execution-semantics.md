@@ -40,6 +40,12 @@ processes queries and their outputs in request order.
   covering row's rate times `x - lower`. The trace lists each operation once,
   with the row it used, and for `marginal` the rows below it, under
   `interval_table_reads`. A table cannot be queried as an output.
+  Dense `f64` mode compares the value and the bounds as `f64`, so an amount
+  within rounding of a bound can land on either side of it, as for every
+  comparison there. When two different bounds of a version become one `f64`,
+  that mode cannot say which of their rows a value is in. The first operation
+  that uses the version then fails, whatever the value is, and names the
+  table, the version and the two bounds. Decimal arithmetic reads the version.
 - **Member outputs are evaluated per instance.** When input records give the
   query id a single kind and a requested rule belongs to another entity kind,
   Explain tries each id the dataset identifies with the rule's kind.

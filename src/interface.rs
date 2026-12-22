@@ -52,7 +52,15 @@ pub struct InterfaceIntervalTable {
     pub name: String,
     #[serde(deserialize_with = "required_nullable")]
     pub id: Option<String>,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema::interface_boundary_dtype_schema")
+    )]
     pub boundary_dtype: DTypeSpec,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(transform = crate::interval_table::reserve_column_names)
+    )]
     pub columns: BTreeMap<String, InterfaceIntervalColumn>,
 }
 
@@ -61,6 +69,10 @@ pub struct InterfaceIntervalTable {
 #[cfg_attr(feature = "schema", schemars(transform = require_every_key))]
 #[serde(deny_unknown_fields)]
 pub struct InterfaceIntervalColumn {
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema::interface_column_dtype_schema")
+    )]
     pub dtype: DTypeSpec,
     #[serde(deserialize_with = "required_nullable")]
     pub unit: Option<String>,

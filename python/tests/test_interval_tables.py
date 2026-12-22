@@ -3,7 +3,11 @@ the models carry what the engine writes, and a list of overrides reaches the
 engine by both of its routes."""
 from __future__ import annotations
 
+import copy
+import json
 import os
+import typing
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -19,11 +23,14 @@ from axiom_rules_engine import (
     Dataset,
     ExecutionQuery,
     IntervalRow,
+    IntervalTable,
     IntervalTableOverride,
     IntervalTableVersion,
+    Program,
     ReplaceIntervalTable,
     SetIntervalBound,
     SetIntervalValue,
+    models,
 )
 from axiom_rules_engine.concepts import _infer_input_names, discover_concepts
 from axiom_rules_engine.dense import NativeCompiledDenseProgram
@@ -134,6 +141,242 @@ def test_overrides_are_exact_and_round_trip() -> None:
             adapter.validate_python([bad])
 
 
+BOUND = {"kind": "set_bound", "table": "t", "key": 1, "end": "upper", "value": "1"}
+CELL = {
+    "kind": "set_value",
+    "table": "t",
+    "key": 1,
+    "column": "rate",
+    "value": {"kind": "integer", "value": 1},
+}
+ROW = {"key": 1, "lower": "0", "upper": None}
+
+
+def both_modes(annotation: typing.Any, value: typing.Any) -> list[typing.Callable]:
+    """Read ``value`` as Python objects and, when JSON can say it, as JSON."""
+    adapter = TypeAdapter(annotation)
+    reads = [lambda: adapter.validate_python(value)]
+    try:
+        text = json.dumps(value)
+    except TypeError:
+        return reads
+    return [*reads, lambda: adapter.validate_json(text)]
+
+
+@pytest.mark.parametrize(
+    ("annotation", "good"),
+    [(IntervalRow, ROW), (SetIntervalBound, BOUND), (SetIntervalValue, CELL)],
+    ids=["row", "set_bound", "set_value"],
+)
+def test_a_row_is_named_by_a_64_bit_integer_and_by_nothing_like_one(annotation, good) -> None:
+    # Python and Pydantic both take `True` and "1" for 1, which would name a
+    # row the caller did not.
+    for key in (True, "1", 1.0, None, 2**63, -(2**63) - 1):
+        for read in both_modes(annotation, {**good, "key": key}):
+            with pytest.raises(ValidationError, match="key"):
+                read()
+    for key in (0, -1, 2**63 - 1, -(2**63)):
+        for read in both_modes(annotation, {**good, "key": key}):
+            assert read().key == key
+
+
+def test_a_version_is_named_by_a_date_and_by_nothing_like_one() -> None:
+    version = {"values": [ROW]}
+    for annotation, good in (
+        (IntervalTableVersion, version),
+        (SetIntervalBound, BOUND),
+        (SetIntervalValue, CELL),
+    ):
+        for bad in (20200101, "20200101", "2020-01-01T00:00:00", datetime(2020, 1, 1)):
+            for read in both_modes(annotation, {**good, "effective_from": bad}):
+                with pytest.raises(ValidationError, match="effective_from"):
+                    read()
+        for named in ("2020-01-01", date(2020, 1, 1)):
+            for read in both_modes(annotation, {**good, "effective_from": named}):
+                assert read().effective_from == date(2020, 1, 1)
+
+
+def test_an_inclusivity_is_a_bool() -> None:
+    for value in (1, "true", "yes"):
+        for annotation, bad in (
+            (IntervalRow, {**ROW, "lower_inclusive": value}),
+            (SetIntervalBound, {**BOUND, "inclusive": value}),
+        ):
+            for read in both_modes(annotation, bad):
+                with pytest.raises(ValidationError, match="inclusive"):
+                    read()
+
+
+# A table as the engine writes it in `program.interval_tables`, and as it
+# lists it in `program.interface`.
+TABLE = {
+    "name": "bands",
+    "input": "income",
+    "boundary_dtype": "decimal",
+    "rows": {"lower_inclusive": True, "upper_inclusive": False},
+    "columns": {"rate": {"dtype": "decimal"}},
+    "versions": [
+        {
+            "effective_from": "2020-01-01",
+            "values": [
+                {
+                    "key": 1,
+                    "lower": "0",
+                    "upper": None,
+                    "values": {"rate": {"kind": "decimal", "value": "0.1"}},
+                }
+            ],
+        }
+    ],
+}
+LISTED = {
+    "name": "bands",
+    "id": None,
+    "boundary_dtype": "decimal",
+    "columns": {"rate": {"dtype": "decimal", "unit": None}},
+}
+
+
+def artifact_of(tables: list[dict], listed: list[dict]) -> dict:
+    return {
+        "artifact_format_version": 3,
+        "engine_version": "0.0.0",
+        "engine_build": {"commit": None, "dirty": None},
+        "program": {
+            "units": [],
+            "relations": [],
+            "parameters": [],
+            "derived": [],
+            **({"interval_tables": tables} if tables else {}),
+            "interface": {
+                "entities": [],
+                "inputs": [],
+                "relations": [],
+                **({"interval_tables": listed} if listed else {}),
+            },
+        },
+        "metadata": {
+            "evaluation_order": [],
+            "fast_path": {"strategy": "generic_bulk", "compatible": True, "blockers": []},
+            "input_catalog": [],
+        },
+    }
+
+
+def test_a_compiled_program_carries_its_tables_as_the_engine_writes_them() -> None:
+    artifact = artifact_of([TABLE], [LISTED])
+    program = CompiledProgram.model_validate(artifact)
+    (table,) = program.program.interval_tables
+    assert isinstance(table, IntervalTable)
+    assert table.versions[0].values[0].key == 1
+    assert json.loads(program.model_dump_json(exclude_unset=True)) == artifact
+    for options in ({}, {"exclude_defaults": True}, {"exclude_none": True}):
+        written = json.loads(program.model_dump_json(**options))["program"]
+        # The engine refuses a null citation path and a row with no bound.
+        assert "corpus_citation_path" not in written["interval_tables"][0]
+        assert written["interval_tables"][0]["versions"][0]["values"][0]["upper"] is None
+        assert Program.model_validate(written).interval_tables == [table]
+    # With no table there is no key, which a format-2 artifact cannot have.
+    assert "interval_tables" not in Program().model_dump()
+    without = CompiledProgram.model_validate(artifact_of([], []))
+    assert "interval_tables" not in without.model_dump_json()
+
+
+def edited(value: dict, path: tuple, to: typing.Any) -> dict:
+    """``value`` with ``to`` at ``path``, or with nothing there for ``...``."""
+    changed = copy.deepcopy(value)
+    at = changed
+    for key in path[:-1]:
+        at = at[key]
+    if to is ...:
+        del at[path[-1]]
+    else:
+        at[path[-1]] = to
+    return changed
+
+
+FIRST = ("versions", 0)
+CELLS = (*FIRST, "values", 0)
+
+
+@pytest.mark.parametrize(
+    ("path", "to"),
+    [
+        (("name",), ...),
+        (("input",), ...),
+        (("versions",), ...),
+        (("versions",), []),
+        (("other",), 1),
+        (("allow_gaps",), "yes"),
+        (("rows",), {"lower": True}),
+        (("rows",), {"lower_inclusive": 1}),
+        (("boundary_dtype",), "text"),
+        (("boundary_dtype",), "judgment"),
+        (("columns", "rate", "dtype"), "judgment"),
+        (("columns", "rate", "dtype"), "rates"),
+        (("columns", "rate", "units"), "USD"),
+        ((*FIRST, "effective_from"), 20200101),
+        ((*FIRST, "values"), []),
+        ((*FIRST, "formula"), "1"),
+        ((*CELLS, "key"), True),
+        ((*CELLS, "key"), "1"),
+        ((*CELLS, "key"), 2**63),
+        ((*CELLS, "upper"), ...),
+        ((*CELLS, "upper"), 10),
+        ((*CELLS, "inclusive"), True),
+    ],
+)
+def test_a_compiled_program_checks_its_tables(path: tuple, to: typing.Any) -> None:
+    for artifact in (
+        artifact_of([{}], [LISTED]),
+        artifact_of([edited(TABLE, path, to)], [LISTED]),
+    ):
+        with pytest.raises(ValidationError, match="interval_tables"):
+            CompiledProgram.model_validate(artifact)
+        with pytest.raises(ValidationError, match="interval_tables"):
+            CompiledProgram.model_validate_json(json.dumps(artifact))
+        # A request carries a program of its own.
+        with pytest.raises(ValidationError, match="interval_tables"):
+            Program.model_validate(artifact["program"])
+
+
+@pytest.mark.parametrize("name", sorted(models._RESERVED_COLUMNS))
+def test_a_column_cannot_be_named_for_provenance(name: str) -> None:
+    for artifact in (
+        artifact_of([edited(TABLE, ("columns", name), {"dtype": "decimal"})], [LISTED]),
+        artifact_of([TABLE], [edited(LISTED, ("columns", name), {"dtype": "decimal", "unit": None})]),
+    ):
+        with pytest.raises(ValidationError, match="cannot be named"):
+            CompiledProgram.model_validate(artifact)
+
+
+def test_the_models_and_the_schemas_take_the_same_types_keys_and_columns() -> None:
+    def schema(name: str) -> dict:
+        path = Path(__file__).resolve().parents[2] / "schemas" / f"{name}.schema.json"
+        return json.loads(path.read_text(encoding="utf-8"))["$defs"]
+
+    def types(model: type, field: str) -> set[str]:
+        return set(typing.get_args(model.model_fields[field].annotation))
+
+    artifact = schema("compiled-artifact.v3")
+    for definition, table, column in (
+        ("IntervalTableSpec", models.IntervalTable, models.IntervalColumn),
+        ("InterfaceIntervalTable", models.InterfaceIntervalTable, models.InterfaceIntervalColumn),
+    ):
+        properties = artifact[definition]["properties"]
+        assert set(properties["boundary_dtype"]["enum"]) == types(table, "boundary_dtype")
+        assert set(properties["columns"]["propertyNames"]["not"]["enum"]) == models._RESERVED_COLUMNS
+        cells = artifact[properties["columns"]["additionalProperties"]["$ref"].rsplit("/", 1)[-1]]
+        assert set(cells["properties"]["dtype"]["enum"]) == types(column, "dtype")
+    request = schema("compiled-execution-request.v1")
+    keys = [artifact["IntervalRowSpec"], request["IntervalRowSpec"]]
+    keys += request["IntervalTableOverride"]["oneOf"][:2]
+    assert [
+        (each["properties"]["key"]["minimum"], each["properties"]["key"]["maximum"])
+        for each in keys
+    ] == [(-(2**63), 2**63 - 1)] * 4
+
+
 def compiled(tmp_path: Path) -> tuple[AxiomRulesEngine, CompiledProgram, Path]:
     root, path = module(tmp_path)
     engine = AxiomRulesEngine(binary_path=BINARY)
@@ -153,9 +396,10 @@ def test_the_artifact_lists_its_tables_and_the_model_writes_it_back(
     assert (table.name, table.boundary_dtype) == ("bands", "decimal")
     assert table.id == "zz:policies/bands#bands"
     assert table.columns["rate"].dtype == "decimal"
-    # The engine loads what the model writes.
-    artifact.write_text(program.model_dump_json())
-    assert tax(engine, artifact, []) == Decimal(5)
+    # The engine loads what the model writes, however it is dumped.
+    for options in ({}, {"exclude_defaults": True}, {"exclude_unset": True}):
+        artifact.write_text(program.model_dump_json(**options))
+        assert tax(engine, artifact, []) == Decimal(5)
 
 
 def tax(

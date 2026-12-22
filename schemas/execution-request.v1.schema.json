@@ -421,7 +421,25 @@
       "additionalProperties": false,
       "properties": {
         "dtype": {
-          "$ref": "#/$defs/DTypeSpec"
+          "enum": [
+            "bool",
+            "Bool",
+            "Boolean",
+            "boolean",
+            "integer",
+            "Integer",
+            "decimal",
+            "Decimal",
+            "Money",
+            "money",
+            "Rate",
+            "rate",
+            "text",
+            "Text",
+            "date",
+            "Date"
+          ],
+          "type": "string"
         },
         "unit": {
           "type": [
@@ -456,6 +474,8 @@
       "properties": {
         "key": {
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         },
         "lower": {
@@ -630,14 +650,34 @@
           "type": "boolean"
         },
         "boundary_dtype": {
-          "$ref": "#/$defs/DTypeSpec",
-          "description": "`integer` or `decimal`."
+          "description": "`integer` or `decimal`.",
+          "enum": [
+            "integer",
+            "Integer",
+            "decimal",
+            "Decimal",
+            "Money",
+            "money",
+            "Rate",
+            "rate"
+          ],
+          "type": "string"
         },
         "columns": {
           "additionalProperties": {
             "$ref": "#/$defs/IntervalColumnSpec"
           },
           "default": {},
+          "propertyNames": {
+            "not": {
+              "enum": [
+                "corpus_citation_path",
+                "corpus_citation_paths",
+                "source_sha256",
+                "source_verification"
+              ]
+            }
+          },
           "type": "object"
         },
         "corpus_citation_path": {
@@ -683,6 +723,7 @@
           "items": {
             "$ref": "#/$defs/IntervalTableVersionSpec"
           },
+          "minItems": 1,
           "type": "array"
         }
       },
@@ -713,6 +754,7 @@
           "items": {
             "$ref": "#/$defs/IntervalRowSpec"
           },
+          "minItems": 1,
           "type": "array"
         }
       },

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use crate::formula::MAX_FORMULA_DEPTH;
-use crate::interval_table::IntervalTableSpec;
+use crate::interval_table::{IntervalTableError, IntervalTableSpec};
 use crate::source::ModuleSource;
 
 use crate::spec::{
@@ -145,6 +145,12 @@ pub enum RuleSpecError {
     ModuleYaml {
         target: String,
         error: serde_yaml::Error,
+    },
+    /// Names the module that declares the table, which may be an import.
+    #[error("RuleSpec module `{path}`: {error}")]
+    IntervalTable {
+        path: String,
+        error: Box<IntervalTableError>,
     },
     #[error("RuleSpec requires exact `format: rulespec/v1`")]
     MissingDiscriminator,
@@ -1816,6 +1822,13 @@ fn validate_recursive_corpus_contract(source: &str, path: &str) -> Result<(), Ru
     {
         module.remove(serde_yaml::Value::String("interpretations".to_string()));
     }
+    // A column the next check would report as a malformed citation.
+    crate::interval_table::check_module_column_names(&value).map_err(|error| {
+        RuleSpecError::IntervalTable {
+            path: path.to_string(),
+            error: Box::new(error),
+        }
+    })?;
     validate_recursive_corpus_value(&value, path)
 }
 
@@ -4196,7 +4209,8 @@ impl RuleDefinition {
     }
 
     /// The table read with the rule, with the id and provenance a parameter
-    /// carries. Its rows are checked with the whole program.
+    /// carries. It is checked here as declared, before a `sets` of another
+    /// module can replace its rows, and again with the whole program.
     fn to_interval_table_spec(&self) -> Result<IntervalTableSpec, RuleSpecError> {
         // A formula calls the table by this name, so it is one identifier.
         if !is_single_formula_token(&self.name, false) {
@@ -4213,13 +4227,20 @@ impl RuleDefinition {
             None => crate::interval_table::from_rule(self).map_err(crate::spec::SpecError::from)?,
         };
         let (source, source_url) = self.effective_source();
-        Ok(IntervalTableSpec {
+        let table = IntervalTableSpec {
             id: self.canonical_rule_id(),
             source,
             source_url,
             corpus_citation_path: self.origin_citation_path.clone(),
             ..table
-        })
+        };
+        table
+            .to_model()
+            .map_err(|error| RuleSpecError::IntervalTable {
+                path: self.source_path(),
+                error: Box::new(error),
+            })?;
+        Ok(table)
     }
 
     // Check the literal spelling before canonicalization. Otherwise a root

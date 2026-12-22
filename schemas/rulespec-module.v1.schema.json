@@ -1017,6 +1017,16 @@
                 ],
                 "type": "object"
               },
+              "propertyNames": {
+                "not": {
+                  "enum": [
+                    "corpus_citation_path",
+                    "corpus_citation_paths",
+                    "source_sha256",
+                    "source_verification"
+                  ]
+                }
+              },
               "type": [
                 "object",
                 "null"

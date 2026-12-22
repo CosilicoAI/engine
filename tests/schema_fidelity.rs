@@ -295,6 +295,112 @@ fn an_interval_table_is_closed_at_every_level_and_only_there() {
     }
 }
 
+/// A compiled program is refused by the artifact and request schemas for the
+/// same table the loader refuses: a row key past 64 bits or of another type,
+/// bounds or cells of a type no table has, a list with nothing in it and a
+/// column named for provenance.
+#[test]
+fn the_compiled_schemas_check_an_interval_table_as_the_loader_does() {
+    use axiom_rules_engine::compile::CompiledProgramArtifact;
+    use serde_json::json;
+
+    let module = "format: rulespec/v1\nrules:\n  - name: bands\n    kind: interval_table\n    input: x\n    boundary_dtype: Money\n    columns: { rate: { dtype: Rate } }\n    versions:\n      - effective_from: '2020-01-01'\n        values:\n          - { key: 1, lower: 0, upper: null, values: { rate: 0.1 } }\n";
+    let artifact = CompiledProgramArtifact::from_rulespec_str(module).expect("it compiles");
+    let good = serde_json::to_value(artifact).unwrap();
+    let validators = |file: &str| {
+        let published = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("schemas")
+            .join(file);
+        let published = std::fs::read_to_string(published).expect("the schema is published");
+        let generated = all_schemas()
+            .into_iter()
+            .find(|named| named.file_name == file)
+            .expect("the schema is generated");
+        [
+            serde_json::from_str::<Value>(&published).expect("it is JSON"),
+            generated.schema,
+        ]
+        .map(|schema| jsonschema::draft7::new(&schema).expect("the schema compiles"))
+    };
+    let artifact_schemas = validators("compiled-artifact.v3.schema.json");
+    let request_schemas = validators("execution-request.v1.schema.json");
+    let check = |label: &str, artifact: &Value, expected: bool| {
+        assert_eq!(
+            CompiledProgramArtifact::from_json_str(&artifact.to_string()).is_ok(),
+            expected,
+            "loader: {label}"
+        );
+        let request = json!({
+            "mode": "explain", "program": artifact["program"],
+            "dataset": { "inputs": [], "relations": [] }, "queries": []
+        });
+        for schema in &artifact_schemas {
+            assert_eq!(schema.is_valid(artifact), expected, "artifact: {label}");
+        }
+        for schema in &request_schemas {
+            assert_eq!(schema.is_valid(&request), expected, "request: {label}");
+        }
+    };
+    check("as compiled", &good, true);
+    let reserved = |name: &str| json!({ name: { "dtype": "decimal" } });
+    for (path, bad) in [
+        (
+            "versions/0/values/0/key",
+            json!(9_223_372_036_854_775_808_u64),
+        ),
+        ("versions/0/values/0/key", json!("1")),
+        ("versions/0/values/0/key", json!(true)),
+        ("versions/0/values/0/key", json!(1.5)),
+        ("versions/0/values", json!([])),
+        ("versions", json!([])),
+        ("boundary_dtype", json!("text")),
+        ("boundary_dtype", json!("judgment")),
+        ("boundary_dtype", json!("bool")),
+        ("columns/rate/dtype", json!("judgment")),
+        ("columns/rate/dtype", json!("rates")),
+        ("columns", reserved("corpus_citation_path")),
+        ("columns", reserved("corpus_citation_paths")),
+        ("columns", reserved("source_sha256")),
+        ("columns", reserved("source_verification")),
+    ] {
+        let mut changed = good.clone();
+        let at = format!("/program/interval_tables/0/{path}");
+        *changed.pointer_mut(&at).expect("a place in the table") = bad.clone();
+        check(&format!("{path} = {bad}"), &changed, false);
+    }
+}
+
+/// The module schema and the engine refuse the same column names. The engine
+/// does so before it reads the rules, so not as a parse error.
+#[test]
+fn no_interval_table_column_is_named_for_provenance() {
+    let validator = module_validator();
+    let module = |column: &str| {
+        format!(
+            "format: rulespec/v1\nrules:\n  - name: bands\n    kind: interval_table\n    input: x\n    boundary_dtype: Money\n    columns: {{ {column}: {{ dtype: Rate }} }}\n    versions:\n      - effective_from: '2020-01-01'\n        values:\n          - {{ key: 1, lower: 0, upper: null, values: {{ {column}: 0.1 }} }}\n"
+        )
+    };
+    assert_agrees(&validator, "rate", &module("rate"));
+    assert!(schema_validates(&validator, &module("rate")));
+    for column in [
+        "corpus_citation_path",
+        "corpus_citation_paths",
+        "source_sha256",
+        "source_verification",
+    ] {
+        let module = module(column);
+        assert!(!schema_validates(&validator, &module), "schema: {column}");
+        let error = axiom_rules_engine::rulespec::lower_rulespec_str(&module)
+            .map(|_| ())
+            .expect_err("the engine refuses it")
+            .to_string();
+        assert!(
+            error.contains("[interval_table_reserved_column]"),
+            "engine: {error}"
+        );
+    }
+}
+
 #[test]
 fn bad_source_sha256_is_rejected_by_pattern() {
     // The engine rejects a non-64-hex sha256 in `validate_module_metadata`
