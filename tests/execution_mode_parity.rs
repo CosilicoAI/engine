@@ -5085,6 +5085,7 @@ fn random_pins_match_explain_and_never_read_original_inputs() {
                         dataset: dataset.clone(),
                         queries: lowered.queries.clone(),
                         pins: pins.clone(),
+                        interval_table_overrides: vec![],
                     },
                 )
             };

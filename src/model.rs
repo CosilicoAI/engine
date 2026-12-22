@@ -5,6 +5,8 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use thiserror::Error;
 
+use crate::interval_table::{IntervalTable, IntervalTableOp};
+
 /// Pseudo-entity assigned to formula parameters with no declared entity.
 /// Rules at this entity are row-constant.
 pub const SCALAR_ENTITY: &str = "Scalar";
@@ -366,6 +368,11 @@ pub enum ScalarExpr {
         parameter: String,
         index: Box<ScalarExpr>,
     },
+    IntervalTable {
+        table: String,
+        op: IntervalTableOp,
+        input: Box<ScalarExpr>,
+    },
     Add(Vec<ScalarExpr>),
     Sub(Box<ScalarExpr>, Box<ScalarExpr>),
     Mul(Box<ScalarExpr>, Box<ScalarExpr>),
@@ -667,6 +674,7 @@ pub struct Program {
     pub units: HashMap<String, UnitDef>,
     pub relations: HashMap<String, RelationSchema>,
     pub parameters: HashMap<String, IndexedParameter>,
+    pub interval_tables: HashMap<String, IntervalTable>,
     pub derived: HashMap<String, Derived>,
 }
 
@@ -728,6 +736,18 @@ impl Program {
             &mut self.parameters,
             parameter.name.clone(),
             parameter,
+        )
+    }
+
+    pub fn add_interval_table(
+        &mut self,
+        table: IntervalTable,
+    ) -> Result<(), NamespaceCollisionError> {
+        insert_unique(
+            "interval table",
+            &mut self.interval_tables,
+            table.name.clone(),
+            table,
         )
     }
 
@@ -873,6 +893,10 @@ impl Program {
                 .parameters
                 .values()
                 .any(|parameter| parameter.id.is_some())
+            || self
+                .interval_tables
+                .values()
+                .any(|table| table.id.is_some())
     }
 
     /// Canonical request names for every runtime input slot. Originless
@@ -1019,7 +1043,8 @@ fn collect_input_slots_from_scalar_expr<'a>(expr: &'a ScalarExpr, slots: &mut Ha
             slots.insert(name.as_str());
         }
         ScalarExpr::RoleDerived { .. } => {}
-        ScalarExpr::ParameterLookup { index, .. } => {
+        ScalarExpr::ParameterLookup { index, .. }
+        | ScalarExpr::IntervalTable { input: index, .. } => {
             collect_input_slots_from_scalar_expr(index, slots);
         }
         ScalarExpr::Add(items) | ScalarExpr::Max(items) | ScalarExpr::Min(items) => {
@@ -1143,7 +1168,8 @@ fn scalar_has_relation_construct(expr: &ScalarExpr, atoms_only: bool) -> bool {
         | ScalarExpr::PeriodStart
         | ScalarExpr::PeriodEnd
         | ScalarExpr::OnlyRelated { .. } => false,
-        ScalarExpr::ParameterLookup { index, .. } => scalar(index),
+        ScalarExpr::ParameterLookup { index, .. }
+        | ScalarExpr::IntervalTable { input: index, .. } => scalar(index),
         ScalarExpr::Add(items) | ScalarExpr::Min(items) | ScalarExpr::Max(items) => {
             items.iter().any(scalar)
         }

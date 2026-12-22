@@ -6,6 +6,7 @@ use axiom_rules_engine::dense::{
     DenseBatchSpec, DenseColumn, DenseCompiledProgram, DenseRelationBatchSpec, DenseRelationKey,
     DenseRelationSchema,
 };
+use axiom_rules_engine::interval_table::overrides_from_json;
 use axiom_rules_engine::model::{JudgmentOutcome, Period, PeriodKind};
 use axiom_rules_engine::spec::DTypeSpec;
 use chrono::NaiveDate;
@@ -96,50 +97,56 @@ impl CompiledDenseProgramHandle {
     /// Compile a RuleSpec module. Without `outputs`, every rule of the root
     /// entity in the module's import closure is compiled; with `outputs`,
     /// only those rules and the rules they reach (see
-    /// `compiled_dense_from_artifact`).
+    /// `compiled_dense_from_artifact`). `interval_table_overrides` is a JSON
+    /// list of `IntervalTableOverride`, made before the dense compile.
     #[staticmethod]
-    #[pyo3(signature = (path, rulespec_roots, entity=None, outputs=None))]
+    #[pyo3(signature = (path, rulespec_roots, entity=None, outputs=None, interval_table_overrides=None))]
     fn from_file(
         path: &str,
         rulespec_roots: Vec<String>,
         entity: Option<&str>,
         outputs: Option<Vec<String>>,
+        interval_table_overrides: Option<&str>,
     ) -> PyResult<Self> {
         let roots = axiom_rules_engine::rulespec::CanonicalRuleSpecRoots::new(&rulespec_roots)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let artifact = CompiledProgramArtifact::from_rulespec_file(path, &roots)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let artifact = with_overrides(artifact, interval_table_overrides)?;
         compiled_dense_from_artifact(artifact, entity, outputs.as_deref())
     }
 
-    /// Compile an originless composition; `entity` and `outputs` as for
+    /// Compile an originless composition; the optional arguments as for
     /// `from_file`.
     #[staticmethod]
-    #[pyo3(signature = (path, rulespec_roots, entity=None, outputs=None))]
+    #[pyo3(signature = (path, rulespec_roots, entity=None, outputs=None, interval_table_overrides=None))]
     fn from_composed_file(
         path: &str,
         rulespec_roots: Vec<String>,
         entity: Option<&str>,
         outputs: Option<Vec<String>>,
+        interval_table_overrides: Option<&str>,
     ) -> PyResult<Self> {
         let roots = axiom_rules_engine::rulespec::CanonicalRuleSpecRoots::new(&rulespec_roots)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let artifact = CompiledProgramArtifact::from_composed_rulespec_file(path, &roots)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let artifact = with_overrides(artifact, interval_table_overrides)?;
         compiled_dense_from_artifact(artifact, entity, outputs.as_deref())
     }
 
     /// Load a compiled artifact file. It must be format 3;
     /// `accept_artifact_format=2` also reads a format-2 artifact, unchanged,
-    /// through the format-2 compatibility loader. `entity` and `outputs` as
-    /// for `from_file`.
+    /// through the format-2 compatibility loader. The other optional
+    /// arguments as for `from_file`.
     #[staticmethod]
-    #[pyo3(signature = (path, entity=None, accept_artifact_format=None, outputs=None))]
+    #[pyo3(signature = (path, entity=None, accept_artifact_format=None, outputs=None, interval_table_overrides=None))]
     fn from_artifact_file(
         path: &str,
         entity: Option<&str>,
         accept_artifact_format: Option<u32>,
         outputs: Option<Vec<String>>,
+        interval_table_overrides: Option<&str>,
     ) -> PyResult<Self> {
         let accept_format_2 = match accept_artifact_format {
             None => false,
@@ -159,6 +166,7 @@ impl CompiledDenseProgramHandle {
             loaded => loaded,
         }
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let artifact = with_overrides(artifact, interval_table_overrides)?;
         compiled_dense_from_artifact(artifact, entity, outputs.as_deref())
     }
 
@@ -318,6 +326,21 @@ impl CompiledDenseProgramHandle {
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         execution_to_pydict(py, execution)
     }
+}
+
+/// `artifact` with a JSON list of `IntervalTableOverride` made to it.
+fn with_overrides(
+    artifact: CompiledProgramArtifact,
+    overrides: Option<&str>,
+) -> PyResult<CompiledProgramArtifact> {
+    let Some(overrides) = overrides else {
+        return Ok(artifact);
+    };
+    let overrides = overrides_from_json(overrides)
+        .map_err(|error| PyValueError::new_err(format!("interval_table_overrides: {error}")))?;
+    artifact
+        .with_interval_table_overrides(&overrides)
+        .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
 /// Compile `artifact` for dense execution: every rule of the root entity, or,

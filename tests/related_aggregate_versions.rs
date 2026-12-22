@@ -87,6 +87,7 @@ fn explain(
                 assessment_date: None,
             }],
             pins: Vec::new(),
+            interval_table_overrides: vec![],
         },
     ) {
         Ok(response) => match &response.results[0].outputs["answer"] {

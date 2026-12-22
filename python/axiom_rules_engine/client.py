@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
-from typing import Literal
+from typing import Iterable, Literal
 
 from .models import (
     CompiledExecutionRequest,
@@ -13,6 +13,7 @@ from .models import (
     ExecutionQuery,
     ExecutionRequest,
     ExecutionResponse,
+    IntervalTableOverride,
     Program,
     RelationBinding,
 )
@@ -195,6 +196,7 @@ class AxiomRulesEngine:
         queries: list[ExecutionQuery],
         relation_binding: RelationBinding = "strict",
         accept_artifact_format: Literal[2] | None = None,
+        interval_table_overrides: Iterable[IntervalTableOverride] = (),
     ) -> ExecutionResponse:
         return self.execute_compiled(
             artifact_path=artifact_path,
@@ -203,6 +205,7 @@ class AxiomRulesEngine:
                 dataset=dataset,
                 queries=queries,
                 relation_binding=relation_binding,
+                interval_table_overrides=list(interval_table_overrides),
             ),
             accept_artifact_format=accept_artifact_format,
         )

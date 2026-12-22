@@ -111,6 +111,13 @@ class _Call:
 
 
 @dataclass(frozen=True)
+class _MethodCall:
+    """`table.method(...)`, an operation on an interval table."""
+
+    arguments: list[_Expr]
+
+
+@dataclass(frozen=True)
 class _FieldAccess:
     obj: _Expr
     field: str
@@ -135,7 +142,9 @@ class _Match:
     default: _Expr | None
 
 
-type _Expr = _Lit | _Var | _Op | _Call | _FieldAccess | _Index | _Cond | _Match
+type _Expr = (
+    _Lit | _Var | _Op | _Call | _MethodCall | _FieldAccess | _Index | _Cond | _Match
+)
 
 
 class _FormulaRefused(Exception):
@@ -595,8 +604,11 @@ def _infer_input_names(rules: Any) -> set[str]:
     parameters: set[str] = set()
     derived: set[str] = set()
     relations: set[str] = set()
+    tables: set[str] = set()
     for rule, parsed in formulas:
         match rule.get("kind"):
+            case "interval_table":
+                tables.add(rule.get("name"))
             case "data_relation" | "derived_relation":
                 relations.add(rule.get("name"))
             case "parameter" | "derived":
@@ -607,7 +619,7 @@ def _infer_input_names(rules: Any) -> set[str]:
                     parameters.add(rule.get("name"))
                 else:
                     derived.add(rule.get("name"))
-    declared = parameters | derived | relations
+    declared = parameters | derived | relations | tables
 
     # Formulas lower only from these rules: a table lowers to its values, and
     # only a derived relation has a predicate.
@@ -868,9 +880,13 @@ class _FormulaParser:
         expr = self.parse_primary()
         while True:
             if self.take("("):
-                if not isinstance(expr, _Var):
-                    raise _FormulaRefused
-                expr = self.parse_call(expr.name)
+                match expr:
+                    case _Var(name):
+                        expr = self.parse_call(name)
+                    case _FieldAccess(_Var(), field):
+                        expr = _MethodCall(self.parse_call(field).arguments)
+                    case _:
+                        raise _FormulaRefused
             elif self.take("."):
                 field = self.peek()
                 if not _is_identifier(field):
@@ -884,7 +900,7 @@ class _FormulaParser:
             else:
                 return expr
 
-    def parse_call(self, function: str) -> _Expr:
+    def parse_call(self, function: str) -> _Call:
         arguments: list[_Expr] = []
         if not self.take(")"):
             arguments.append(self.parse_expr())
@@ -946,6 +962,10 @@ def _read_inputs(
                 _read_inputs(operand, scope, inputs, is_judgment)
         case _Call(function, arguments):
             _read_call(function, arguments, scope, inputs)
+        case _MethodCall(arguments):
+            # The value looked up, then column names as literals.
+            for argument in arguments:
+                _read_inputs(argument, scope, inputs)
         case _Cond(branches, else_expr):
             for condition, then_expr in branches:
                 _read_inputs(condition, scope, inputs, True)
@@ -1093,6 +1113,7 @@ def _validate_rule_shapes(rules: Any, path: Path) -> None:
         raise ValueError(f"rules must be a list: {path}")
     supported = {
         "parameter",
+        "interval_table",
         "derived",
         "data_relation",
         "derived_relation",
@@ -1163,6 +1184,11 @@ def _has_executable_formula(rule: dict[str, Any]) -> bool:
             or (
                 rule.get("kind") == "parameter"
                 and isinstance(version.get("values"), dict)
+                and bool(version["values"])
+            )
+            or (
+                rule.get("kind") == "interval_table"
+                and isinstance(version.get("values"), list)
                 and bool(version["values"])
             )
         )

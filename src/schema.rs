@@ -232,8 +232,8 @@ pub fn compiled_artifact_schema() -> Value {
         "compiled-artifact.v3",
         "Axiom compiled program artifact",
         "A compiled RuleSpec program, artifact format 3: the ProgramSpec IR \
-         with its interface block (entity roster, input slots and \
-         relations), evaluation order, fast-path metadata and input \
+         with its interface block (entity roster, input slots, relations \
+         and interval tables), evaluation order, fast-path metadata and input \
          catalog, stamped with the artifact format version, the compiling \
          engine's version and build, and the digests of the RuleSpec module \
          texts it was compiled from. Produced by `axiom-rules-engine \
@@ -900,12 +900,12 @@ pub fn interpretations_json_schema(_generator: &mut schemars::SchemaGenerator) -
         .expect("interpretations fragment is an object schema")
 }
 
+// Match the Unicode White_Space definition used by the loader's str::trim.
+const NON_BLANK_PATTERN: &str =
+    r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]";
+
 fn non_blank_string_schema() -> Value {
-    // Match the Unicode White_Space definition used by the loader's str::trim.
-    json!({
-        "type": "string",
-        "pattern": r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]"
-    })
+    json!({ "type": "string", "pattern": NON_BLANK_PATTERN })
 }
 
 fn https_record_schema() -> Value {
@@ -1044,15 +1044,16 @@ fn rule_definition_schema() -> Value {
         "required": ["name"],
         "properties": {
             "name": { "type": "string" },
-            // RuleKind::deserialize accepts ANY string: the five known kinds
+            // RuleKind::deserialize accepts ANY string: the known kinds
             // plus Unsupported(other). Unknown kinds deserialize and only
             // fail at lowering, so this stays an open string rather than a
             // closed enum. Known values are advertised for tooling.
             "kind": {
                 "type": "string",
-                "description": "Rule kind. Known: parameter, derived, data_relation, derived_relation, source_relation. Any other string deserializes but fails at lowering (RuleKind::Unsupported).",
+                "description": "Rule kind. Known: parameter, interval_table, derived, data_relation, derived_relation, source_relation. Any other string deserializes but fails at lowering (RuleKind::Unsupported).",
                 "examples": [
                     "parameter",
+                    "interval_table",
                     "derived",
                     "data_relation",
                     "derived_relation",
@@ -1099,8 +1100,134 @@ fn rule_definition_schema() -> Value {
             "effective_to": date_schema(),
             "from": date_schema(),
             "to": date_schema(),
-            "formula": string_like_schema(),
-            "versions": nullable_array(rule_version_schema())
+            "formula": string_like_schema()
+        },
+        "if": {
+            "required": ["kind"],
+            "properties": { "kind": { "const": "interval_table" } }
+        },
+        "then": interval_table_rule_schema(),
+        "else": {
+            "properties": { "versions": nullable_array(rule_version_schema()) }
+        }
+    })
+}
+
+/// The rest of a `rules[]` entry of `kind: interval_table`, read by
+/// [`crate::interval_table`], which refuses an unknown key at every level.
+/// What the rows must satisfy together is checked at lowering.
+fn interval_table_rule_schema() -> Value {
+    let boundary_dtypes = [
+        "Money", "money", "Rate", "rate", "Decimal", "decimal", "float", "Integer", "integer",
+        "int",
+    ];
+    let mut column_dtypes = boundary_dtypes.to_vec();
+    column_dtypes.extend([
+        "Boolean", "Bool", "boolean", "bool", "Text", "text", "String", "string", "Date", "date",
+    ]);
+    let nullable_date = json!({ "oneOf": [date_schema(), { "type": "null" }] });
+    let row = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "lower", "upper"],
+        "properties": {
+            "key": {
+                "type": "integer",
+                "minimum": i64::MIN,
+                "maximum": i64::MAX,
+                "description": "Names the row; `table.band(x)` gives it. Unique within a version."
+            },
+            "lower": {
+                "type": ["number", "string", "null"],
+                "description": "The row's lower bound; null for an open end."
+            },
+            "upper": {
+                "type": ["number", "string", "null"],
+                "description": "The row's upper bound; null for an open end."
+            },
+            "lower_inclusive": {
+                "type": "boolean",
+                "description": "Whether this row includes its lower bound, when it differs from the table's default."
+            },
+            "upper_inclusive": {
+                "type": "boolean",
+                "description": "Whether this row includes its upper bound, when it differs from the table's default."
+            },
+            "values": {
+                "type": "object",
+                "description": "One value for each of the table's columns.",
+                "additionalProperties": { "type": ["string", "number", "boolean"] }
+            }
+        }
+    });
+    let version = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["values"],
+        "oneOf": [{ "required": ["effective_from"] }, { "required": ["from"] }],
+        "not": { "required": ["effective_to", "to"] },
+        "properties": {
+            "effective_from": date_schema(),
+            "from": date_schema(),
+            "effective_to": nullable_date.clone(),
+            "to": nullable_date,
+            "values": { "type": "array", "items": row }
+        }
+    });
+    json!({
+        "additionalProperties": false,
+        "required": ["input", "boundary_dtype"],
+        "properties": {
+            // Typed above, with every kind's.
+            "name": true,
+            "kind": true,
+            "entity": true,
+            "period": true,
+            "label": true,
+            "description": true,
+            "status": true,
+            "source": true,
+            "source_url": true,
+            "sources": true,
+            "verification": true,
+            // Free-form, for other tools: the proof atoms live here.
+            "metadata": true,
+            "input": {
+                "type": "string",
+                "pattern": NON_BLANK_PATTERN,
+                "description": "What the bounds measure."
+            },
+            "boundary_dtype": {
+                "type": "string",
+                "enum": boundary_dtypes,
+                "description": "The type of `lower` and `upper`."
+            },
+            "rows": {
+                "type": ["object", "null"],
+                "additionalProperties": false,
+                "description": "Which bounds a row includes unless it says otherwise: the lower and not the upper, when this is left out.",
+                "properties": {
+                    "lower_inclusive": { "type": "boolean" },
+                    "upper_inclusive": { "type": "boolean" }
+                }
+            },
+            "allow_gaps": {
+                "type": ["boolean", "null"],
+                "description": "Whether the law leaves values between two rows uncovered. Without it a gap is refused."
+            },
+            "columns": {
+                "type": ["object", "null"],
+                "additionalProperties": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["dtype"],
+                    "properties": {
+                        "dtype": { "type": "string", "enum": column_dtypes },
+                        "unit": { "type": ["string", "null"], "pattern": NON_BLANK_PATTERN }
+                    }
+                }
+            },
+            "versions": nullable_array(version)
         }
     })
 }

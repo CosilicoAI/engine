@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::interface::ProgramInterface;
+use crate::interval_table::{IntervalTableOverride, IntervalTableSpec, apply_overrides};
 pub use crate::json::MAX_JSON_DEPTH;
 use crate::rulespec::ModuleMetadata;
 use crate::spec::{
@@ -502,6 +503,8 @@ struct ArtifactProgramWire {
     relations: Vec<RelationSpec>,
     #[serde(default)]
     parameters: Vec<IndexedParameterSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    interval_tables: Vec<IntervalTableSpec>,
     #[serde(default)]
     derived: Vec<DerivedSpec>,
     /// As `ProgramSpec`'s field of the same name, last of its fields so the
@@ -538,6 +541,8 @@ struct ArtifactProgramWireRef<'a> {
     units: &'a [UnitSpec],
     relations: &'a [RelationSpec],
     parameters: &'a [IndexedParameterSpec],
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    interval_tables: &'a [IntervalTableSpec],
     derived: &'a [DerivedSpec],
     #[serde(skip_serializing_if = "slice_is_empty")]
     input_declarations: &'a [crate::spec::InputDeclarationSpec],
@@ -557,6 +562,7 @@ impl<'a> ArtifactProgramWireRef<'a> {
             units: &program.units,
             relations: &program.relations,
             parameters: &program.parameters,
+            interval_tables: &program.interval_tables,
             derived: &program.derived,
             input_declarations: &program.input_declarations,
             interface,
@@ -592,6 +598,7 @@ impl<'de> Deserialize<'de> for CompiledProgramArtifact {
                 units: wire.program.units,
                 relations: wire.program.relations,
                 parameters: wire.program.parameters,
+                interval_tables: wire.program.interval_tables,
                 derived: wire.program.derived,
                 input_declarations: wire.program.input_declarations,
             },
@@ -750,6 +757,27 @@ impl CompiledProgramArtifact {
             interface: Some(interface),
             metadata,
             diagnostics,
+        })
+    }
+
+    /// This program with `overrides` made to its interval tables, compiled
+    /// again, so the changed tables meet every check a module's do. The
+    /// result names no source closure: its modules compile to another
+    /// program.
+    pub fn with_interval_table_overrides(
+        mut self,
+        overrides: &[IntervalTableOverride],
+    ) -> Result<Self, CompileError> {
+        if overrides.is_empty() {
+            return Ok(self);
+        }
+        apply_overrides(&mut self.program, overrides).map_err(crate::spec::SpecError::from)?;
+        let compiled =
+            Self::compile_at(self.program, "<program>", CompileOptions::default(), None)?;
+        self.diagnostics.extend(compiled.diagnostics);
+        Ok(Self {
+            diagnostics: self.diagnostics,
+            ..compiled
         })
     }
 
@@ -1272,6 +1300,9 @@ impl CompiledProgramArtifact {
         for parameter in &mut self.program.parameters {
             fill(&parameter.corpus_citation_path, &mut parameter.source_url);
         }
+        for table in &mut self.program.interval_tables {
+            fill(&table.corpus_citation_path, &mut table.source_url);
+        }
         for derived in &mut self.program.derived {
             fill(&derived.corpus_citation_path, &mut derived.source_url);
         }
@@ -1551,6 +1582,7 @@ fn reject_format_3_additions(value: &serde_json::Value, path: &str) -> Result<()
             [
                 ("interface", "program.interface"),
                 ("input_declarations", "program.input_declarations"),
+                ("interval_tables", "program.interval_tables"),
             ]
             .into_iter()
             .find(|(key, _)| program.get(key).is_some())
@@ -2373,7 +2405,8 @@ fn collect_fast_blockers_from_scalar_expr(
         // predicate, which fast mode runs on the explain interpreter; a rule
         // body holding one is refused (`relation_role_outside_scope`).
         ScalarExprSpec::RoleInput { .. } | ScalarExprSpec::RoleDerived { .. } => {}
-        ScalarExprSpec::ParameterLookup { index, .. } => {
+        ScalarExprSpec::ParameterLookup { index, .. }
+        | ScalarExprSpec::IntervalTable { input: index, .. } => {
             collect_fast_blockers_from_scalar_expr(derived_name, rules, index, blockers);
         }
         ScalarExprSpec::Add { items }
@@ -2681,7 +2714,8 @@ fn collect_scalar_dependencies(
             dependencies.insert(name.clone());
         }
         ScalarExprSpec::RoleInput { .. } => {}
-        ScalarExprSpec::ParameterLookup { index, .. } => {
+        ScalarExprSpec::ParameterLookup { index, .. }
+        | ScalarExprSpec::IntervalTable { input: index, .. } => {
             collect_scalar_dependencies(index, dependencies, aggregated_relations);
         }
         ScalarExprSpec::Add { items }
@@ -2821,6 +2855,7 @@ fn collect_relation_members_from_scalar(
         | ScalarExprSpec::PeriodStart
         | ScalarExprSpec::PeriodEnd => {}
         ScalarExprSpec::ParameterLookup { index, .. }
+        | ScalarExprSpec::IntervalTable { input: index, .. }
         | ScalarExprSpec::Ceil { value: index }
         | ScalarExprSpec::Floor { value: index }
         | ScalarExprSpec::CalendarYearsToMonths { years: index } => {
@@ -3042,6 +3077,12 @@ pub fn compile_summary_lines(artifact: &CompiledProgramArtifact) -> BTreeMap<Str
             "interface_relations".to_string(),
             interface.relations.len().to_string(),
         );
+        if !interface.interval_tables.is_empty() {
+            lines.insert(
+                "interface_interval_tables".to_string(),
+                interface.interval_tables.len().to_string(),
+            );
+        }
     }
     lines.insert(
         "derived_outputs".to_string(),
@@ -3394,6 +3435,7 @@ mod wire_tests {
                 entities: Vec::new(),
                 inputs: Vec::new(),
                 relations: Vec::new(),
+                interval_tables: vec![],
             })
         );
     }

@@ -491,6 +491,7 @@ impl Resolver<'_> {
                 self.scalar(to, entity, membership)?;
             }
             ScalarExprSpec::ParameterLookup { index, .. }
+            | ScalarExprSpec::IntervalTable { input: index, .. }
             | ScalarExprSpec::Ceil { value: index }
             | ScalarExprSpec::Floor { value: index }
             | ScalarExprSpec::CalendarYearsToMonths { years: index } => {

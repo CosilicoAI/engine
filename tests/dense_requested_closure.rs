@@ -343,6 +343,7 @@ fn explain_dataset(
             })
             .collect(),
         pins: Vec::new(),
+        interval_table_overrides: vec![],
     };
     let response = execute_compiled_request(artifact.clone(), request)
         .expect("explain evaluates the requested output");

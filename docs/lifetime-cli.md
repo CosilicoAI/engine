@@ -182,7 +182,9 @@ V2 selects every compiled derived formula and parameter-table version at
 the existing greatest-start-date and equal-start document-order behavior. No
 active version is an error; explicit versions never fall back to a base formula.
 The whole selected parameter table governs all lookups. A missing historical key
-does not borrow from an older table.
+does not borrow from an older table. An
+[interval table](rulespec-format.md#interval-tables) is selected in the same
+way, and a value none of its rows covers is an error.
 
 Inputs and date expressions inside reductions retain their actual observation
 periods. Outer parameter lookups use the calculation date, while ambiguous outer
@@ -203,9 +205,9 @@ date, including roots not requested in the output list.
 The `axiom-rules-engine/lifetime-response/v2` response echoes the observation
 periods and calculation period. Both `reference_period` and `output_period`
 equal the calculation period. Its `selected_versions` array identifies each
-derived or parameter node reached by the requested outputs by name, retained
-source ID (or null), original zero-based version index, and original effective
-bounds. Unversioned derived nodes have the explicit `unversioned_derived` kind and no
+derived, parameter or interval table node reached by the requested outputs by
+name, retained source ID (or null), original zero-based version index, and
+original effective bounds. Unversioned derived nodes have the explicit `unversioned_derived` kind and no
 invented version range. This is execution metadata, not legal proof or source
 admission. The existing error schema remains `lifetime-error/v1`.
 

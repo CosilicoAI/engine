@@ -323,6 +323,17 @@ fn scalar(scope: &Scope, depth: u32) -> BoxedStrategy<ScalarExprSpec> {
         ),
         (
             10,
+            inner
+                .clone()
+                .prop_map(|input| ScalarExprSpec::IntervalTable {
+                    table: "bands".to_string(),
+                    op: crate::interval_table::IntervalTableOp::Band {},
+                    input: Box::new(input),
+                })
+                .boxed(),
+        ),
+        (
+            10,
             pair.clone()
                 .prop_map(|(date, days)| ScalarExprSpec::DateAddDays {
                     date: Box::new(date),

@@ -1316,6 +1316,7 @@ impl<'a> Checker<'a> {
                 context,
             ),
             ScalarExpr::ParameterLookup { index, .. }
+            | ScalarExpr::IntervalTable { input: index, .. }
             | ScalarExpr::Ceil(index)
             | ScalarExpr::Floor(index)
             | ScalarExpr::CalendarYearsToMonths { years: index } => self.scalar(index, context),
@@ -1955,6 +1956,7 @@ fn collect_scalar_role_reads_in<'p>(
             }
         }
         ScalarExpr::ParameterLookup { index, .. }
+        | ScalarExpr::IntervalTable { input: index, .. }
         | ScalarExpr::Ceil(index)
         | ScalarExpr::Floor(index)
         | ScalarExpr::CalendarYearsToMonths { years: index } => {
@@ -2083,6 +2085,7 @@ fn collect_scalar_derived(expr: &ScalarExpr, out: &mut BTreeSet<String>) {
             out.insert(name.clone());
         }
         ScalarExpr::ParameterLookup { index, .. }
+        | ScalarExpr::IntervalTable { input: index, .. }
         | ScalarExpr::Ceil(index)
         | ScalarExpr::Floor(index)
         | ScalarExpr::CalendarYearsToMonths { years: index } => collect_scalar_derived(index, out),

@@ -6,6 +6,9 @@ from pathlib import Path
 from typing import Any, Iterable, Literal
 
 import numpy as np
+from pydantic import TypeAdapter
+
+from .models import IntervalTableOverride
 
 try:
     from axiom_rules_engine_dense import CompiledDenseProgram as NativeCompiledDenseProgram
@@ -88,6 +91,17 @@ def _requested_outputs(outputs: Iterable[str] | None) -> list[str] | None:
     return list(outputs)
 
 
+_OVERRIDES = TypeAdapter(list[IntervalTableOverride])
+
+
+def _overrides_json(overrides: Iterable[IntervalTableOverride]) -> str | None:
+    """The interval table overrides as the extension reads them."""
+    changes = list(overrides)
+    if not changes:
+        return None
+    return _OVERRIDES.dump_json(changes, exclude_none=True).decode()
+
+
 def _prepare_relations(
     relations: dict[str, DenseRelationBatch],
 ) -> dict[str, dict[str, Any]]:
@@ -116,6 +130,7 @@ class CompiledDenseProgram:
         rulespec_roots: Iterable[str | Path],
         entity: str | None = None,
         outputs: Iterable[str] | None = None,
+        interval_table_overrides: Iterable[IntervalTableOverride] = (),
     ) -> "CompiledDenseProgram":
         """Compile a RuleSpec module for dense execution.
 
@@ -140,6 +155,11 @@ class CompiledDenseProgram:
         ``row_count`` when the batch supplies none of them. For every output
         both compile, given the same row count, the values and errors are the
         same either way.
+
+        ``interval_table_overrides`` changes the program's interval tables
+        before the dense compile, in order. The result meets the checks a
+        module's tables do, and naming a table, version, row or column the
+        program does not have is an error.
         """
         if NativeCompiledDenseProgram is None:
             raise RuntimeError(
@@ -149,7 +169,11 @@ class CompiledDenseProgram:
         roots = [str(Path(root)) for root in rulespec_roots]
         return cls(
             NativeCompiledDenseProgram.from_file(
-                str(Path(path)), roots, entity, _requested_outputs(outputs)
+                str(Path(path)),
+                roots,
+                entity,
+                _requested_outputs(outputs),
+                _overrides_json(interval_table_overrides),
             )
         )
 
@@ -161,10 +185,12 @@ class CompiledDenseProgram:
         rulespec_roots: Iterable[str | Path],
         entity: str | None = None,
         outputs: Iterable[str] | None = None,
+        interval_table_overrides: Iterable[IntervalTableOverride] = (),
     ) -> "CompiledDenseProgram":
         """Compile an originless composition emitted by axiom-compose.
 
-        ``entity`` and ``outputs`` are as for :meth:`from_file`.
+        ``entity``, ``outputs`` and ``interval_table_overrides`` are as for
+        :meth:`from_file`.
         """
         if NativeCompiledDenseProgram is None:
             raise RuntimeError(
@@ -174,7 +200,11 @@ class CompiledDenseProgram:
         roots = [str(Path(root)) for root in rulespec_roots]
         return cls(
             NativeCompiledDenseProgram.from_composed_file(
-                str(Path(path)), roots, entity, _requested_outputs(outputs)
+                str(Path(path)),
+                roots,
+                entity,
+                _requested_outputs(outputs),
+                _overrides_json(interval_table_overrides),
             )
         )
 
@@ -186,13 +216,14 @@ class CompiledDenseProgram:
         entity: str | None = None,
         accept_artifact_format: Literal[2] | None = None,
         outputs: Iterable[str] | None = None,
+        interval_table_overrides: Iterable[IntervalTableOverride] = (),
     ) -> "CompiledDenseProgram":
         """Load a compiled artifact (``compile``'s output) for dense execution.
 
         The artifact must be format 3. ``accept_artifact_format=2`` also loads
         a format-2 artifact, unchanged, through the engine's format-2
-        compatibility loader, with a warning. ``entity`` and ``outputs`` are
-        as for :meth:`from_file`.
+        compatibility loader, with a warning. ``entity``, ``outputs`` and
+        ``interval_table_overrides`` are as for :meth:`from_file`.
         """
         if NativeCompiledDenseProgram is None:
             raise RuntimeError(
@@ -205,7 +236,11 @@ class CompiledDenseProgram:
                 "reads through its compatibility loader"
             )
         native = NativeCompiledDenseProgram.from_artifact_file(
-            str(Path(path)), entity, accept_artifact_format, _requested_outputs(outputs)
+            str(Path(path)),
+            entity,
+            accept_artifact_format,
+            _requested_outputs(outputs),
+            _overrides_json(interval_table_overrides),
         )
         if native.artifact_format_version == 2:
             warnings.warn(

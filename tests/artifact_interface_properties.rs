@@ -74,6 +74,7 @@ fn execute_queries(
             dataset,
             queries,
             pins: vec![],
+            interval_table_overrides: vec![],
         },
     )
 }

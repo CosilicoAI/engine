@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use crate::formula::MAX_FORMULA_DEPTH;
+use crate::interval_table::IntervalTableSpec;
 use crate::source::ModuleSource;
 
 use crate::spec::{
@@ -416,6 +417,14 @@ pub enum RuleSpecError {
         value: String,
         target_kind: String,
         value_kind: String,
+    },
+    #[error(
+        "RuleSpec source relation `{name}` cannot bind `{value}` to `{target}` because their columns or the types of their bounds differ"
+    )]
+    SourceRelationSetColumnsMismatch {
+        name: String,
+        target: String,
+        value: String,
     },
     #[error(
         "RuleSpec source relation `{name}` cannot bind `{value}` to `{target}` because their derived entities differ"
@@ -1199,6 +1208,9 @@ pub enum ValidationStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuleKind {
     Parameter,
+    /// Law whose rows are keyed by ranges of a number
+    /// ([`crate::interval_table`]).
+    IntervalTable,
     Derived,
     DataRelation,
     DerivedRelation,
@@ -1214,6 +1226,7 @@ impl<'de> Deserialize<'de> for RuleKind {
         let value = String::deserialize(deserializer)?;
         Ok(match value.as_str() {
             "parameter" => Self::Parameter,
+            "interval_table" => Self::IntervalTable,
             "derived" => Self::Derived,
             "data_relation" => Self::DataRelation,
             "derived_relation" => Self::DerivedRelation,
@@ -1228,6 +1241,7 @@ impl RuleKind {
     fn as_str(&self) -> &str {
         match self {
             Self::Parameter => "parameter",
+            Self::IntervalTable => "interval_table",
             Self::Derived => "derived",
             Self::DataRelation => "data_relation",
             Self::DerivedRelation => "derived_relation",
@@ -1362,7 +1376,11 @@ pub struct SourceRelationRef {
     pub amendment: Option<SourceRelationAmendment>,
 }
 
+/// Only `kind: interval_table` refuses a key it does not know, so
+/// deserializing also records the keys the rule was written with and reads
+/// that kind strictly ([`Self::read_interval_table`]).
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(remote = "Self")]
 pub struct RuleDefinition {
     pub name: String,
     #[serde(skip)]
@@ -1421,18 +1439,275 @@ pub struct RuleDefinition {
     pub formula: Option<String>,
     #[serde(default)]
     pub versions: Vec<RuleVersion>,
+    /// `input`, `boundary_dtype`, `rows`, `columns` and `allow_gaps` belong to
+    /// `kind: interval_table`. Every other kind ignores them, as it does any
+    /// key it does not know.
+    #[serde(default)]
+    pub input: Option<serde_yaml::Value>,
+    #[serde(default)]
+    pub boundary_dtype: Option<serde_yaml::Value>,
+    #[serde(default)]
+    pub rows: Option<serde_yaml::Value>,
+    #[serde(default)]
+    pub columns: Option<serde_yaml::Value>,
+    #[serde(default)]
+    pub allow_gaps: Option<serde_yaml::Value>,
+    /// The keys the rule was written with.
+    #[serde(skip)]
+    pub keys: Vec<String>,
+    /// The table a rule of `kind: interval_table` declares, without its id
+    /// and provenance.
+    #[serde(skip)]
+    pub interval_table: Option<Box<IntervalTableSpec>>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+impl<'de> Deserialize<'de> for RuleDefinition {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let mut keys = Vec::new();
+        // The derived reader: `remote` makes it an inherent function.
+        let mut rule = Self::deserialize(RecordKeys {
+            inner: deserializer,
+            keys: &mut keys,
+        })?;
+        rule.keys = keys;
+        rule.read_interval_table()
+            .map_err(serde::de::Error::custom)?;
+        Ok(rule)
+    }
+}
+
+impl RuleDefinition {
+    fn read_interval_table(&mut self) -> Result<(), String> {
+        if matches!(self.kind, Some(RuleKind::IntervalTable)) {
+            let table =
+                crate::interval_table::from_rule(self).map_err(|error| error.to_string())?;
+            self.interval_table = Some(Box::new(table));
+        } else if self.versions.iter().any(|version| version.rows.is_some()) {
+            return Err(format!(
+                "rule `{}` has a list under `values`; only `kind: interval_table` lists rows there, and any other kind maps whole numbers to values",
+                bounded_for_error(&self.name)
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct RuleVersion {
-    #[serde(default, alias = "from")]
     pub effective_from: Option<NaiveDate>,
-    #[serde(default, alias = "to")]
     pub effective_to: Option<NaiveDate>,
-    #[serde(default, deserialize_with = "deserialize_optional_string_like")]
     pub formula: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_parameter_value_map")]
     pub values: BTreeMap<i64, ScalarValueSpec>,
+    /// The rows an interval table lists under `values`, unread.
+    pub rows: Option<Vec<serde_yaml::Value>>,
+    /// The keys the version was written with.
+    pub keys: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for RuleVersion {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(expecting = "struct RuleVersion")]
+        struct Fields {
+            #[serde(default, alias = "from")]
+            effective_from: Option<NaiveDate>,
+            #[serde(default, alias = "to")]
+            effective_to: Option<NaiveDate>,
+            #[serde(default, deserialize_with = "deserialize_optional_string_like")]
+            formula: Option<String>,
+            #[serde(default)]
+            values: VersionValues,
+        }
+        let mut keys = Vec::new();
+        let fields = Fields::deserialize(RecordKeys {
+            inner: deserializer,
+            keys: &mut keys,
+        })?;
+        Ok(Self {
+            effective_from: fields.effective_from,
+            effective_to: fields.effective_to,
+            formula: fields.formula,
+            values: fields.values.map,
+            rows: fields.values.rows,
+            keys,
+        })
+    }
+}
+
+/// A version's `values`: a parameter's map from whole numbers to values, or
+/// an interval table's list of rows.
+#[derive(Default)]
+struct VersionValues {
+    map: BTreeMap<i64, ScalarValueSpec>,
+    rows: Option<Vec<serde_yaml::Value>>,
+}
+
+impl<'de> Deserialize<'de> for VersionValues {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct MapOrRows;
+
+        impl<'de> serde::de::Visitor<'de> for MapOrRows {
+            type Value = VersionValues;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map")
+            }
+
+            /// `values:` with nothing after it.
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(VersionValues::default())
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let map = deserialize_parameter_value_map(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok(VersionValues { map, rows: None })
+            }
+
+            fn visit_seq<A>(self, rows: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let rows = Vec::deserialize(serde::de::value::SeqAccessDeserializer::new(rows))?;
+                Ok(VersionValues {
+                    map: BTreeMap::new(),
+                    rows: Some(rows),
+                })
+            }
+        }
+
+        deserializer.deserialize_any(MapOrRows)
+    }
+}
+
+/// Wraps a struct's deserializer, then the visitor, map and key it hands
+/// over, to note each key in `keys`. It changes nothing the struct sees, so
+/// values, errors and their positions stay as they are without it.
+struct RecordKeys<'k, T> {
+    inner: T,
+    keys: &'k mut Vec<String>,
+}
+
+impl<'de, D: serde::Deserializer<'de>> serde::Deserializer<'de> for RecordKeys<'_, D> {
+    type Error = D::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_any(visitor)
+    }
+
+    fn deserialize_struct<V: serde::de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_struct(
+            name,
+            fields,
+            RecordKeys {
+                inner: visitor,
+                keys: self.keys,
+            },
+        )
+    }
+
+    fn deserialize_identifier<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_identifier(RecordKeys {
+            inner: visitor,
+            keys: self.keys,
+        })
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map enum ignored_any
+    }
+}
+
+impl<'de, V: serde::de::Visitor<'de>> serde::de::Visitor<'de> for RecordKeys<'_, V> {
+    type Value = V::Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.expecting(formatter)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        self.inner.visit_map(RecordKeys {
+            inner: map,
+            keys: self.keys,
+        })
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        self.inner.visit_seq(seq)
+    }
+
+    /// Reached for a key only: a struct is never written as text.
+    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Self::Value, E> {
+        self.keys.push(key.to_string());
+        self.inner.visit_str(key)
+    }
+}
+
+impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for RecordKeys<'_, A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        self.inner.next_key_seed(RecordKeys {
+            inner: seed,
+            keys: self.keys,
+        })
+    }
+
+    fn next_value_seed<S: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: S,
+    ) -> Result<S::Value, Self::Error> {
+        self.inner.next_value_seed(seed)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.inner.size_hint()
+    }
+}
+
+impl<'de, S: serde::de::DeserializeSeed<'de>> serde::de::DeserializeSeed<'de>
+    for RecordKeys<'_, S>
+{
+    type Value = S::Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        self.inner.deserialize(RecordKeys {
+            inner: deserializer,
+            keys: self.keys,
+        })
+    }
 }
 
 pub fn looks_like_rulespec_yaml(source: &str) -> bool {
@@ -2982,6 +3257,7 @@ impl RulesDocument {
                         ),
                     }
                 }
+                RuleKind::IntervalTable => (DeclaredAs::IntervalTable, "an interval table"),
                 RuleKind::DataRelation => (DeclaredAs::Relation, "a data relation"),
                 RuleKind::DerivedRelation => (DeclaredAs::Relation, "a derived relation"),
                 RuleKind::SourceRelation | RuleKind::Unsupported(_) => return None,
@@ -3034,6 +3310,7 @@ impl RulesDocument {
         for rule in &self.rules {
             let (kind, id_kind) = match rule.kind {
                 Some(RuleKind::Parameter) => ("parameter", "parameter id"),
+                Some(RuleKind::IntervalTable) => ("interval table", "interval table id"),
                 Some(
                     RuleKind::DataRelation | RuleKind::DerivedRelation | RuleKind::SourceRelation,
                 ) => ("relation", "relation id"),
@@ -3122,6 +3399,7 @@ impl RulesDocument {
         // order: `Some(spec)` replaces that rule's stub in place, while `None`
         // keeps the lowered scalar parameter untouched.
         let mut parameter_table_replacements: Vec<Option<IndexedParameterSpec>> = Vec::new();
+        let mut interval_tables = Vec::new();
         // The names a predicate reads as rules, as rule lowering does: every
         // derived rule, and a parameter that lowers to a rule (one with an
         // entity, or a computed formula). `lower_judgment_formula` drops the
@@ -3194,6 +3472,9 @@ impl RulesDocument {
                         }
                     }
                 }
+                RuleKind::IntervalTable => {
+                    interval_tables.push(rule.to_interval_table_spec()?);
+                }
                 RuleKind::DataRelation => {
                     rule.reject_top_level_arity()?;
                     let relation = rule.to_data_relation_spec()?;
@@ -3234,6 +3515,7 @@ impl RulesDocument {
                 *parameter = table_parameter;
             }
         }
+        program.interval_tables = interval_tables;
         diagnostics
             .extend(self.validate_data_relation_arguments(&mut explicit_relations, &program)?);
         self.apply_rule_ids(&mut program, &parameter_classes, &parameter_is_table);
@@ -3755,7 +4037,7 @@ impl RuleDefinition {
                 effective_from: self.effective_from,
                 effective_to: self.effective_to,
                 formula: self.formula.clone(),
-                values: BTreeMap::new(),
+                ..RuleVersion::default()
             }];
         }
         Vec::new()
@@ -3909,6 +4191,33 @@ impl RuleDefinition {
             // parameters lowered through the formula layer.
             corpus_citation_path: None,
             versions,
+        })
+    }
+
+    /// The table read with the rule, with the id and provenance a parameter
+    /// carries. Its rows are checked with the whole program.
+    fn to_interval_table_spec(&self) -> Result<IntervalTableSpec, RuleSpecError> {
+        // A formula calls the table by this name, so it is one identifier.
+        if !is_single_formula_token(&self.name, false) {
+            return Err(RuleSpecError::InvalidFormulaField {
+                name: self.name.clone(),
+                field: "name",
+                value: self.name.clone(),
+                expected: "identifier",
+            });
+        }
+        let table = match &self.interval_table {
+            Some(table) => (**table).clone(),
+            // Only a rule built in Rust is still unread.
+            None => crate::interval_table::from_rule(self).map_err(crate::spec::SpecError::from)?,
+        };
+        let (source, source_url) = self.effective_source();
+        Ok(IntervalTableSpec {
+            id: self.canonical_rule_id(),
+            source,
+            source_url,
+            corpus_citation_path: self.origin_citation_path.clone(),
+            ..table
         })
     }
 
@@ -4326,6 +4635,7 @@ impl RuleDefinition {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeclaredAs {
     Parameter,
+    IntervalTable,
     Rule,
     Relation,
 }
@@ -4524,7 +4834,7 @@ fn apply_source_relation_sets(
                             value: value_ref.to_string(),
                         })
                     }
-                    SetBindingKind::Derived => {
+                    SetBindingKind::IntervalTable | SetBindingKind::Derived => {
                         Err(RuleSpecError::SourceRelationSetValueNotExecutable {
                             name: rule.name.clone(),
                             value: value_ref.to_string(),
@@ -4542,7 +4852,7 @@ fn apply_source_relation_sets(
                         target: target_ref.to_string(),
                     })
                 }
-                SetBindingKind::Derived => {
+                SetBindingKind::IntervalTable | SetBindingKind::Derived => {
                     Err(RuleSpecError::SourceRelationSetTargetNotExecutable {
                         name: rule.name.clone(),
                         target: target_ref.to_string(),
@@ -4578,6 +4888,18 @@ fn apply_source_relation_sets(
                     && target_parameter.unit != value_parameter.unit
                 {
                     return Err(RuleSpecError::SourceRelationSetUnitMismatch {
+                        name: rule.name.clone(),
+                        target: target_ref.to_string(),
+                        value: value_ref.to_string(),
+                    });
+                }
+            }
+            SetBindingKind::IntervalTable => {
+                let value = &program.interval_tables[value_binding.index];
+                let target = &program.interval_tables[target_binding.index];
+                if target.columns != value.columns || target.boundary_dtype != value.boundary_dtype
+                {
+                    return Err(RuleSpecError::SourceRelationSetColumnsMismatch {
                         name: rule.name.clone(),
                         target: target_ref.to_string(),
                         value: value_ref.to_string(),
@@ -4662,6 +4984,15 @@ fn apply_source_relation_sets(
                 program.parameters[target.index].versions =
                     program.parameters[source].versions.clone();
             }
+            SetBindingKind::IntervalTable => {
+                // The rows mean what they say only under the settings they
+                // were written with.
+                let value = program.interval_tables[source].clone();
+                let target = &mut program.interval_tables[target.index];
+                target.rows = value.rows;
+                target.allow_gaps = value.allow_gaps;
+                target.versions = value.versions;
+            }
             SetBindingKind::Derived => {
                 let value = program.derived[source].clone();
                 let target = &mut program.derived[target.index];
@@ -4676,6 +5007,7 @@ fn apply_source_relation_sets(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SetBindingKind {
     Parameter,
+    IntervalTable,
     Derived,
 }
 
@@ -4683,6 +5015,7 @@ impl SetBindingKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Parameter => "parameter",
+            Self::IntervalTable => "interval_table",
             Self::Derived => "derived",
         }
     }
@@ -4702,6 +5035,16 @@ fn find_set_binding(program: &ProgramSpec, reference: &str) -> Option<SetBinding
     {
         return Some(SetBinding {
             kind: SetBindingKind::Parameter,
+            index,
+        });
+    }
+    if let Some(index) = program
+        .interval_tables
+        .iter()
+        .position(|table| table.id.as_deref() == Some(reference))
+    {
+        return Some(SetBinding {
+            kind: SetBindingKind::IntervalTable,
             index,
         });
     }
@@ -5102,6 +5445,7 @@ fn collect_scalar_relation_names(expr: &ScalarExprSpec, names: &mut HashSet<Stri
         | ScalarExprSpec::PeriodEnd => {}
         ScalarExprSpec::InputOrElse { default: _, .. } => {}
         ScalarExprSpec::ParameterLookup { index, .. }
+        | ScalarExprSpec::IntervalTable { input: index, .. }
         | ScalarExprSpec::Ceil { value: index }
         | ScalarExprSpec::Floor { value: index }
         | ScalarExprSpec::CalendarYearsToMonths { years: index } => {
@@ -5240,6 +5584,7 @@ fn visit_scalar_relations(
         | ScalarExprSpec::PeriodStart
         | ScalarExprSpec::PeriodEnd => {}
         ScalarExprSpec::ParameterLookup { index: value, .. }
+        | ScalarExprSpec::IntervalTable { input: value, .. }
         | ScalarExprSpec::Ceil { value }
         | ScalarExprSpec::Floor { value }
         | ScalarExprSpec::CalendarYearsToMonths { years: value } => {

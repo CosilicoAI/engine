@@ -178,6 +178,120 @@ fn known_rule_kinds_validate() {
     }
 }
 
+/// An `interval_table` is the one kind whose keys are closed, so the schema
+/// closes them for that kind alone. A table whose rows are wrong together, by
+/// a gap or an overlap, still deserializes.
+#[test]
+fn an_interval_table_is_closed_at_every_level_and_only_there() {
+    let v = module_validator();
+    let good = "format: rulespec/v1\nrules:\n  - name: bands\n    kind: interval_table\n    input: x\n    boundary_dtype: Money\n    rows: { lower_inclusive: true }\n    columns:\n      rate: { dtype: Rate, unit: null }\n    versions:\n      - effective_from: '2020-01-01'\n        values:\n          - key: 1\n            lower: 0\n            upper: null\n            values: { rate: 0.1 }\n";
+    assert_agrees(&v, "good", good);
+    assert!(engine_deserializes(good));
+    let edits = [
+        ("columns:\n", "columsn: 1\n    columns:\n"),
+        ("columns:\n", "dtype: Rate\n    columns:\n"),
+        ("columns:\n", "allow_gaps: true\n    columns:\n"),
+        ("columns:\n", "allow_gaps: maybe\n    columns:\n"),
+        (
+            "columns:\n",
+            "source: here\n    metadata: { any: 1 }\n    columns:\n",
+        ),
+        ("    input: x\n", ""),
+        ("input: x", "input: 3"),
+        ("input: x", "input: ' '"),
+        ("Money", "Text"),
+        ("Money", "money"),
+        ("Money", "Integer"),
+        ("dtype: Rate", "dtype: Rates"),
+        ("dtype: Rate", "dtype: Judgment"),
+        ("dtype: Rate, ", ""),
+        ("unit: null", "units: USD"),
+        ("lower_inclusive: true", "lower_inclusive: 1"),
+        ("lower_inclusive: true", "inclusive: true"),
+        (
+            "        values:\n",
+            "        formula: '1'\n        values:\n",
+        ),
+        (
+            "        values:\n",
+            "        effective_to: null\n        values:\n",
+        ),
+        ("effective_from: '2020-01-01'", "effective_to: '2020-01-01'"),
+        ("key: 1", "key: one"),
+        ("key: 1", "key: 1.5"),
+        ("key: 1", "key: -1"),
+        ("key: 1", "key: 9223372036854775808"),
+        ("key: 1", "id: 1"),
+        ("            lower: 0\n", ""),
+        ("            upper: null\n", ""),
+        ("lower: 0", "lower: zero"),
+        ("lower: 0", "lower: '0'"),
+        ("lower: 0", "lower: true"),
+        ("lower: 0", "lower: -5.5"),
+        (
+            "            upper: null\n",
+            "            upper: null\n            upper_inclusive: null\n",
+        ),
+        (
+            "            upper: null\n",
+            "            upper: null\n            upper_inclusive: true\n",
+        ),
+        (
+            "            upper: null\n",
+            "            upper: null\n            inclusive: true\n",
+        ),
+        ("{ rate: 0.1 }", "{ rate: null }"),
+        ("{ rate: 0.1 }", "{ rate: high }"),
+        ("{ rate: 0.1 }", "{ rate: [0.1] }"),
+        ("{ rate: 0.1 }", "{}"),
+        ("{ rate: 0.1 }", "{ rate: 0.1, other: 1 }"),
+        ("{ rate: 0.1 }", "[]"),
+    ];
+    for (from, to) in edits {
+        assert!(good.contains(from), "`{from}` is in the module");
+        assert_agrees(&v, &format!("{from} -> {to}"), &good.replacen(from, to, 1));
+    }
+    let versions = &good[good.find("    versions:").expect("versions")..];
+    for to in [
+        "",
+        "    versions: []\n",
+        "    versions: null\n",
+        "    versions: {}\n",
+    ] {
+        assert_agrees(&v, to, &good.replace(versions, to));
+    }
+
+    // Another kind still takes a key it does not read.
+    for extra in [
+        "input: 3",
+        "columns: x",
+        "rows: []",
+        "allow_gaps: maybe",
+        "colunms: 1",
+    ] {
+        for kind in ["parameter", "derived", "totally_new_kind"] {
+            assert_agrees(
+                &v,
+                extra,
+                &format!(
+                    "format: rulespec/v1\nrules:\n  - name: r\n    kind: {kind}\n    {extra}\n"
+                ),
+            );
+        }
+    }
+    for values in ["{ 0: 1 }", "[]", "[1]", "null", "3"] {
+        for kind in ["parameter", "derived"] {
+            assert_agrees(
+                &v,
+                values,
+                &format!(
+                    "format: rulespec/v1\nrules:\n  - name: r\n    kind: {kind}\n    versions:\n      - {{ effective_from: 2020-01-01, values: {values} }}\n"
+                ),
+            );
+        }
+    }
+}
+
 #[test]
 fn bad_source_sha256_is_rejected_by_pattern() {
     // The engine rejects a non-64-hex sha256 in `validate_module_metadata`

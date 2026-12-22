@@ -224,13 +224,40 @@ class InterfaceRelation(_Exact):
     provenance: RelationProvenance
 
 
+class InterfaceIntervalColumn(_Exact):
+    dtype: Literal["bool", "integer", "decimal", "text", "date"]
+    unit: str | None
+
+
+class InterfaceIntervalTable(_Exact):
+    """An interval table the program declares. Its rows are at
+    ``program.interval_tables``."""
+
+    name: str
+    id: str | None
+    boundary_dtype: Literal["integer", "decimal"]
+    columns: dict[str, InterfaceIntervalColumn]
+
+
 class ProgramInterface(_Exact):
-    """``program.interface``: the entity roster, input slots and relations
-    the engine derived from the program. Execution never reads it."""
+    """``program.interface``: the entity roster, input slots, relations and
+    interval tables the engine derived from the program. Execution never
+    reads it."""
 
     entities: list[InterfaceEntity]
     inputs: list[InterfaceInput]
     relations: list[InterfaceRelation]
+    # Omitted, never empty, when the program has none.
+    interval_tables: list[InterfaceIntervalTable] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_interval_tables(self, handler: SerializerFunctionWrapHandler):
+        # The engine refuses an artifact whose interface is written any other
+        # way than it writes it.
+        data = handler(self)
+        if not self.interval_tables:
+            data.pop("interval_tables", None)
+        return data
 
 
 class CompiledProgramBody(Program):
@@ -308,11 +335,77 @@ class LegacyCompiledProgramV2(BaseModel):
     metadata: LegacyCompiledProgramMetadataV2
 
 
+class IntervalRow(_Exact):
+    """One row of an interval table. Both bounds are always given, ``None``
+    for an open end; an inclusivity left out takes the table's default."""
+
+    key: int
+    lower: str | None
+    upper: str | None
+    lower_inclusive: bool | None = None
+    upper_inclusive: bool | None = None
+    values: dict[str, ScalarValue] = Field(default_factory=dict)
+
+    @model_serializer(mode="wrap")
+    def _write_both_bounds(self, handler: SerializerFunctionWrapHandler):
+        # A request is written without its ``None`` values, and the engine
+        # refuses a row that does not say what its bounds are.
+        return {**handler(self), "lower": self.lower, "upper": self.upper}
+
+
+class IntervalTableVersion(_Exact):
+    effective_from: date
+    effective_to: date | None = None
+    values: list[IntervalRow]
+
+
+class SetIntervalBound(_Exact):
+    """Give one end of one row a bound, as decimal text. ``effective_from``
+    names the version and may be left out when the table has one."""
+
+    kind: Literal["set_bound"] = "set_bound"
+    table: str
+    effective_from: date | None = None
+    key: int
+    end: Literal["lower", "upper"]
+    value: str
+    inclusive: bool | None = None
+
+
+class SetIntervalValue(_Exact):
+    """Change one cell. ``effective_from`` is as for ``SetIntervalBound``."""
+
+    kind: Literal["set_value"] = "set_value"
+    table: str
+    effective_from: date | None = None
+    key: int
+    column: str
+    value: ScalarValue
+
+
+class ReplaceIntervalTable(_Exact):
+    """Replace every version of a table, keeping its columns and defaults."""
+
+    kind: Literal["replace_table"] = "replace_table"
+    table: str
+    versions: list[IntervalTableVersion]
+
+
+IntervalTableOverride = Annotated[
+    SetIntervalBound | SetIntervalValue | ReplaceIntervalTable,
+    Field(discriminator="kind"),
+]
+"""One change a reform makes to an interval table, named by public id or
+name. A list applies in order and the engine checks the result, as it does a
+module's tables; a change that names something absent is an error."""
+
+
 class CompiledExecutionRequest(BaseModel):
     mode: ExecutionMode
     relation_binding: RelationBinding = "strict"
     dataset: Dataset
     queries: list[ExecutionQuery]
+    interval_table_overrides: list[IntervalTableOverride] = Field(default_factory=list)
 
 
 class ScalarOutput(BaseModel):

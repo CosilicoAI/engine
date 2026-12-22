@@ -13,14 +13,15 @@ use std::sync::Arc;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::interval_table::IntervalTableOp;
 use crate::model::{
     ComparisonOp, DerivedSemantics, JudgmentExpr, Program, RelatedValueRef, RelationDerivation,
     SCALAR_ENTITY, ScalarExpr, ScalarValue, Term,
 };
 use crate::relation_typing;
 use crate::spec::{
-    InputDeclarationSpec, InputElection, ProgramSpec, RelationPathStepSpec, ScalarValueSpec,
-    SpecError,
+    DTypeSpec, InputDeclarationSpec, InputElection, ProgramSpec, RelationPathStepSpec,
+    ScalarValueSpec, SpecError,
 };
 
 /// `program.interface`. Sets are sorted; `slot_entities` keeps tuple order
@@ -35,6 +36,34 @@ pub struct ProgramInterface {
     pub inputs: Vec<InterfaceInput>,
     /// One entry per declared relation, by name.
     pub relations: Vec<InterfaceRelation>,
+    /// One entry per interval table, by name, so a caller can tell what a
+    /// reform may change. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interval_tables: Vec<InterfaceIntervalTable>,
+}
+
+/// An interval table a program declares. Its rows are at
+/// `program.interval_tables`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(transform = require_every_key))]
+#[serde(deny_unknown_fields)]
+pub struct InterfaceIntervalTable {
+    pub name: String,
+    #[serde(deserialize_with = "required_nullable")]
+    pub id: Option<String>,
+    pub boundary_dtype: DTypeSpec,
+    pub columns: BTreeMap<String, InterfaceIntervalColumn>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(transform = require_every_key))]
+#[serde(deny_unknown_fields)]
+pub struct InterfaceIntervalColumn {
+    pub dtype: DTypeSpec,
+    #[serde(deserialize_with = "required_nullable")]
+    pub unit: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -600,10 +629,33 @@ pub(crate) fn derive_from_model(
         .collect::<Vec<_>>();
 
     let entities = entity_roster(program, &collector.slot_kinds, &inputs);
+    let mut interval_tables = program
+        .interval_tables
+        .values()
+        .map(|table| InterfaceIntervalTable {
+            name: table.name.clone(),
+            id: table.id.clone(),
+            boundary_dtype: DTypeSpec::from_model(&table.boundary_dtype),
+            columns: table
+                .columns
+                .iter()
+                .map(|(name, column)| {
+                    let column = InterfaceIntervalColumn {
+                        dtype: DTypeSpec::from_model(&column.dtype),
+                        unit: column.unit.clone(),
+                    };
+                    (name.clone(), column)
+                })
+                .collect(),
+        })
+        .collect::<Vec<_>>();
+    interval_tables.sort_by(|left, right| left.name.cmp(&right.name));
+
     Ok(ProgramInterface {
         entities,
         inputs,
         relations,
+        interval_tables,
     })
 }
 
@@ -845,6 +897,9 @@ impl Collector<'_> {
             ScalarExpr::Derived(name) => self.reference(name, flow, routing),
             ScalarExpr::ParameterLookup { parameter, index } => {
                 self.scalar(index, flow, routing, Demand::Integer, Some(parameter));
+            }
+            ScalarExpr::IntervalTable { input, .. } => {
+                self.scalar(input, flow, routing, Demand::Number, None);
             }
             ScalarExpr::Add(items) | ScalarExpr::Max(items) | ScalarExpr::Min(items) => {
                 for item in items {
@@ -1110,6 +1165,9 @@ fn comparison_demand(op: ComparisonOp, other: &ScalarExpr) -> Demand {
         | ScalarExpr::CountRelated { .. }
         | ScalarExpr::SumRelated { .. }
         | ScalarExpr::DaysBetween { .. } => Demand::Number,
+        ScalarExpr::IntervalTable { op, .. } if !matches!(op, IntervalTableOp::Value { .. }) => {
+            Demand::Number
+        }
         _ => Demand::None,
     }
 }
@@ -1214,6 +1272,7 @@ fn collect_scalar_relations(expr: &ScalarExpr, relations: &mut BTreeSet<String>)
         | ScalarExpr::PeriodStart
         | ScalarExpr::PeriodEnd => {}
         ScalarExpr::ParameterLookup { index: value, .. }
+        | ScalarExpr::IntervalTable { input: value, .. }
         | ScalarExpr::Ceil(value)
         | ScalarExpr::Floor(value)
         | ScalarExpr::CalendarYearsToMonths { years: value } => {

@@ -17,6 +17,7 @@ use crate::engine::{
     ArithmeticError, EvalError, checked_add, checked_div, checked_mul, checked_sub,
     decimal_tie_prefers, extreme_value_type_error, relation_member_outside_derived_relation,
 };
+use crate::interval_table::{IntervalTable, IntervalTableOp, TableValue};
 use crate::lazy::{
     Quoted, QuotedError, QuotedValue, RowError, RowErrors, RowMask, copied_rows, filled_rows,
     row_buffer, share_quoted,
@@ -77,7 +78,7 @@ impl DenseColumn {
 /// Numeric type the dense executor evaluates arithmetic in. `Decimal` is the
 /// canonical mode (exact, matches the sparse engine); `f64` trades exactness
 /// for roughly an order of magnitude in throughput for bulk microsimulation.
-trait DenseNum: Copy + PartialOrd {
+pub(crate) trait DenseNum: Copy + PartialOrd {
     const ZERO: Self;
 
     /// Arithmetic. The trait deliberately has no `std::ops` bounds, so generic
@@ -119,6 +120,8 @@ trait DenseNum: Copy + PartialOrd {
     fn tie_prefers(&self, other: &Self) -> bool;
     /// Wrap evaluated values in the column variant for this mode.
     fn into_column(values: Vec<Self>) -> DenseColumn;
+    /// The value as an error quotes it.
+    fn describe(self) -> String;
 }
 
 impl DenseNum for Decimal {
@@ -185,6 +188,10 @@ impl DenseNum for Decimal {
 
     fn into_column(values: Vec<Self>) -> DenseColumn {
         DenseColumn::Decimal(values)
+    }
+
+    fn describe(self) -> String {
+        self.normalize().to_string()
     }
 }
 
@@ -276,6 +283,10 @@ impl DenseNum for f64 {
 
     fn into_column(values: Vec<Self>) -> DenseColumn {
         DenseColumn::Float(values)
+    }
+
+    fn describe(self) -> String {
+        self.to_string()
     }
 }
 
@@ -637,6 +648,11 @@ enum CompiledScalarExpr {
         parameter: usize,
         index: Box<CompiledScalarExpr>,
     },
+    IntervalTable {
+        table: usize,
+        op: IntervalTableOp,
+        input: Box<CompiledScalarExpr>,
+    },
     Add(Vec<CompiledScalarExpr>),
     Sub(Box<CompiledScalarExpr>, Box<CompiledScalarExpr>),
     Mul(Box<CompiledScalarExpr>, Box<CompiledScalarExpr>),
@@ -741,6 +757,11 @@ enum CompiledRelatedScalarExpr {
     ParameterLookup {
         parameter: usize,
         index: Box<CompiledRelatedScalarExpr>,
+    },
+    IntervalTable {
+        table: usize,
+        op: IntervalTableOp,
+        input: Box<CompiledRelatedScalarExpr>,
     },
     Add(Vec<CompiledRelatedScalarExpr>),
     Sub(
@@ -1079,6 +1100,13 @@ pub enum SelectedVersion {
         effective_from: NaiveDate,
         effective_to: Option<NaiveDate>,
     },
+    IntervalTable {
+        name: String,
+        id: Option<String>,
+        version_index: usize,
+        effective_from: NaiveDate,
+        effective_to: Option<NaiveDate>,
+    },
 }
 
 /// Immutable fixed-law preparation. Historical inputs keep their observation
@@ -1226,6 +1254,7 @@ pub struct DenseCompiledProgram {
     root_inputs: Vec<String>,
     relations: Vec<DenseRelationSchema>,
     parameters: Vec<CompiledParameter>,
+    interval_tables: Vec<IntervalTable>,
     derived: Vec<CompiledDerived>,
     derived_index: HashMap<String, usize>,
     inline_scalars: Vec<InlineBody<CompiledScalarExpr>>,
@@ -1804,7 +1833,8 @@ impl DenseCompiledProgram {
             // expression, which refuses an over-periods reduction, and only an
             // aggregation or a relation's predicate reads one.
             CompiledScalarExpr::Inline(_) => false,
-            CompiledScalarExpr::ParameterLookup { index, .. } => {
+            CompiledScalarExpr::ParameterLookup { index, .. }
+            | CompiledScalarExpr::IntervalTable { input: index, .. } => {
                 self.scalar_reduces_over_periods(index, reduces)
             }
             CompiledScalarExpr::Add(items)
@@ -2340,6 +2370,7 @@ struct DenseCompiler<'a> {
     relation_index: HashMap<DenseRelationKey, usize>,
     relation_input_index: HashMap<(usize, String), usize>,
     parameters: Vec<CompiledParameter>,
+    interval_tables: Vec<IntervalTable>,
     parameter_index: HashMap<String, usize>,
     derived: Vec<CompiledDerived>,
     derived_index: HashMap<String, usize>,
@@ -2444,6 +2475,7 @@ impl<'a> DenseCompiler<'a> {
             relation_index: HashMap::new(),
             relation_input_index: HashMap::new(),
             parameters: Vec::new(),
+            interval_tables: Vec::new(),
             parameter_index: HashMap::new(),
             derived: Vec::new(),
             derived_index: HashMap::new(),
@@ -2578,6 +2610,7 @@ impl<'a> DenseCompiler<'a> {
                 SelectedVersion::UnversionedDerived { name, .. }
                 | SelectedVersion::Derived { name, .. } => (0, name.clone()),
                 SelectedVersion::Parameter { name, .. } => (1, name.clone()),
+                SelectedVersion::IntervalTable { name, .. } => (2, name.clone()),
             });
         DenseCompiledProgram {
             calculation_period: self.calculation_period,
@@ -2586,6 +2619,7 @@ impl<'a> DenseCompiler<'a> {
             root_inputs: self.root_inputs,
             relations: self.relations,
             parameters: self.parameters,
+            interval_tables: self.interval_tables,
             derived: self.derived,
             derived_index: self.derived_index,
             inline_scalars: self.inline_scalars,
@@ -3140,6 +3174,13 @@ impl<'a> DenseCompiler<'a> {
                     index: Box::new(self.compile_scalar_expr(derived_name, index)?),
                 })
             }
+            ScalarExpr::IntervalTable { table, op, input } => {
+                Ok(CompiledScalarExpr::IntervalTable {
+                    table: self.interval_table(table)?,
+                    op: op.clone(),
+                    input: Box::new(self.compile_scalar_expr(derived_name, input)?),
+                })
+            }
             ScalarExpr::Add(items) => Ok(CompiledScalarExpr::Add(
                 items
                     .iter()
@@ -3551,6 +3592,13 @@ impl<'a> DenseCompiler<'a> {
                     index: Box::new(self.compile_related_scalar(relation_index, index)?),
                 })
             }
+            ScalarExpr::IntervalTable { table, op, input } => {
+                Ok(CompiledRelatedScalarExpr::IntervalTable {
+                    table: self.interval_table(table)?,
+                    op: op.clone(),
+                    input: Box::new(self.compile_related_scalar(relation_index, input)?),
+                })
+            }
             ScalarExpr::Add(items) => Ok(CompiledRelatedScalarExpr::Add(
                 items
                     .iter()
@@ -3745,6 +3793,17 @@ impl<'a> DenseCompiler<'a> {
                         derived_name,
                         entity,
                         index,
+                    )?),
+                })
+            }
+            ScalarExpr::IntervalTable { table, op, input } => {
+                Ok(CompiledScalarExpr::IntervalTable {
+                    table: self.interval_table(table)?,
+                    op: op.clone(),
+                    input: Box::new(self.compile_current_scalar_expr(
+                        derived_name,
+                        entity,
+                        input,
                     )?),
                 })
             }
@@ -4213,6 +4272,37 @@ impl<'a> DenseCompiler<'a> {
         let index = self.parameters.len();
         self.parameters.push(CompiledParameter::new(parameter));
         self.parameter_index.insert(name.to_string(), index);
+        Ok(index)
+    }
+
+    fn interval_table(&mut self, name: &str) -> Result<usize, DenseCompileError> {
+        if let Some(index) = self
+            .interval_tables
+            .iter()
+            .position(|table| table.name == name)
+        {
+            return Ok(index);
+        }
+        let table = self.program.interval_tables.get(name).ok_or_else(|| {
+            DenseCompileError::Unsupported(format!("unknown interval table `{name}`"))
+        })?;
+        if let Some(period) = &self.calculation_period {
+            let (version_index, version) = table.version_at(period.start).ok_or_else(|| {
+                EvalError::MissingIntervalTableVersion {
+                    table: name.to_string(),
+                    at: period.start,
+                }
+            })?;
+            self.selected_versions.push(SelectedVersion::IntervalTable {
+                name: table.name.clone(),
+                id: table.id.clone(),
+                version_index,
+                effective_from: version.effective_from,
+                effective_to: version.effective_to,
+            });
+        }
+        let index = self.interval_tables.len();
+        self.interval_tables.push(table.clone());
         Ok(index)
     }
 }
@@ -4762,6 +4852,22 @@ fn eval_unary<N: DenseNum, E, A: ColumnAxis<N, E>>(
         result[row] = operation(values[row]);
     }
     Ok((N::into_column(result), errors))
+}
+
+/// An interval table operation. `period` selects the table's version, as it
+/// does a parameter's.
+fn eval_interval_table<N: DenseNum, E, A: ColumnAxis<N, E>>(
+    axis: &mut A,
+    table: &IntervalTable,
+    op: &IntervalTableOp,
+    input: &E,
+    period: &Period,
+    mask: &RowMask,
+) -> Flow<DenseEval> {
+    let mut errors = RowErrors::new();
+    let (values, live) = numeric_operand::<N, E, A>(axis, input, mask, &mut errors)?;
+    let column = read_interval_table(table, op, &values, &live, period, &mut errors)?;
+    Ok((column, errors))
 }
 
 /// `calendar_years_to_months`: whole Integer or exactly integral Decimal
@@ -5357,6 +5463,12 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
                     &mut errors,
                 )?;
                 Ok((column, errors))
+            }
+            CompiledScalarExpr::IntervalTable { table, op, input } => {
+                let program = self.program;
+                let period = program.law_period(self.period);
+                let table = &program.interval_tables[*table];
+                eval_interval_table::<N, _, _>(self, table, op, input.as_ref(), period, mask)
             }
             CompiledScalarExpr::Add(items) => eval_add::<N, _, _>(self, items, mask),
             CompiledScalarExpr::Sub(left, right) => {
@@ -6103,6 +6215,21 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
                 )?;
                 Ok((column, errors))
             }
+            CompiledRelatedScalarExpr::IntervalTable { table, op, input } => {
+                let program = self.program;
+                let period = program.law_period(self.period);
+                eval_interval_table::<N, _, _>(
+                    &mut RelatedAxis {
+                        executor: self,
+                        relation,
+                    },
+                    &program.interval_tables[*table],
+                    op,
+                    input.as_ref(),
+                    period,
+                    mask,
+                )
+            }
             CompiledRelatedScalarExpr::Add(items) => eval_add::<N, _, _>(
                 &mut RelatedAxis {
                     executor: self,
@@ -6721,6 +6848,9 @@ impl<'a, N: DenseNum> LifetimeExecutor<'a, N> {
                 let column = self.invariant_top_n_column(per_period, &mut live, &mut errors)?;
                 Ok((column, errors))
             }
+            CompiledScalarExpr::IntervalTable { table, op, input } => {
+                self.interval_table_node(*table, op, input, mask)
+            }
             CompiledScalarExpr::Add(items) => eval_add::<N, _, _>(self, items, mask),
             CompiledScalarExpr::Sub(left, right) => {
                 eval_binary::<N, _, _>(self, left, right, mask, N::try_sub)
@@ -7091,6 +7221,39 @@ impl<'a, N: DenseNum> LifetimeExecutor<'a, N> {
         Ok(result?)
     }
 
+    /// An interval table operation, under the law a parameter lookup here
+    /// uses: the reference period's or, inside a reduction-bearing top-N
+    /// count, one that every period agrees on.
+    fn interval_table_node(
+        &mut self,
+        table: usize,
+        op: &IntervalTableOp,
+        input: &CompiledScalarExpr,
+        mask: &RowMask,
+    ) -> Flow<DenseEval> {
+        let program = self.program;
+        let table = &program.interval_tables[table];
+        let reference = self.period_executors[self.reference_period].period;
+        if !self.invariant_count_context {
+            let period = program.law_period(reference);
+            return eval_interval_table::<N, _, _>(self, table, op, input, period, mask);
+        }
+        let mut errors = RowErrors::new();
+        let (values, mut live) = numeric_operand::<N, _, _>(self, input, mask, &mut errors)?;
+        let mut per_period = Vec::with_capacity(self.period_executors.len());
+        for executor in &self.period_executors {
+            let period = program.law_period(executor.period);
+            let mut read = RowErrors::new();
+            per_period.push(read_interval_table(
+                table, op, &values, &live, period, &mut read,
+            )?);
+            live = live.without(&read)?;
+            errors.absorb(read);
+        }
+        let column = self.invariant_top_n_column(per_period, &mut live, &mut errors)?;
+        Ok((column, errors))
+    }
+
     /// The reference (chronologically last) period's column, after failing
     /// each row of `live` whose value differs in an earlier period. Columns
     /// compare in their own dtype.
@@ -7361,7 +7524,8 @@ fn nested_over_periods_kind(expr: &CompiledScalarExpr) -> Option<OverPeriodsKind
         | CompiledScalarExpr::SumRelated { .. }
         | CompiledScalarExpr::ExtremeRelated { .. }
         | CompiledScalarExpr::SingleRelated { .. } => None,
-        CompiledScalarExpr::ParameterLookup { index, .. } => nested_over_periods_kind(index),
+        CompiledScalarExpr::ParameterLookup { index, .. }
+        | CompiledScalarExpr::IntervalTable { input: index, .. } => nested_over_periods_kind(index),
         CompiledScalarExpr::Add(items)
         | CompiledScalarExpr::Max(items)
         | CompiledScalarExpr::Min(items) => items.iter().find_map(nested_over_periods_kind),
@@ -7802,6 +7966,88 @@ fn lookup_parameter_dense<N: DenseNum>(
             }
         },
     )
+}
+
+/// Read `table` for the live rows' values. A value no row covers fails its
+/// row, as on the explain path. The column's dtype is the operation's, even
+/// when no row is live.
+fn read_interval_table<N: DenseNum>(
+    table: &IntervalTable,
+    op: &IntervalTableOp,
+    values: &[N],
+    live: &RowMask,
+    period: &Period,
+    errors: &mut RowErrors,
+) -> Result<DenseColumn, EvalError> {
+    let len = values.len();
+    let prepared = table.prepare::<N>(op, period.start);
+    if let Err(error) = &prepared {
+        errors.record_all(live, error);
+    }
+    // Hands each answer to the column it belongs in, with no buffer between.
+    let mut each = |put: &mut dyn FnMut(usize, TableValue<'_, N>)| {
+        let Ok(prepared) = &prepared else { return };
+        for row in live.rows() {
+            match prepared.read(values[row]) {
+                Ok((_, value)) => put(row, value),
+                Err(error) => errors.record(row, error),
+            }
+        }
+    };
+    Ok(match table.result_dtype(op) {
+        DType::Integer => {
+            let mut column = filled_rows(len, 0)?;
+            each(&mut |row, value| {
+                if let TableValue::Integer(value) = value {
+                    column[row] = value;
+                }
+            });
+            DenseColumn::Integer(column)
+        }
+        DType::Decimal => {
+            let mut column = filled_rows(len, N::ZERO)?;
+            each(&mut |row, value| match value {
+                TableValue::Number(value) => column[row] = value,
+                TableValue::Integer(value) => column[row] = N::from_integer(value),
+                TableValue::Bool(_) | TableValue::Text(_) | TableValue::Date(_) => {}
+            });
+            N::into_column(column)
+        }
+        DType::Bool | DType::Judgment => {
+            let mut column = filled_rows(len, false)?;
+            each(&mut |row, value| {
+                if let TableValue::Bool(value) = value {
+                    column[row] = value;
+                }
+            });
+            DenseColumn::Bool(column)
+        }
+        DType::Text => {
+            let mut column = filled_rows(len, empty_text())?;
+            let mut shared = HashMap::<String, Arc<str>>::new();
+            each(&mut |row, value| {
+                if let TableValue::Text(value) = value {
+                    if let Some(text) = shared.get(value) {
+                        column[row] = Arc::clone(text);
+                    } else {
+                        let text: Arc<str> = Arc::from(value);
+                        column[row] = Arc::clone(&text);
+                        shared.insert(value.to_string(), text);
+                    }
+                }
+            });
+            DenseColumn::Text(column)
+        }
+        DType::Date => {
+            let mut column = filled_rows(len, NaiveDate::default())?;
+            each(&mut |row, value| {
+                if let TableValue::Date(value) = value {
+                    column[row] = value;
+                }
+            });
+            DenseColumn::Date(column)
+        }
+    })
 }
 
 /// The running `min`/`max` of each root row over its related rows' values:

@@ -26,6 +26,20 @@ processes queries and their outputs in request order.
   (`parameter_key_shape`). A parameter's name and public id must each be
   distinct from every derived rule's name and public id
   (`parameter_derived_collision`).
+- **An interval table operation reads one row.** It evaluates its input as a
+  number, takes the table version covering the period's start, as a parameter
+  lookup does, and then the row that covers the value. Compilation has
+  checked that no two rows cover one value. A value no row covers fails
+  naming the table and the value, and a period no version covers fails as it
+  does for a parameter. `band` yields an integer, `value` its column's dtype
+  (a whole number in a decimal column is a decimal), `lower` and `upper` the
+  type of the table's bounds, and `interpolate` and `marginal` decimals.
+  `interpolate` returns the row's own values at its ends and
+  `start + (end - start) * (x - lower) / (upper - lower)` between them.
+  `marginal` adds the lower rows' full slices, lowest first, and then the
+  covering row's rate times `x - lower`. The trace lists each operation once,
+  with the row it used, and for `marginal` the rows below it, under
+  `interval_table_reads`. A table cannot be queried as an output.
 - **Member outputs are evaluated per instance.** When input records give the
   query id a single kind and a requested rule belongs to another entity kind,
   Explain tries each id the dataset identifies with the rule's kind.
@@ -168,9 +182,10 @@ processes queries and their outputs in request order.
   the final step to end at the candidate's kind
   (`tests/relation_paths_surface.rs`, `tests/relation_paths.rs`).
 - **An error fails the (query, output) it occurs in.** Division by zero, a
-  missing input, a missing parameter cell, a non-integral parameter key and a
-  type error are all errors of the evaluation that reaches them. Nothing that
-  evaluation does not reach can fail it.
+  missing input, a missing parameter cell, a non-integral parameter key, a
+  value no interval table row covers and a type error are all errors of the
+  evaluation that reaches them. Nothing that evaluation does not reach can
+  fail it.
 - **Once a request passes validation and dataset binding, it fails if and
   only if any of its (query, output) evaluations fails,** and the reported
   error is the first failure in query order, then output order. Validation
@@ -283,9 +298,9 @@ cannot change a result. It scans every branch, so a listed construct that only
 dead branches reach still runs on the fast path. It does not look inside
 relation aggregations (`count`, `sum`, `min`/`max`, `only`), which fast
 evaluates row by row on the explain interpreter; one that yields a date sends
-the request to explain. Date values are not listed either (date literals, date inputs
-and date-valued parameters), although fast declines them when a live row
-reaches them.
+the request to explain. Date values are not listed either (date literals,
+date inputs, and date-valued parameters and interval table columns), although
+fast declines them when a live row reaches them.
 
 ## Dense contract
 
@@ -417,7 +432,9 @@ example). Such an `n` has no per-period value, so it is evaluated once in the
 lifetime context with caches of its own: values inside its reductions keep each
 period, a bare input outside them must be period-invariant as for any lifetime
 value, and a parameter lookup outside them is made in every period and must
-agree, failing the row with `OverPeriodsTopNPeriodVarying` otherwise. In the
+agree, failing the row with `OverPeriodsTopNPeriodVarying` otherwise. An
+interval table operation outside them is made in every period and must agree
+in the same way. In the
 lifetime context, requested outputs and derived rules referenced outside a
 reduction are checked against the reference period's start: the chronologically
 last supplied period. A row that reaches a

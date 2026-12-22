@@ -1508,6 +1508,7 @@ impl EvidenceCollector<'_> {
                 slots,
             ),
             ScalarExpr::ParameterLookup { index, .. }
+            | ScalarExpr::IntervalTable { input: index, .. }
             | ScalarExpr::Ceil(index)
             | ScalarExpr::Floor(index)
             | ScalarExpr::CalendarYearsToMonths { years: index } => {

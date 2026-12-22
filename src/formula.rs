@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::str::FromStr;
 use thiserror::Error;
 
+use crate::interval_table::IntervalTableOp;
 use crate::spec::{
     ComparisonOpSpec, DTypeSpec, DerivedSemanticsSpec, DerivedSpec, DerivedVersionSpec,
     ExpressionSize, ExtremeSpec, IndexedParameterSpec, JudgmentExprSpec, OverPeriodsKindSpec,
@@ -460,6 +461,13 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 // AST
 // ---------------------------------------------------------------------------
 
+/// The callee of `table.method(args)`.
+#[derive(Clone, Debug)]
+pub struct TableMethod {
+    pub table: String,
+    pub method: String,
+}
+
 #[derive(Clone, Debug)]
 pub enum Expr {
     LitInt(i64),
@@ -478,6 +486,14 @@ pub enum Expr {
     },
     Call {
         func: String,
+        args: Vec<Expr>,
+    },
+    /// `table.method(args)`: an operation on an interval table, the only
+    /// thing a formula calls through a name. The names are boxed so that a
+    /// node is no larger for them: the parser keeps nodes in the frames each
+    /// level of a formula repeats.
+    MethodCall {
+        callee: Box<TableMethod>,
         args: Vec<Expr>,
     },
     FieldAccess {
@@ -1161,22 +1177,31 @@ impl Parser {
         })
     }
 
+    /// Only a name, or `table.method`, can be called. Out of line, like
+    /// [`call_expr`]: every level of a formula has a `parse_postfix` frame.
+    #[inline(never)]
+    fn check_callee(&self, callee: &Expr) -> Result<(), FormulaError> {
+        let named = match callee {
+            Expr::Var(_) => true,
+            Expr::FieldAccess { obj, .. } => matches!(**obj, Expr::Var(_)),
+            _ => false,
+        };
+        if named {
+            return Ok(());
+        }
+        let tok = self.peek(0);
+        Err(FormulaError::parse(
+            tok.line,
+            tok.col,
+            "can only call named functions".to_string(),
+        ))
+    }
+
     fn parse_postfix(&mut self) -> Result<Parsed, FormulaError> {
         let mut expr = self.parse_primary()?;
         loop {
             if self.at(&[TokType::LParen]) {
-                // Call — expr must be a Var
-                let func = match &expr.expr {
-                    Expr::Var(name) => name.clone(),
-                    _ => {
-                        let tok = self.peek(0).clone();
-                        return Err(FormulaError::parse(
-                            tok.line,
-                            tok.col,
-                            "can only call named functions".to_string(),
-                        ));
-                    }
-                };
+                self.check_callee(&expr.expr)?;
                 let open = self.consume(TokType::LParen)?;
                 let mut args = Vec::new();
                 let mut depth = 0;
@@ -1192,7 +1217,7 @@ impl Parser {
                 }
                 self.consume(TokType::RParen)?;
                 expr = Parsed {
-                    expr: Expr::Call { func, args },
+                    expr: call_expr(expr.expr, args),
                     depth: self.within_bound(1 + depth, &open)?,
                 };
             } else if self.at(&[TokType::Dot]) {
@@ -1274,6 +1299,25 @@ impl Parser {
                 ),
             )),
         }
+    }
+}
+
+/// `callee(args)`, for a callee [`Parser::check_callee`] let through.
+#[inline(never)]
+fn call_expr(callee: Expr, args: Vec<Expr>) -> Expr {
+    match callee {
+        Expr::Var(func) => Expr::Call { func, args },
+        Expr::FieldAccess { obj, field } => match *obj {
+            Expr::Var(table) => Expr::MethodCall {
+                callee: Box::new(TableMethod {
+                    table,
+                    method: field,
+                }),
+                args,
+            },
+            other => unreachable!("a callee is a name, not {other:?}"),
+        },
+        other => unreachable!("a callee is a name, not {other:?}"),
     }
 }
 
@@ -1571,15 +1615,21 @@ fn literal_to_scalar_value(e: &Expr) -> Result<ScalarValueSpec, FormulaError> {
 }
 
 fn parse_dtype(s: Option<&str>) -> DTypeSpec {
-    match s {
-        Some("Judgment") | Some("judgment") => DTypeSpec::Judgment,
-        Some("Boolean") | Some("Bool") | Some("boolean") | Some("bool") => DTypeSpec::Bool,
-        Some("Integer") | Some("integer") | Some("int") => DTypeSpec::Integer,
-        Some("Money") | Some("money") | Some("Rate") | Some("rate") | Some("Decimal")
-        | Some("decimal") | Some("float") => DTypeSpec::Decimal,
-        Some("Text") | Some("text") | Some("String") | Some("string") => DTypeSpec::Text,
-        Some("Date") | Some("date") => DTypeSpec::Date,
-        _ => DTypeSpec::Decimal,
+    s.and_then(dtype_named).unwrap_or(DTypeSpec::Decimal)
+}
+
+/// The type a RuleSpec `dtype` spells, or `None` for a name that is not one.
+pub(crate) fn dtype_named(name: &str) -> Option<DTypeSpec> {
+    match name {
+        "Judgment" | "judgment" => Some(DTypeSpec::Judgment),
+        "Boolean" | "Bool" | "boolean" | "bool" => Some(DTypeSpec::Bool),
+        "Integer" | "integer" | "int" => Some(DTypeSpec::Integer),
+        "Money" | "money" | "Rate" | "rate" | "Decimal" | "decimal" | "float" => {
+            Some(DTypeSpec::Decimal)
+        }
+        "Text" | "text" | "String" | "string" => Some(DTypeSpec::Text),
+        "Date" | "date" => Some(DTypeSpec::Date),
+        _ => None,
     }
 }
 
@@ -1762,6 +1812,7 @@ impl LowerCtx {
                     || self.is_relation_call(func, args)
                     || args.iter().any(|arg| self.scoped_construct(arg))
             }
+            Expr::MethodCall { args, .. } => args.iter().any(|arg| self.scoped_construct(arg)),
             Expr::BinOp { left, right, .. } => {
                 let term =
                     |expr: &Expr| matches!(expr, Expr::Var(name) if self.term(name).is_some());
@@ -2059,6 +2110,19 @@ impl<'a> LoweringSize<'a> {
                 }
                 _ => Size::default(),
             },
+            // The value to look up, then column names.
+            Expr::MethodCall { callee, args } => {
+                let (value, columns) = args.split_at(usize::from(!args.is_empty()));
+                one + Size::text(&callee.table)
+                    + value.iter().map(|arg| self.scalar(arg)).sum::<Size>()
+                    + columns
+                        .iter()
+                        .map(|column| match column {
+                            Expr::LitStr(name) => Size::text(name),
+                            _ => Size::default(),
+                        })
+                        .sum::<Size>()
+            }
             Expr::Cond {
                 condition,
                 then_expr,
@@ -2700,6 +2764,7 @@ fn lower_to_scalar(e: &Expr, ctx: &LowerCtx) -> Result<ScalarExprSpec, FormulaEr
                 return Err(FormulaError::lower(format!("unknown function `{}`", func)));
             }
         },
+        Expr::MethodCall { callee, args } => lower_table_operation(callee, args, ctx)?,
         Expr::Cond {
             condition,
             then_expr,
@@ -2762,6 +2827,50 @@ fn lower_to_scalar(e: &Expr, ctx: &LowerCtx) -> Result<ScalarExprSpec, FormulaEr
             ctx.lower_role_read(term, name)?
         }
     })
+}
+
+/// `table.method(x, "column", ...)`. Whether the table exists, has those
+/// columns and allows the operation is checked with the whole program
+/// (`interval_table::check_operation`), since another module can declare it.
+#[inline(never)]
+fn lower_table_operation(
+    TableMethod { table, method }: &TableMethod,
+    args: &[Expr],
+    ctx: &LowerCtx,
+) -> Result<ScalarExprSpec, FormulaError> {
+    let refuse = |problem: String| {
+        FormulaError::lower(format!(
+            "[interval_table_operation] `{table}.{method}(...)`: {problem}"
+        ))
+    };
+    ctx.reject_term_name(table, "called as an interval table")?;
+    let Some((input, columns)) = args.split_first() else {
+        return Err(refuse(
+            "the first argument is the value to look up, as in `table.band(x)`".to_string(),
+        ));
+    };
+    let columns = columns
+        .iter()
+        .map(|column| match column {
+            Expr::LitStr(name) => Ok(name.clone()),
+            _ => Err(refuse(
+                "a column is named in quotes, as in `table.value(x, \"rate\")`".to_string(),
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let op = IntervalTableOp::from_call(method, columns).map_err(refuse)?;
+    Ok(ScalarExprSpec::IntervalTable {
+        table: table.clone(),
+        op,
+        input: Box::new(lower_to_scalar(input, ctx)?),
+    })
+}
+
+#[inline(never)]
+fn not_a_judgment(TableMethod { table, method }: &TableMethod) -> FormulaError {
+    FormulaError::lower(format!(
+        "[interval_table_operation] `{table}.{method}(...)`: an interval table operation is not a judgment; compare it, as in `table.value(x, \"exempt\") == true`"
+    ))
 }
 
 /// The relation and field of a `relation.field` argument, or `None` for any
@@ -2865,6 +2974,7 @@ fn promote_ints_to_decimal(expr: &mut ScalarExprSpec) {
         // Don't descend into:
         //   * Comparisons (operands compare by their own type)
         //   * ParameterLookup index (always Integer)
+        //   * IntervalTable input (compared with the table's bounds)
         //   * CalendarYearsToMonths years (exact whole-year units)
         //   * CountRelated / SumRelated / ExtremeRelated / SingleRelated
         //     (aggregators)
@@ -3105,6 +3215,7 @@ fn lower_to_judgment(e: &Expr, ctx: &LowerCtx) -> Result<JudgmentExprSpec, Formu
                 )));
             }
         },
+        Expr::MethodCall { callee, .. } => return Err(not_a_judgment(callee)),
         _ => {
             return Err(FormulaError::lower(format!(
                 "expression shape not supported in judgment position: {:?}",
@@ -3151,7 +3262,9 @@ fn count_non_exhaustive_matches(expr: &Expr) -> usize {
             count_non_exhaustive_matches(left) + count_non_exhaustive_matches(right)
         }
         Expr::UnaryOp { operand, .. } => count_non_exhaustive_matches(operand),
-        Expr::Call { args, .. } => args.iter().map(count_non_exhaustive_matches).sum(),
+        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
+            args.iter().map(count_non_exhaustive_matches).sum()
+        }
         Expr::FieldAccess { obj, .. } => count_non_exhaustive_matches(obj),
         Expr::Index { target, index } => {
             count_non_exhaustive_matches(target) + count_non_exhaustive_matches(index)
@@ -3214,6 +3327,11 @@ fn reserved_variable_names(expr: &Expr) -> HashSet<String> {
             Expr::BinOp { left, right, .. } => {
                 collect(left, names);
                 collect(right, names);
+            }
+            Expr::MethodCall { args, .. } => {
+                for arg in args {
+                    collect(arg, names);
+                }
             }
             Expr::UnaryOp { operand, .. } => collect(operand, names),
             Expr::FieldAccess { obj, .. } => collect(obj, names),
@@ -4180,7 +4298,7 @@ mod depth_tests {
             | Expr::Var(_) => Vec::new(),
             Expr::BinOp { left, right, .. } => vec![left, right],
             Expr::UnaryOp { operand, .. } => vec![operand],
-            Expr::Call { args, .. } => args.iter().collect(),
+            Expr::Call { args, .. } | Expr::MethodCall { args, .. } => args.iter().collect(),
             Expr::FieldAccess { obj, .. } => vec![obj],
             Expr::Index { target, index } => vec![target, index],
             Expr::Cond {
@@ -4235,6 +4353,11 @@ mod depth_tests {
             ("calendar_years_to_months(a + 1)", false),
             ("calendar_years_to_months(max(a, 3)) > 0", true),
             ("max(r.long_field) + len(r.long_field)", false),
+            (
+                "table.interpolate(max(a, 3), \"start\", \"end\") + 1",
+                false,
+            ),
+            ("table.band(match a: _ => 1) > 0", true),
             ("match (match 'é': 'b' => 'a' _ => ''): _ => 1", false),
             ("1.25", false),
             ("match 'ñ': 'a' => 'b' 'é' => 'z'", false),

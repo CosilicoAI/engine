@@ -6,6 +6,9 @@ use thiserror::Error;
 
 use crate::compile::CompiledProgramArtifact;
 use crate::engine::{CacheKey, Engine, EvalError};
+use crate::interval_table::{
+    IntervalRowSpec, IntervalTableOp, IntervalTableOverride, apply_overrides,
+};
 use crate::model::{DerivedSemantics, JudgmentOutcome};
 use crate::spec::{
     ComparisonOpSpec, DTypeSpec, DatasetBindingOptions, DatasetSpec, DerivedSemanticsSpec,
@@ -54,6 +57,11 @@ pub struct CompiledExecutionRequest {
     /// counterfactual. A rule named more than once takes its last pin.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pins: Vec<RulePin>,
+    /// Changes to the program's interval tables for this request, applied in
+    /// order before the pins and checked as a module's tables are. Naming a
+    /// table, version, row or column the program does not have is an error.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interval_table_overrides: Vec<IntervalTableOverride>,
 }
 
 /// One rule pin: `rule` is the derived rule's name, `value` the literal it
@@ -222,6 +230,9 @@ pub enum DerivedTraceNode {
         /// Exact temporal parameter cells read while executing this node.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         parameter_reads: Vec<TraceParameterRead>,
+        /// Interval table rows read while executing this node.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        interval_table_reads: Vec<TraceIntervalTableRead>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         selected_year_reads: Vec<TraceSelectedYearRead>,
         /// Derived edges actually traversed. Every key resolves in this trace.
@@ -248,6 +259,9 @@ pub enum DerivedTraceNode {
         executed_expression: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         parameter_reads: Vec<TraceParameterRead>,
+        /// Interval table rows read while executing this node.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        interval_table_reads: Vec<TraceIntervalTableRead>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         selected_year_reads: Vec<TraceSelectedYearRead>,
         dependencies: Vec<String>,
@@ -283,6 +297,33 @@ pub struct TraceParameterRead {
     pub value: ScalarValueSpec,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    pub effective_from: NaiveDate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_to: Option<NaiveDate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+}
+
+/// One interval table operation and the rows it used.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TraceIntervalTableRead {
+    /// Public table identity (durable `id` when present, otherwise name).
+    pub table: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub op: IntervalTableOp,
+    /// The decimal text of the value looked up.
+    pub input: String,
+    /// The key of the row that covers `input`.
+    pub key: i64,
+    /// That row, after every row below it when the operation is `marginal`,
+    /// which charges those rows too.
+    pub rows: Vec<IntervalRowSpec>,
+    pub value: ScalarValueSpec,
     pub effective_from: NaiveDate,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_to: Option<NaiveDate>,
@@ -650,6 +691,8 @@ pub fn execute_compiled_request(
     let mut program = artifact.program;
     // Check caller-built artifacts before pinning copies an expression.
     program.check_expressions()?;
+    apply_overrides(&mut program, &request.interval_table_overrides)
+        .map_err(crate::spec::SpecError::from)?;
     match apply_pins(&mut program, &request.pins) {
         Ok(()) => {}
         Err(ApiError::Spec(error @ crate::spec::SpecError::InvalidDecimal { .. })) => {
@@ -1085,6 +1128,12 @@ fn trace_node(
         })
         .collect();
 
+    let interval_table_reads = instance
+        .execution
+        .interval_table_reads
+        .iter()
+        .map(|read| trace_interval_table_read(program, read))
+        .collect();
     let selected_year_reads = instance
         .execution
         .selected_year_reads
@@ -1119,6 +1168,7 @@ fn trace_node(
             source_url: derived.source_url.clone(),
             executed_expression: format_scalar_expression(program, expr),
             parameter_reads,
+            interval_table_reads,
             selected_year_reads,
             dependencies,
             not_evaluated_dependencies,
@@ -1140,6 +1190,7 @@ fn trace_node(
             source_url: derived.source_url.clone(),
             executed_expression: format_judgment_expression(program, expr),
             parameter_reads,
+            interval_table_reads,
             selected_year_reads,
             dependencies,
             not_evaluated_dependencies,
@@ -1149,6 +1200,47 @@ fn trace_node(
         _ => return None,
     };
     Some(node)
+}
+
+fn trace_interval_table_read(
+    program: &crate::model::Program,
+    read: &crate::engine::IntervalTableTraceRead,
+) -> TraceIntervalTableRead {
+    let table = program
+        .interval_tables
+        .get(&read.table)
+        .expect("an evaluated interval table remains in the program");
+    let version = table
+        .versions
+        .iter()
+        .find(|version| version.effective_from == read.effective_from)
+        .expect("an evaluated version remains in its table");
+    let last = version
+        .rows
+        .iter()
+        .position(|row| row.key == read.key)
+        .expect("an evaluated row remains in its version");
+    let first = match read.op {
+        IntervalTableOp::Marginal { .. } => 0,
+        _ => last,
+    };
+    TraceIntervalTableRead {
+        table: public_parameter_key(program, &read.table),
+        name: table.name.clone(),
+        id: table.id.clone(),
+        op: read.op.clone(),
+        input: read.input.normalize().to_string(),
+        key: read.key,
+        rows: version.rows[first..=last]
+            .iter()
+            .map(IntervalRowSpec::from_model)
+            .collect(),
+        value: ScalarValueSpec::from_model(read.value.clone()),
+        effective_from: version.effective_from,
+        effective_to: version.effective_to,
+        source: table.source.clone(),
+        source_url: table.source_url.clone(),
+    }
 }
 
 fn trace_skip_reason(reason: crate::engine::TraceSkipReason) -> NotEvaluatedReason {
@@ -1175,11 +1267,14 @@ fn trace_instance_key(
     format!("{public}@entity:{encoded_entity}")
 }
 
+/// The public id of the parameter or interval table `name`. No two share a
+/// name.
 fn public_parameter_key(program: &crate::model::Program, name: &str) -> String {
-    program
-        .parameters
-        .get(name)
-        .and_then(|parameter| parameter.id.clone())
+    let parameter = program.parameters.get(name).map(|parameter| &parameter.id);
+    let table = || program.interval_tables.get(name).map(|table| &table.id);
+    parameter
+        .or_else(table)
+        .and_then(Clone::clone)
         .unwrap_or_else(|| name.to_string())
 }
 
@@ -1221,6 +1316,10 @@ fn format_scalar_expression(
             "{}[{}]",
             public_parameter_key(program, parameter),
             format_scalar_expression(program, index)
+        ),
+        ScalarExpr::IntervalTable { table, op, input } => op.describe(
+            &public_parameter_key(program, table),
+            &format_scalar_expression(program, input),
         ),
         ScalarExpr::Add(items) | ScalarExpr::Max(items) | ScalarExpr::Min(items) => {
             let (name, separator) = match expr {

@@ -417,6 +417,88 @@
       ],
       "type": "object"
     },
+    "IntervalColumnSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "dtype": {
+          "$ref": "#/$defs/DTypeSpec"
+        },
+        "unit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "dtype"
+      ],
+      "type": "object"
+    },
+    "IntervalRowDefaults": {
+      "additionalProperties": false,
+      "description": "A table's default for the ends of its rows. Half-open unless it says\notherwise: a row includes its lower end and excludes its upper end.",
+      "properties": {
+        "lower_inclusive": {
+          "default": true,
+          "type": "boolean"
+        },
+        "upper_inclusive": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "IntervalRowSpec": {
+      "additionalProperties": false,
+      "description": "Both bounds are always written, `null` for an open end, so a forgotten one\nis an error here as it is in a module.",
+      "properties": {
+        "key": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "lower": {
+          "description": "The decimal text of the row's lower bound. `null` leaves it open.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lower_inclusive": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "upper": {
+          "description": "The decimal text of the row's upper bound. `null` leaves it open.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "upper_inclusive": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "values": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ScalarValueSpec"
+          },
+          "default": {},
+          "type": "object"
+        }
+      },
+      "required": [
+        "key",
+        "lower",
+        "upper"
+      ],
+      "type": "object"
+    },
     "IntervalSpec": {
       "properties": {
         "end": {
@@ -431,6 +513,212 @@
       "required": [
         "start",
         "end"
+      ],
+      "type": "object"
+    },
+    "IntervalTableOp": {
+      "description": "What a formula asks of a table for one value.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "`t.band(x)`: the key of the row that covers `x`.",
+          "properties": {
+            "kind": {
+              "const": "band",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`t.value(x, \"column\")`: that row's cell.",
+          "properties": {
+            "column": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "value",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "column"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`t.interpolate(x, \"start\", \"end\")`: the point between that row's two\ncells at `x`'s distance along the row.",
+          "properties": {
+            "end": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "interpolate",
+              "type": "string"
+            },
+            "start": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "start",
+            "end"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`t.lower(x)`: that row's lower bound.",
+          "properties": {
+            "kind": {
+              "const": "lower",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`t.upper(x)`: that row's upper bound.",
+          "properties": {
+            "kind": {
+              "const": "upper",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`t.marginal(x, \"rate\")`: the sum over rows up to `x` of the row's rate\ntimes the part of `x` that falls in the row.",
+          "properties": {
+            "column": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "marginal",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "column"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "IntervalTableSpec": {
+      "additionalProperties": false,
+      "description": "One interval table in a compiled program (`program.interval_tables`).",
+      "properties": {
+        "allow_gaps": {
+          "description": "The law leaves values between rows uncovered. Looking one up is still\nan error.",
+          "type": "boolean"
+        },
+        "boundary_dtype": {
+          "$ref": "#/$defs/DTypeSpec",
+          "description": "`integer` or `decimal`."
+        },
+        "columns": {
+          "additionalProperties": {
+            "$ref": "#/$defs/IntervalColumnSpec"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "corpus_citation_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input": {
+          "description": "What the bounds measure, such as `taxable_income`. A label for\nreaders, like a parameter's `indexed_by`: a formula always writes the\nvalue it looks up.",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "rows": {
+          "$ref": "#/$defs/IntervalRowDefaults",
+          "default": {
+            "lower_inclusive": true,
+            "upper_inclusive": false
+          },
+          "description": "Which ends a row includes when it does not say so itself."
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "versions": {
+          "items": {
+            "$ref": "#/$defs/IntervalTableVersionSpec"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "input",
+        "boundary_dtype",
+        "versions"
+      ],
+      "type": "object"
+    },
+    "IntervalTableVersionSpec": {
+      "additionalProperties": false,
+      "description": "The whole table in force over one date range.",
+      "properties": {
+        "effective_from": {
+          "format": "date",
+          "type": "string"
+        },
+        "effective_to": {
+          "format": "date",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "values": {
+          "items": {
+            "$ref": "#/$defs/IntervalRowSpec"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "effective_from",
+        "values"
       ],
       "type": "object"
     },
@@ -1068,6 +1356,13 @@
           },
           "type": "array"
         },
+        "interval_tables": {
+          "description": "Law whose rows are keyed by ranges of a number\n([`crate::interval_table`]).",
+          "items": {
+            "$ref": "#/$defs/IntervalTableSpec"
+          },
+          "type": "array"
+        },
         "module": {
           "anyOf": [
             {
@@ -1414,6 +1709,31 @@
             "kind",
             "parameter",
             "index"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An operation on the row of an interval table that covers `input`.",
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            },
+            "kind": {
+              "const": "interval_table",
+              "type": "string"
+            },
+            "op": {
+              "$ref": "#/$defs/IntervalTableOp"
+            },
+            "table": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "table",
+            "op",
+            "input"
           ],
           "type": "object"
         },

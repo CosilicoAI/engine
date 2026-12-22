@@ -420,6 +420,47 @@
             "effective_from"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "effective_from": {
+              "format": "date",
+              "type": "string"
+            },
+            "effective_to": {
+              "format": "date",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "interval_table",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "version_index": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "name",
+            "version_index",
+            "effective_from"
+          ],
+          "type": "object"
         }
       ]
     }

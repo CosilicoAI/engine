@@ -323,7 +323,8 @@ fn collect_scalar_dependencies(
             dependencies.insert(name.clone());
         }
         ScalarExprSpec::RoleInput { .. } => {}
-        ScalarExprSpec::ParameterLookup { index, .. } => {
+        ScalarExprSpec::ParameterLookup { index, .. }
+        | ScalarExprSpec::IntervalTable { input: index, .. } => {
             collect_scalar_dependencies(index, dependencies, relation_dependencies);
         }
         ScalarExprSpec::Add { items }

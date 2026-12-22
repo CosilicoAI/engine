@@ -54,6 +54,9 @@ Supported rule kinds in the current Rust loader:
 - `parameter` rules with `indexed_by` and versioned `values` encode source
   tables/scales as addressable parameter cells. `indexed_by` is required for
   every `values` table. Formulas reference them with `table_name[index_expr]`.
+- `interval_table`: source tables whose rows are ranges of a number. Formulas
+  read them through operations such as `table.value(x, "rate")`. See
+  [interval tables](rulespec-format.md#interval-tables).
 - `derived`: entity-scoped scalar or judgment outputs.
 - `data_relation`: executable runtime predicate declarations with
   `data_relation.arity` and a `data_relation.arguments` list declaring one
@@ -79,12 +82,12 @@ Supported rule kinds in the current Rust loader:
 `kind` describes the record's schema and lowering behavior. Source/legal
 semantics live in `source_relation.type`, not in `kind`. The supported
 source-relation types are `defines`, `delegates`, `implements`, `sets`,
-`amends`, `restates`, and `cites`. Executable `parameter` and `derived` rules
+`amends`, `restates`, and `cites`. Executable `parameter`, `interval_table` and `derived` rules
 implicitly define their own durable outputs, so explicit `defines` records are
 only needed for span-level provenance that is not otherwise represented by an
 executable rule.
 
-Parameter and derived versions may declare an inclusive `effective_to` in
+Parameter, interval table and derived versions may declare an inclusive `effective_to` in
 addition to `effective_from`. Runtime selection uses the query period's start
 date and chooses the latest version whose complete range contains that date.
 After a bounded version expires, it does not remain as a fallback: a gap before
@@ -966,6 +969,63 @@ rules:
       basis:
         delegation: us:regulations/7-cfr/273/9#snap_state_standard_utility_allowance_delegation
 ```
+
+A `sets` relation can also put a local `interval_table` in an upstream one's
+place. The two must have the same columns, units and type of bounds. The
+upstream table keeps its name, public id and source, and takes the local
+table's versions with its `rows` and `allow_gaps` settings, since a row's
+unwritten inclusivity comes from them.
+
+### Reforming an interval table
+
+A reform to an [interval table](rulespec-format.md#interval-tables) is a list
+of overrides. Each names the table by public id or name:
+
+```json
+[
+  { "kind": "set_bound", "table": "levy_schedule", "key": 1, "end": "upper", "value": "12000" },
+  { "kind": "set_bound", "table": "levy_schedule", "key": 2, "end": "lower", "value": "12000" },
+  { "kind": "set_value", "table": "levy_schedule", "key": 3, "column": "rate",
+    "value": { "kind": "decimal", "value": "0.35" } }
+]
+```
+
+- `set_bound` gives one end of one row a bound, as decimal text, with an
+  optional `inclusive`.
+- `set_value` changes one cell.
+- `replace_table` replaces every version with its `versions`, so a reform can
+  change the number of rows. Its rows are written as a compiled artifact
+  writes them: bounds are decimal text, `null` for an open end, and neither may
+  be left out. The table keeps its columns, its `rows` settings and its
+  `allow_gaps`.
+
+`set_bound` and `set_value` take the version's `effective_from`, which may be
+left out only when the table has one version. The list applies in order and
+the result is checked once, by the checks a module's tables meet, so the two
+overrides that move a shared bound can pass together where either alone
+leaves a gap or an overlap. An override that names a table, version, row or
+column the program does not have is an error.
+
+Name the table the formulas read. A `sets` relation copies the local table's
+rows into the upstream table when the program compiles, so an override of the
+local one afterwards changes no answer.
+
+There are three ways to apply a list:
+
+- `CompiledExecutionRequest.interval_table_overrides`, for one request to
+  `run-compiled`, wasm or `execute_compiled_request`. They apply before the
+  pins.
+- `CompiledProgramArtifact::with_interval_table_overrides`, which gives a
+  compiled program of its own. It has no `source_closure`, since its modules
+  compile to another program.
+- In Python, `interval_table_overrides=` on `AxiomRulesEngine.run_compiled`
+  and on `CompiledDenseProgram.from_file`, `from_composed_file` and
+  `from_artifact_file`, with the models `SetIntervalBound`,
+  `SetIntervalValue` and `ReplaceIntervalTable`.
+
+`program.interface.interval_tables` in a compiled artifact lists each table's
+name, public id, type of bounds and columns. The rows are at
+`program.interval_tables`.
 
 ### Mutual exclusivity: `exactly_one`
 
