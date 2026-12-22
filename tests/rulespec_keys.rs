@@ -67,16 +67,112 @@ fn unknown_keys_and_aliases() {
     exercise(BASE, None, &[]);
     let source = BASE
         .replace("kind:", "proof: {}\n    kind:")
-        .replace("to:", "effective_form: x, effective_until:");
+        .replace("to:", "effective_form: x, formulla: x, effective_until:");
+    // Nothing tells which end of the period a wrong date key meant.
+    let dates = "use `effective_from` for the first day or `effective_to` for the last day";
     exercise(
         &source,
         None,
         &[
-            "rules[0].proof",
-            "rules[0].versions[0].effective_form`; did you mean `effective_from`",
-            "rules[0].versions[0].effective_until`; did you mean `effective_to`",
+            "rules[0].proof\"",
+            &format!("rules[0].versions[0].effective_form\"; {dates}"),
+            "rules[0].versions[0].formulla\"; did you mean `formula`?",
+            &format!("rules[0].versions[0].effective_until\"; {dates}"),
         ],
     );
+}
+
+#[test]
+fn messages_bound_and_escape_what_they_quote() {
+    let long = "k".repeat(2_000);
+    let short = format!("{}… (2000 bytes)", &long[..64]);
+    let source = BASE.replace("kind:", &format!("? {long}\n    : 1\n    kind:"));
+    let expected = format!("unknown key \"rules[0].{short}\"");
+    exercise(&source, None, &[expected.as_str()]);
+
+    let source = BASE.replace("kind:", "\"a\\nb\": 1\n    kind:");
+    exercise(&source, None, &["unknown key \"rules[0].a\\nb\""]);
+
+    let source = BASE.replace("name: p", &format!("name: {long}\n    formula: 1"));
+    let expected = format!("rule \"{short}\": rules[0].formula conflicts");
+    exercise(&source, Some(&expected), &[]);
+}
+
+#[test]
+fn lowering_errors_add_the_unknown_keys_of_their_rule() {
+    let other = "  - {name: q, kind: parameter, stray: 1, from: 2025-01-01, formula: '1'}\n";
+    for (known, typo, reason, hint) in [
+        (
+            "from:",
+            "effective_form:",
+            "without effective_from",
+            "use `effective_from` for the first day",
+        ),
+        (
+            "formula:",
+            "formulla:",
+            "has no formula version",
+            "did you mean `formula`?",
+        ),
+        (
+            "kind:",
+            "kindd:",
+            "must declare `kind`",
+            "did you mean `kind`?",
+        ),
+    ] {
+        let source = format!("{}{other}", BASE.replace(known, typo));
+        exercise(&source, Some(reason), &[]);
+        exercise(&source, Some(hint), &[]);
+        let message = lower_rulespec_str(&source).unwrap_err().to_string();
+        assert!(!message.contains("stray"), "{message}");
+    }
+}
+
+#[test]
+fn null_fields_conflict_with_nothing() {
+    for key in ["from", "effective_from", "to", "effective_to", "formula"] {
+        let source = BASE.replace("versions:", &format!("{key}:\n    versions:"));
+        exercise(&source, None, &[]);
+    }
+    let source = BASE.replace("formula:", "values: , formula:");
+    exercise(&source, None, &[]);
+    let table = BASE
+        .replace("kind: parameter", "kind: parameter\n    indexed_by: size")
+        .replace("formula: '1'", "formula: null, values: {1: 10}");
+    exercise(&table, None, &[]);
+}
+
+#[test]
+fn reject_nested_relation_arguments() {
+    let module = |arguments: &str| {
+        format!(
+            "format: rulespec/v1
+rules:
+  - name: member_of
+    kind: data_relation
+    data_relation: {{arity: 2, arguments: {arguments}}}
+"
+        )
+    };
+    for arguments in [
+        "[Person, Household]",
+        "[{entity: Person, name: member}, {entity: Household}]",
+    ] {
+        let document: RulesDocument = serde_yaml::from_str(&module(arguments)).unwrap();
+        let relation = document.rules[0].data_relation.as_ref().unwrap();
+        assert_eq!(relation.arguments, ["Person", "Household"]);
+    }
+    for arguments in [
+        "[[Person]]",
+        "[[Person], [Household]]",
+        "[[Person, Household], [Household]]",
+    ] {
+        let message = lower_rulespec_str(&module(arguments))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("DataRelationArgumentRef"), "{message}");
+    }
 }
 
 #[test]

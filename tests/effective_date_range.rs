@@ -236,7 +236,7 @@ fn a_rule_level_date_beside_versions_is_refused() {
                 match lower_rulespec_str(&yaml) {
                     Err(RuleSpecError::InvalidKey { message, .. }) => assert_eq!(
                         message,
-                        format!("rule `subject`: rules[2].{field} conflicts with versions"),
+                        format!("rule \"subject\": rules[2].{field} conflicts with versions"),
                     ),
                     other => panic!("{kind:?}: expected a conflict, got {other:?}\n---\n{yaml}"),
                 }

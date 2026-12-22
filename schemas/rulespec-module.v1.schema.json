@@ -874,6 +874,7 @@
           },
           "verification": true,
           "versions": {
+            "description": "Dated entries. Beside a non-empty list, the loader rejects a rule-level `effective_from`, `from`, `effective_to`, `to` or `formula`.",
             "items": {
               "additionalProperties": true,
               "properties": {
@@ -914,7 +915,7 @@
                       "boolean"
                     ]
                   },
-                  "description": "Indexed parameter table: integer keys (as strings in JSON) to bare scalar values. Distinct from the tagged ScalarValueSpec in compiled artifacts.",
+                  "description": "Indexed parameter table: integer keys (as strings in JSON) to bare scalar values. Distinct from the tagged ScalarValueSpec in compiled artifacts. If any version of a rule has `values`, the loader rejects a version that has no values or that has a `formula`.",
                   "propertyNames": {
                     "pattern": "^-?\\d+$"
                   },

@@ -65,13 +65,21 @@ The loader rejects YAML merge keys (`<<`) anywhere, including inside
 `metadata`. Write the supplied fields explicitly. With a non-empty `versions`
 list, put dates (`effective_from` or `from`, `effective_to` or `to`) and
 `formula` on the entries only. If any entry has `values`, every entry must
-have a non-empty `values` table and none may have a `formula`.
+have a non-empty `values` table and none may have a `formula`. An empty
+(null) field counts as absent.
 
 Unknown rule and version keys produce an `unknown_rulespec_key` warning
 with the module, rule and key path. For example, use `effective_to` for
-the end date. A misspelling such as `effective_until` has no effect.
-`RuleSpecLoweringOptions::strict()` makes these warnings errors, including
-in imports. Put tool records such as `proof` inside rule `metadata`.
+the end date. A misspelling such as `effective_until` has no effect. A lowering
+error that names such a rule also lists its unknown keys. Put tool records such
+as `proof` inside rule `metadata`.
+
+The `compile` and `compile-composed` commands print the warning, and Rust
+callers get it in `diagnostics` or on standard error. The Python wrapper, the
+dense extension and the WebAssembly build do not show it. Only Rust code can
+turn these warnings into errors, with `RuleSpecLoweringOptions::strict()`, which
+covers imports too. The loader still drops unknown keys in `derived_relation`,
+`source_relation` and `data_relation` without a warning.
 
 ## Interpretations
 

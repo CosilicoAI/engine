@@ -496,6 +496,12 @@ pub enum RuleSpecError {
     PluralCorpusCitationPaths { path: String },
     #[error("RuleSpec module `{path}`: {message}")]
     InvalidKey { path: String, message: String },
+    /// Lowering failed on a rule that also has unknown keys, which may be why.
+    #[error("{error}\n{keys}")]
+    WithUnknownKeys {
+        error: Box<RuleSpecError>,
+        keys: RuleSpecDiagnosticReport,
+    },
     #[error("strict RuleSpec validation failed:\n{0}")]
     StrictDiagnostics(RuleSpecDiagnosticReport),
 }
@@ -1263,14 +1269,8 @@ pub struct SourceRef {
 #[serde(untagged)]
 enum DataRelationArgumentRef {
     Entity(String),
-    Named(NamedArgument),
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct NamedArgument {
-    entity: String,
-    #[serde(rename = "name", default)]
-    _name: Option<serde::de::IgnoredAny>,
+    // Keep the fields here: a separate struct would also read a list.
+    Named { entity: String },
 }
 
 fn deserialize_data_relation_arguments<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -1282,8 +1282,9 @@ where
     Ok(arguments
         .into_iter()
         .map(|argument| match argument {
-            DataRelationArgumentRef::Entity(entity) => entity,
-            DataRelationArgumentRef::Named(argument) => argument.entity,
+            DataRelationArgumentRef::Entity(entity) | DataRelationArgumentRef::Named { entity } => {
+                entity
+            }
         })
         .collect())
 }
@@ -1587,6 +1588,11 @@ fn field_names<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
 }
 
 fn suggestion(key: &str, names: &[&str]) -> String {
+    // The spelling does not tell which end of the period the author meant.
+    if key.starts_with("effective") {
+        return "; use `effective_from` for the first day or `effective_to` for the last day"
+            .to_string();
+    }
     // Field names are ASCII. Bound the edit distance work for long keys.
     let closest = names
         .iter()
@@ -1612,6 +1618,11 @@ fn suggestion(key: &str, names: &[&str]) -> String {
     }
 }
 
+/// Whether `node` gives `key` a value. The reader takes null as absent.
+fn has_value(node: &serde_yaml::Value, key: &str) -> bool {
+    node.get(key).is_some_and(|value| !value.is_null())
+}
+
 fn has_merge(value: &serde_yaml::Value) -> bool {
     use serde_yaml::Value;
     match value {
@@ -1632,9 +1643,11 @@ impl RulesDocument {
         let rule_fields = field_names::<RuleDefinition>();
         let version_fields = field_names::<RuleVersion>();
         for (i, (rule, node)) in self.rules.iter().zip(rules).enumerate() {
+            // Names are not checked yet, so bound and escape what is quoted.
+            let name = bounded_for_error(&rule.name);
             let invalid = |message: String| RuleSpecError::InvalidKey {
                 path: path.to_string(),
-                message: format!("rule `{}`: {message}", rule.name),
+                message: format!("rule {name:?}: {message}"),
             };
             let mut inspect = |node: &serde_yaml::Value, prefix: String, fields: &[&str]| {
                 let Some(map) = node.as_mapping() else {
@@ -1651,15 +1664,13 @@ impl RulesDocument {
                         continue;
                     }
                     let hint = suggestion(&spelling, fields);
+                    let key = format!("{prefix}.{}", bounded_for_error(&spelling));
                     self.key_diagnostics.push(RuleSpecDiagnostic {
                         code: RuleSpecDiagnosticCode::UnknownKey,
                         path: path.to_string(),
                         rule: rule.name.clone(),
                         occurrences: 1,
-                        message: format!(
-                            "rule `{}`: unknown key `{prefix}.{spelling}`{hint}",
-                            rule.name
-                        ),
+                        message: format!("rule {name:?}: unknown key {key:?}{hint}"),
                     });
                 }
             };
@@ -1668,15 +1679,15 @@ impl RulesDocument {
                 continue;
             }
             for key in ["effective_from", "from", "effective_to", "to", "formula"] {
-                if node.get(key).is_some() {
+                if has_value(node, key) {
                     return Err(invalid(format!("rules[{i}].{key} conflicts with versions")));
                 }
             }
             let versions = &node["versions"];
-            let table = (0..rule.versions.len()).any(|j| versions[j].get("values").is_some());
+            let table = (0..rule.versions.len()).any(|j| has_value(&versions[j], "values"));
             for (j, version) in rule.versions.iter().enumerate() {
                 let prefix = format!("rules[{i}].versions[{j}]");
-                if table && versions[j].get("formula").is_some() {
+                if table && has_value(&versions[j], "formula") {
                     return Err(invalid(format!("{prefix}.formula conflicts with values")));
                 }
                 if table && version.values.is_empty() {
@@ -3279,6 +3290,36 @@ impl RulesDocument {
     }
 
     pub fn to_program_spec_with_options(
+        &self,
+        options: RuleSpecLoweringOptions,
+    ) -> Result<RuleSpecLoweringOutcome, RuleSpecError> {
+        self.lower(options)
+            .map_err(|error| self.with_unknown_keys(error))
+    }
+
+    /// Add the unknown keys of the rule that `error` names in backticks. A
+    /// misspelled key is often why a rule does not lower.
+    fn with_unknown_keys(&self, error: RuleSpecError) -> RuleSpecError {
+        if self.key_diagnostics.is_empty() || matches!(error, RuleSpecError::StrictDiagnostics(_)) {
+            return error;
+        }
+        let text = error.to_string();
+        let diagnostics: Vec<_> = self
+            .key_diagnostics
+            .iter()
+            .filter(|diagnostic| text.contains(&format!("`{}`", diagnostic.rule)))
+            .cloned()
+            .collect();
+        if diagnostics.is_empty() {
+            return error;
+        }
+        RuleSpecError::WithUnknownKeys {
+            error: Box::new(error),
+            keys: RuleSpecDiagnosticReport { diagnostics },
+        }
+    }
+
+    fn lower(
         &self,
         options: RuleSpecLoweringOptions,
     ) -> Result<RuleSpecLoweringOutcome, RuleSpecError> {
@@ -6298,7 +6339,7 @@ fn fixture_key_mutations() {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             let key = format!("probe_{seed:x}");
             node[key.as_str()] = true.into();
-            expected.push(format!("`{prefix}.{key}`"));
+            expected.push(format!("\"{prefix}.{key}\""));
         };
         let rules = raw["rules"].as_sequence_mut().unwrap();
         for (i, rule) in rules.iter_mut().enumerate() {
@@ -6381,7 +6422,12 @@ fn module_properties_match_serde() {
     check::<RuleVersion>(&r["versions"]["items"]);
     check::<SourceRef>(&r["sources"]["items"]);
     check::<DataRelationRef>(&r["data_relation"]);
-    check::<NamedArgument>(&r["data_relation"]["properties"]["arguments"]["items"]["oneOf"][1]);
+    // An untagged variant has no field list to ask for, so name the keys here.
+    let argument = &r["data_relation"]["properties"]["arguments"]["items"]["oneOf"][1];
+    assert_eq!(
+        keys(&argument["properties"]),
+        BTreeSet::from(["entity", "name"])
+    );
     check::<DerivedRelationRef>(&r["derived_relation"]);
     check::<RelationPathStepSpec>(&r["derived_relation"]["properties"]["source_path"]["items"]);
     check::<SourceRelationRef>(&r["source_relation"]);
