@@ -251,11 +251,14 @@ fn an_interval_table_is_closed_at_every_level_and_only_there() {
         assert!(good.contains(from), "`{from}` is in the module");
         assert_agrees(&v, &format!("{from} -> {to}"), &good.replacen(from, to, 1));
     }
+    // A list left empty reads as an empty one, for every kind. `serde_yaml`
+    // refuses a written `null` there, which the parsed document can't tell
+    // from an empty value.
     let versions = &good[good.find("    versions:").expect("versions")..];
     for to in [
         "",
         "    versions: []\n",
-        "    versions: null\n",
+        "    versions:\n",
         "    versions: {}\n",
     ] {
         assert_agrees(&v, to, &good.replace(versions, to));
