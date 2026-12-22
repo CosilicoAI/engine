@@ -1033,13 +1033,15 @@ fn unit_spec_schema() -> Value {
 /// A `rules[]` entry — [`crate::rulespec::RuleDefinition`]. `name` is the only
 /// required field; `kind` is required by the *loader* (a missing kind is an
 /// error) but is modeled here as optional-with-open-string because its
-/// hand-written deserializer accepts any string. Unknown keys (e.g.
-/// `metadata`) are ignored.
+/// hand-written deserializer accepts any string. Lowering diagnoses unknown keys.
 fn rule_definition_schema() -> Value {
+    let mut versions = nullable_array(rule_version_schema());
+    versions["description"] = json!(
+        "Dated entries. Beside a non-empty list, the loader rejects a rule-level `effective_from`, `from`, `effective_to`, `to` or `formula`."
+    );
     json!({
         "type": "object",
-        // RuleDefinition has no deny_unknown_fields; per-rule `metadata:` and
-        // other tooling keys deserialize and are ignored.
+        // Compatibility mode allows unknown fields with a diagnostic.
         "additionalProperties": true,
         "required": ["name"],
         "properties": {
@@ -1086,6 +1088,7 @@ fn rule_definition_schema() -> Value {
             "source_relation": nullable_object(source_relation_ref_schema()),
             // Free-form; parsed as an opaque YAML value and not interpreted by
             // the engine.
+            "metadata": true,
             "verification": true,
             // Top-level `arity` deserializes but is rejected at lowering
             // (TopLevelArityUnsupported); real arity goes under
@@ -1100,7 +1103,7 @@ fn rule_definition_schema() -> Value {
             "from": date_schema(),
             "to": date_schema(),
             "formula": string_like_schema(),
-            "versions": nullable_array(rule_version_schema())
+            "versions": versions
         }
     })
 }
@@ -1232,7 +1235,7 @@ fn rule_version_schema() -> Value {
             // and integer-string keys below.
             "values": {
                 "type": "object",
-                "description": "Indexed parameter table: integer keys (as strings in JSON) to bare scalar values. Distinct from the tagged ScalarValueSpec in compiled artifacts.",
+                "description": "Indexed parameter table: integer keys (as strings in JSON) to bare scalar values. Distinct from the tagged ScalarValueSpec in compiled artifacts. If any version of a rule has `values`, the loader rejects a version that has no values or that has a `formula`.",
                 "propertyNames": { "pattern": "^-?\\d+$" },
                 "additionalProperties": {
                     "type": ["string", "number", "boolean"]

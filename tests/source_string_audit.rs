@@ -26,6 +26,15 @@ fn document() -> Value {
     })
 }
 
+/// The first rule with these versions, which hold its dates and its value.
+fn set_versions(document: &mut Value, versions: Value) {
+    let rule = document["rules"][0].as_object_mut().unwrap();
+    for field in ["effective_from", "formula"] {
+        rule.remove(field);
+    }
+    rule.insert("versions".to_string(), versions);
+}
+
 fn source_text(document: &Value) -> String {
     let mut source = serde_yaml::to_value(document).unwrap();
     if let Some(rules) = source
@@ -200,16 +209,22 @@ fn raw_rule_names_reject_each_source_marker_in_normal_and_table_writers() {
             let mut source = document();
             source["rules"][0]["name"] = json!(marker);
             if body == "version" {
-                source["rules"][0]["versions"] = json!([{
-                    "effective_from": "2020-01-01",
-                    "formula": "7"
-                }]);
+                set_versions(
+                    &mut source,
+                    json!([{
+                        "effective_from": "2020-01-01",
+                        "formula": "7"
+                    }]),
+                );
             } else if body == "table" {
                 source["rules"][0]["indexed_by"] = json!("bucket");
-                source["rules"][0]["versions"] = json!([{
-                    "effective_from": "2020-01-01",
-                    "values": {"0": 7}
-                }]);
+                set_versions(
+                    &mut source,
+                    json!([{
+                        "effective_from": "2020-01-01",
+                        "values": {"0": 7}
+                    }]),
+                );
             }
             let error = CompiledProgramArtifact::from_rulespec_str(&source_text(&source))
                 .expect_err("an unsafe name must fail");
@@ -330,10 +345,13 @@ fn table_text_values_and_enum_type_labels_cannot_become_declarations() {
         let mut source = document();
         source["rules"][0]["dtype"] = json!(format!("Enum[{marker}]"));
         source["rules"][0]["indexed_by"] = json!("bucket");
-        source["rules"][0]["versions"] = json!([{
-            "effective_from": "2020-01-01",
-            "values": {"0": marker}
-        }]);
+        set_versions(
+            &mut source,
+            json!([{
+                "effective_from": "2020-01-01",
+                "values": {"0": marker}
+            }]),
+        );
         let artifact = compile(&source);
         assert_eq!(artifact.program.parameters.len(), 1);
         assert!(artifact.program.derived.is_empty());
@@ -387,10 +405,13 @@ fn table_stub_metadata_quotes_all_source_markers() {
         for field in ["dtype", "unit", "indexed_by", "source", "source_url"] {
             source["rules"][0][field] = json!(marker);
         }
-        source["rules"][0]["versions"] = json!([{
-            "effective_from": "2020-01-01",
-            "values": {"0": 7}
-        }]);
+        set_versions(
+            &mut source,
+            json!([{
+                "effective_from": "2020-01-01",
+                "values": {"0": 7}
+            }]),
+        );
         let artifact = compile(&source);
         assert_only_amount(&artifact);
         let parameter = &artifact.program.parameters[0];

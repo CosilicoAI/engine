@@ -61,6 +61,34 @@ Rule records share these fields:
   inclusive `effective_to`, and either a `formula` (expression source) or,
   for indexed parameters, a `values` table.
 
+The loader rejects YAML merge keys (`<<`) anywhere, including inside
+`metadata`. Write the supplied fields explicitly. With a non-empty `versions`
+list, put dates (`effective_from` or `from`, `effective_to` or `to`) and
+`formula` on the entries only. If any entry has `values`, every entry must
+have a non-empty `values` table and none may have a `formula`. An empty
+(null) field counts as absent.
+
+Unknown rule and version keys produce an `unknown_rulespec_key` warning
+with the module, rule and key path. For example, use `effective_to` for
+the end date. A misspelling such as `effective_until` has no effect. Put tool
+records such as `proof` inside rule `metadata`.
+
+A rule may fail to lower because it lacks something it must declare: its `kind`,
+a formula version, a start date, `indexed_by`, its relation block, or a field of
+that block. That error also lists the rule's unknown keys, since a misspelled or
+misplaced key is often the cause. Other errors about a rule, such as an
+unsupported kind or a formula that does not parse, do not list them.
+
+The `compile` and `compile-composed` commands print the warning when the compile
+succeeds. A module that lowers and then fails to compile gives only the compile
+error. For example, when a rule that sums over a relation misspells `entity`, the
+error says that the rule has no entity and does not name the key. Rust callers
+get the warning in `diagnostics` or on standard error. The Python wrapper, the
+dense extension and the WebAssembly build do not show it. Only Rust code can turn
+these warnings into errors, with `RuleSpecLoweringOptions::strict()`, which
+covers imports too. The loader still drops unknown keys in `derived_relation`,
+`source_relation` and `data_relation` without a warning.
+
 ## Interpretations
 
 `module.interpretations` records each reading an encoding adopts when its
@@ -627,13 +655,14 @@ statements.
 
 Every `effective_from` and `effective_to` a rule declares must lie between
 0000-01-01 and 9999-12-31. That covers each version's two fields and the
-rule-level pair, with or without a `versions:` list. The loader writes the
-version dates of a derived rule or a parameter into the formula source it
-generates, which spells a year in four digits. A table writes only its first
-version's `effective_from`, and a relation writes none. The engine checks
-every date anyway, so one rule holds for every kind. A date outside the
-range, such as `'+10000-01-01'`, fails with a date error, never a formula
-parse error:
+rule-level pair, which dates a rule that has no `versions:` list. A rule-level
+date beside such a list is an error, since the list gives the dates. The loader
+writes the version dates of a derived rule or a parameter into the formula
+source it generates, which spells a year in four digits. A table writes only
+its first version's `effective_from`, and a relation writes none. The engine
+checks every date anyway, so one rule holds for every kind. A date outside the
+range, such as `'+10000-01-01'`, fails with a date error, never a formula parse
+error:
 
 ```text
 RuleSpec file `<memory>` rule `subject` has effective_from +10000-01-01, outside the dates a RuleSpec version can take (0000-01-01 to 9999-12-31)
@@ -641,8 +670,10 @@ RuleSpec file `<memory>` rule `subject` has effective_from +10000-01-01, outside
 
 `tests/effective_date_range.rs` checks this for derived rules, scalar
 parameters, parameter tables, derived relations and data relations, at every
-place each can hold a date. A rule whose `kind` the loader does not support
-reports its kind, not its date.
+place each can hold a date. The loader does not check the range on a rule whose
+`kind` it does not support, so a date outside it does not hide that error.
+Another mistake in the rule can still come first, such as a rule-level date
+beside a `versions:` list.
 
 ## Nesting depth and size
 
