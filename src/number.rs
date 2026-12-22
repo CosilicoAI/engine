@@ -44,10 +44,10 @@ use crate::engine::{
 use crate::lazy::{RowMask, copied_rows, filled_rows};
 use crate::model::{Extreme, Rounding, RoundingMode};
 
-/// The longest numerator or denominator a fraction may carry, in bits. An
-/// operation whose exact result is longer gives that result rounded to the
-/// digits a `Decimal` holds instead (`Ratio::nearest`), and a [`RelatedSum`]
-/// that would be longer adds its members rounded that way.
+/// The longest denominator a fraction may carry, in bits. An operation whose
+/// exact result has a longer one gives the nearest `Decimal` instead
+/// (`Ratio::nearest`), and a [`RelatedSum`] that would have one adds its members
+/// rounded that way.
 ///
 /// A sum of thirty-five yearly amounts, each divided by its own 23-bit wage
 /// index, needs about 800 bits, so a statute stays far below the bound. It
@@ -483,11 +483,7 @@ impl Ratio {
         let mut total = Self::integer(0);
         for value in values {
             total = total.combine(&value, Terms::over_common, Terms::over_common);
-            let multiple = match &total {
-                Self::Small(terms) => terms.denominator.bits(),
-                Self::Large(terms) => terms.denominator.bits(),
-            };
-            if multiple > MAX_FRACTION_BITS {
+            if total.is_too_long() {
                 return None;
             }
         }
@@ -538,11 +534,15 @@ impl Ratio {
         matches!(self, Self::Small(terms) if terms.numerator == 0)
     }
 
-    fn bits(&self) -> u64 {
-        match self {
-            Self::Small(terms) => terms.numerator.bits().max(terms.denominator.bits()),
-            Self::Large(terms) => terms.numerator.bits().max(terms.denominator.bits()),
-        }
+    /// Whether the denominator is longer than `MAX_FRACTION_BITS`. The
+    /// numerator has no test of its own: a value in `Decimal`'s range has one
+    /// at most 96 bits longer than its denominator.
+    fn is_too_long(&self) -> bool {
+        let length = match self {
+            Self::Small(terms) => terms.denominator.bits(),
+            Self::Large(terms) => terms.denominator.bits(),
+        };
+        length > MAX_FRACTION_BITS
     }
 
     fn compare(&self, other: &Self) -> Ordering {
@@ -624,16 +624,30 @@ impl Ratio {
         decimal_of(self.is_negative(), mantissa.to_u128()?, scale)
     }
 
-    /// The value rounded half to even to as many decimal places as a `Decimal`
-    /// can hold of it: digits to write, or a value to go on with when the
-    /// exact one is too long to carry. The value must not be beyond
-    /// `Decimal::MAX`, an integer, so rounding it to an integer never is
-    /// either.
+    /// The `Decimal` nearest the value: digits to write, or a value to go on
+    /// with when the exact one is too long to carry. That is the value rounded
+    /// half to even to as many places as a `Decimal` can hold of it, or the
+    /// greatest `Decimal` with one place more, should that be nearer. The value
+    /// must not be beyond `Decimal::MAX`, an integer, so rounding it to an
+    /// integer never is either.
     fn nearest(&self) -> Decimal {
-        (0..=MAX_SCALE)
+        let (scale, value) = (0..=MAX_SCALE)
             .rev()
-            .find_map(|scale| self.rounded(scale, RoundingMode::HalfEven))
-            .expect("a value within Decimal's range rounds to an integer within it")
+            .find_map(|scale| Some((scale, self.rounded(scale, RoundingMode::HalfEven)?)))
+            .expect("a value within Decimal's range rounds to an integer within it");
+        if scale == MAX_SCALE {
+            return value;
+        }
+        // At one place more the value rounds past every `Decimal`, so it lies
+        // above them all. More places only lower the greatest.
+        let greatest = decimal_of(self.is_negative(), MAX_MANTISSA, scale.saturating_add(1))
+            .expect("the greatest mantissa");
+        let distance = |decimal| self.minus(&Self::from_decimal(decimal)).magnitude();
+        if distance(greatest).compare(&distance(value)).is_lt() {
+            greatest
+        } else {
+            value
+        }
     }
 
     /// The value as a decimal, when a `Decimal` holds it exactly.
@@ -743,8 +757,8 @@ pub struct Fraction(Arc<Parts>);
 
 #[derive(Debug, PartialEq, Eq)]
 struct Parts {
-    /// Never beyond `Decimal::MAX`, never longer than `MAX_FRACTION_BITS`, and
-    /// never equal to `running`.
+    /// Never beyond `Decimal::MAX`, never with a denominator longer than
+    /// `MAX_FRACTION_BITS`, and never equal to `running`.
     exact: Ratio,
     running: Decimal,
 }
@@ -964,7 +978,7 @@ impl Number {
         if exact.is_beyond_decimal() {
             return Err(ArithmeticError::Overflow(operation));
         }
-        let exact = if exact.bits() > MAX_FRACTION_BITS {
+        let exact = if exact.is_too_long() {
             Ratio::from_decimal(exact.nearest())
         } else {
             exact
@@ -1332,7 +1346,8 @@ mod tests {
             BigUint::one()
         );
         assert!(!(terms.negative && terms.numerator.is_zero()));
-        assert_eq!(matches!(ratio, Ratio::Small(_)), ratio.bits() <= 128);
+        let bits = terms.numerator.bits().max(terms.denominator.bits());
+        assert_eq!(matches!(ratio, Ratio::Small(_)), bits <= 128);
     }
 
     /// Integers of every size up to `bits`, the edges of the widths included.
@@ -1493,6 +1508,22 @@ mod tests {
             }
         }
 
+        /// No decimal is nearer a value than the one it goes on as.
+        #[test]
+        fn no_decimal_is_nearer_than_the_nearest(ratio in ratios()) {
+            prop_assume!(!ratio.is_beyond_decimal());
+            let distance = |value| ratio.minus(&Ratio::from_decimal(value)).magnitude();
+            let nearest = distance(ratio.nearest());
+            for scale in 0..=MAX_SCALE {
+                for mode in [RoundingMode::Floor, RoundingMode::Ceil] {
+                    let other = ratio.rounded(scale, mode).unwrap_or_else(|| {
+                        decimal_of(ratio.is_negative(), MAX_MANTISSA, scale).expect("96 bits")
+                    });
+                    prop_assert!(nearest.compare(&distance(other)).is_le());
+                }
+            }
+        }
+
         /// The quick exactness test of a decimal quotient, against the product.
         #[test]
         fn exact_quotients_are_recognised(
@@ -1532,7 +1563,7 @@ mod tests {
                 if let Number::Fraction(fraction) = &number {
                     let Parts { exact, running } = &*fraction.0;
                     check_form(exact);
-                    prop_assert!(exact.bits() <= MAX_FRACTION_BITS);
+                    prop_assert!(!exact.is_too_long());
                     prop_assert!(!exact.is_beyond_decimal());
                     prop_assert!(exact.compare_decimal(*running).is_ne());
                 }
@@ -1753,6 +1784,35 @@ mod tests {
             assert_eq!(total, kept);
             assert!(total > Number::ZERO);
         }
+    }
+
+    /// 3^2584 has 4,096 bits, so `1 / 3^2584` is kept. The numerator of ten
+    /// and that has 4,099, and is no reason to round the sum to ten.
+    #[test]
+    fn a_long_numerator_is_kept_while_its_denominator_is() {
+        let third = quotient("1", "3");
+        let tiny = (1..2_584).fold(third.clone(), |value, _| {
+            value.checked_mul(&third).expect("in range")
+        });
+        let ten = decimal("10");
+        for total in sums_in_every_order([&ten, &tiny, &Number::ZERO]) {
+            assert!(total.expect("in range") > ten);
+        }
+        assert!(ten.checked_add(&tiny).expect("in range") > ten);
+        // One power more is too long to keep.
+        let tinier = tiny.checked_mul(&third).expect("in range");
+        assert_eq!(tinier, Number::ZERO);
+    }
+
+    /// A fifteenth above the greatest decimal with one place, the next integer
+    /// is 13/30 away.
+    #[test]
+    fn the_nearest_decimal_can_have_the_greatest_mantissa() {
+        let greatest = decimal_of(false, MAX_MANTISSA, 1).expect("96 bits");
+        let value =
+            Ratio::from_decimal(greatest).plus(&Ratio::integer(1).over(&Ratio::integer(15)));
+        assert_eq!(value.nearest(), greatest);
+        assert_eq!(value.negated().nearest(), -greatest);
     }
 
     #[test]

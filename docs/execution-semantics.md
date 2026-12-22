@@ -218,7 +218,7 @@ everything below holds in all three. `f64` dense stays inexact.
   The written value keeps the digits it had before there were fractions, those
   the same operations give when each quotient is rounded to a decimal: `2 / 3` is
   `0.6666666666666666666666666667` and `(2 / 3) * 100` is
-  `66.66666666666666666666666667`. There are two exceptions:
+  `66.66666666666666666666666667`. There are three exceptions:
   - A value that a decimal holds is written as itself, so the product above is
     `200`.
   - Subtraction can leave those digits far from the value. When they are more
@@ -227,14 +227,16 @@ everything below holds in all three. `f64` dense stays inexact.
     `((1 / 3) * 3 - 1) * 10000000000000000000000000000.0 + 1 / 7` is one seventh
     and is written as `0.1428571428571428571428571429`; its rounded quotients
     give a value near `-0.857`.
+  - A `min`, a `max`, a ranking or a branch is decided on the exact values. Where
+    that picks another value than the rounded quotients did, that value's digits
+    are the ones written.
 - **A written value read back is a decimal.** Inputs, parameter values, literals
   and pins are decimals. Passing a written fraction back as an input, or pinning
   a rule to one, gives the 28 digits and not the fraction.
 - **Size is bounded.** A result beyond the decimal range (about 7.9 * 10^28)
   fails with `ArithmeticOverflow`, as it does for decimals. A result whose
-  numerator or denominator, in lowest terms, is longer than 4,096 bits is
-  rounded half to even to the digits a decimal holds, and evaluation continues
-  from that decimal. A sum gets there after a little over two hundred terms
+  denominator, in lowest terms, is longer than 4,096 bits is rounded to the
+  nearest decimal, and evaluation continues from that decimal. A sum gets there after a little over two hundred terms
   whose divisors share nothing and have six digits, and `1 / 3` at its twelfth
   squaring. Each evaluator applies a formula's operations in the order the
   formula gives, so all of them round at the same step. Lifetime reductions,
@@ -250,8 +252,8 @@ everything below holds in all three. `f64` dense stays inexact.
     `ArithmeticOverflow`.
   - The size bound applies to the least common multiple of the values'
     denominators, in lowest terms. When that is longer than 4,096 bits, each
-    value is rounded half to even to the digits a decimal holds, and the total
-    is the exact sum of those decimals, rounded once in the same way.
+    value is rounded to the nearest decimal, and the total is the exact sum of
+    those decimals, rounded once in the same way.
   - A total that no decimal holds is written like any other value: with the
     digits that adding the rounded values one at a time gives, unless those are
     too far from the total or out of range. The last digits can depend on the
@@ -260,6 +262,8 @@ everything below holds in all three. `f64` dense stays inexact.
   - A related entity whose `where` clause or value fails still ends the sum with
     its error, the first one in the evaluator's order. If the values before it
     are all decimals and their sum has left the range, the overflow comes first.
+    Explain and fast now read the values after such an overflow too, since a
+    fraction among them would bring the total back into the range.
 
   When a decimal holds every value, the sum is what it was: the decimals are
   added one at a time in the evaluator's order. That order can show in the last

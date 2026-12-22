@@ -22,16 +22,20 @@ fraction is a rule of its own.
 - A comparison, `min`, `max`, `floor`, `ceil`, declared rounding, zero-divisor
   check or table key downstream of an inexact quotient can change, and only
   where the 28 digits fell on the wrong side of the exact value.
-- A written value keeps the digits it had, with two exceptions. One that a
+- A written value keeps the digits it had, with three exceptions. One that a
   decimal holds is written as itself: `(2 / 3) * 300` now writes `200`, not
   `200.00000000000000000000000001`. And where those digits have drifted from the
   exact value by more than one part in 10^18 (or 10^-18, for a value below
-  one), the exact value is written, rounded.
+  one), the exact value is written, rounded. And where the exact values make a
+  `min`, `max`, ranking or branch pick another value, that one's digits are
+  written.
 - Each number carries the decimal it used to be beside its exact value, because
   those digits are what recorded expectations hold. Writing the decimal nearest
   the exact value instead would change the last digit of some of them.
-- Fractions are bounded at 4,096 bits a term, in every evaluator. A longer one is
-  rounded to the nearest decimal, and evaluation continues from that.
+- A fraction's denominator is bounded at 4,096 bits, in every evaluator. One with
+  a longer denominator is rounded to the nearest decimal, and evaluation
+  continues from that. The numerator needs no bound: the decimal range keeps it
+  within 96 bits of the denominator.
 - Nothing decided depends on the order of related entities once the value of one
   of them is a fraction. Their sum is exact, only the total can overflow, and the
   bound applies to the least common multiple of their denominators, past which
