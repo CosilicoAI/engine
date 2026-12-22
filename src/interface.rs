@@ -1164,7 +1164,9 @@ fn comparison_demand(op: ComparisonOp, other: &ScalarExpr) -> Demand {
         | ScalarExpr::DateAddDays { .. }
         | ScalarExpr::DateAddMonths { .. }
         | ScalarExpr::DateAddYears { .. } => Demand::Date,
-        ScalarExpr::Literal(ScalarValue::Integer(_) | ScalarValue::Decimal(_))
+        ScalarExpr::Literal(
+            ScalarValue::Integer(_) | ScalarValue::Decimal(_) | ScalarValue::Fraction(_),
+        )
         | ScalarExpr::Add(_)
         | ScalarExpr::Sub(..)
         | ScalarExpr::Mul(..)

@@ -21,6 +21,7 @@ mod lazy;
 pub mod lifetime_api;
 pub mod migrate;
 pub mod model;
+mod number;
 mod relation_direction;
 pub mod relation_typing;
 pub mod rulespec;

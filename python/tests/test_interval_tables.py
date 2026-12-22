@@ -217,6 +217,17 @@ def test_a_cell_holds_a_value_of_its_kind_and_is_not_converted(kind, good, bad) 
                 read()
 
 
+@pytest.mark.parametrize("kind", [["decimal"], {"decimal": 1}, 1, True, None, "money"])
+def test_a_cell_whose_kind_is_no_kind_is_refused(kind) -> None:
+    cell = {"kind": kind, "value": "0.1"}
+    for read in (
+        *both_modes(IntervalRow, {**ROW, "values": {"c": cell}}),
+        *both_modes(SetIntervalValue, {**CELL, "value": cell}),
+    ):
+        with pytest.raises(ValidationError, match="kind"):
+            read()
+
+
 def test_a_ready_made_value_must_be_of_its_kind_too() -> None:
     for kind, held in (("decimal", "abc"), ("date", "2026-02-30")):
         with pytest.raises(ValidationError, match="is not the value of a cell"):

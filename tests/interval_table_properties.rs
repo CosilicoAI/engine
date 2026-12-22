@@ -3,10 +3,12 @@
 //!
 //! `evaluate` also checks, for every value asked, that explain, fast and
 //! dense decimal give the same text and dense `f64` the same number.
+//! `evaluate_exact` leaves out the last.
 
 #[path = "support/interval_table.rs"]
 mod support;
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use axiom_rules_engine::compile::CompiledProgramArtifact;
@@ -16,7 +18,7 @@ use axiom_rules_engine::dense::{
 use axiom_rules_engine::interval_table::IntervalTableOverride;
 use proptest::prelude::*;
 use rust_decimal::Decimal;
-use support::{compile, evaluate, refusal, rule, year};
+use support::{compile, evaluate, evaluate_exact, refusal, rule, year};
 
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
@@ -408,11 +410,11 @@ rules:
           - { key: 2, lower: 0, upper: 8, values: { start: 1, finish: 9 } }
 ";
 
-/// A formula over `x` that reads those tables inside every scalar construct
-/// and each other.
-fn nested_formula() -> impl Strategy<Value = String> {
+/// A formula over `input` that reads those tables inside every scalar
+/// construct and each other.
+fn nested_formula(input: &'static str) -> impl Strategy<Value = String> {
     let leaf = prop_oneof![
-        3 => Just("x".to_string()),
+        3 => Just(input.to_string()),
         1 => (0..6_i64).prop_map(|value| value.to_string()),
         1 => (0..24_i64).prop_map(|quarters| Decimal::new(quarters * 25, 2).to_string()),
     ];
@@ -483,7 +485,7 @@ proptest! {
     /// error is reported when one row or several fail.
     #[test]
     fn a_read_nested_anywhere_agrees_across_evaluators(
-        formula in nested_formula(),
+        formula in nested_formula("x"),
         quarters in prop::collection::vec(-20_i64..60, 1..5),
     ) {
         // `reads_x` keeps `x` an input of the program when the formula drops it.
@@ -501,6 +503,55 @@ proptest! {
             let _ = evaluate(&artifact, &year(2026), &["out"], &[*x]);
         }
         let _ = evaluate(&artifact, &year(2026), &["out"], &xs);
+    }
+
+    /// The same where every value looked up can be a fraction, in the
+    /// evaluators that keep it exact.
+    #[test]
+    fn a_nested_read_of_a_fraction_agrees_across_the_exact_evaluators(
+        formula in nested_formula("(x / 7)"),
+        quarters in prop::collection::vec(-140_i64..420, 1..5),
+    ) {
+        let module = format!(
+            "{NESTED_TABLES}{}{}",
+            rule("reads_x", "Decimal", "x"),
+            rule("out", "Decimal", &format!("({formula}) + 0.25"))
+        );
+        let artifact = compile(&module);
+        let xs: Vec<Decimal> = quarters.iter().map(|quarters| Decimal::new(quarters * 25, 2)).collect();
+        for x in &xs {
+            let _ = evaluate_exact(&artifact, &year(2026), &["out"], &[*x]);
+        }
+        let _ = evaluate_exact(&artifact, &year(2026), &["out"], &xs);
+    }
+
+    /// The bound is the decimal `x / divisor` is written as, or one unit of
+    /// its last digit to either side. The whole numbers behind the two say
+    /// which of them is larger.
+    #[test]
+    fn a_quotient_is_in_the_row_of_its_exact_value(
+        x in 1_i64..2_000,
+        divisor in 1_i64..2_000,
+        step in -1_i64..=1,
+        below_owns in any::<bool>(),
+    ) {
+        let written = Decimal::from(x) / Decimal::from(divisor);
+        let bound = written + Decimal::new(step, written.scale());
+        let module = format!(
+            "format: rulespec/v1\nrules:\n  - name: bands\n    kind: interval_table\n    input: x\n    boundary_dtype: Decimal\n    versions:\n      - effective_from: 2020-01-01\n        values:\n          - {{ key: 1, lower: null, upper: '{bound}', upper_inclusive: {below_owns} }}\n          - {{ key: 2, lower: '{bound}', lower_inclusive: {}, upper: null }}\n{}",
+            !below_owns,
+            rule("band", "Integer", &format!("bands.band(x / {divisor})")),
+        );
+        let value = i128::from(x) * 10_i128.pow(bound.scale());
+        let below = match value.cmp(&(bound.mantissa() * i128::from(divisor))) {
+            Ordering::Less => true,
+            Ordering::Equal => below_owns,
+            Ordering::Greater => false,
+        };
+        prop_assert_eq!(
+            evaluate_exact(&compile(&module), &year(2026), &["band"], &[Decimal::from(x)]),
+            Ok(vec![vec![format!("integer {}", if below { 1 } else { 2 })]])
+        );
     }
 
     #[test]

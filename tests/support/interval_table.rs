@@ -115,6 +115,7 @@ fn column(column: &DenseColumn) -> Vec<String> {
             .iter()
             .map(|value| format!("decimal {}", value.normalize()))
             .collect(),
+        DenseColumn::Exact(_) => panic!("execution returns fractions as decimals"),
         DenseColumn::Float(values) => values.iter().map(|v| format!("float {v}")).collect(),
         DenseColumn::Text(values) => values.iter().map(|v| format!("text {v}")).collect(),
         DenseColumn::Date(values) => values.iter().map(|v| format!("date {v}")).collect(),
@@ -158,6 +159,8 @@ fn near(exact: &str, float: &str) -> bool {
     (exact - float).abs() <= 1e-7 * exact.abs().max(1.0)
 }
 
+type Answers = Result<Vec<Vec<String>>, String>;
+
 /// Each output's value for each `x`, or the error, once the evaluators agree
 /// on it.
 pub fn evaluate(
@@ -165,7 +168,50 @@ pub fn evaluate(
     period: &PeriodSpec,
     outputs: &[&str],
     xs: &[Decimal],
-) -> Result<Vec<Vec<String>>, String> {
+) -> Answers {
+    let exact = evaluate_exact(artifact, period, outputs, xs);
+    let (dense, batch) = dense(artifact, xs);
+    let names = outputs.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let float = dense
+        .execute_f64(&period.to_model().expect("a period"), batch, &names)
+        .map(|result| dense_columns(&result, outputs))
+        .map_err(|error| error.to_string());
+    match (&exact, &float) {
+        (Ok(exact), Ok(float)) => {
+            for (exact, float) in exact.iter().flatten().zip(float.iter().flatten()) {
+                assert!(
+                    near(exact, float),
+                    "explain {exact}, dense f64 {float}, x in {xs:?}"
+                );
+            }
+        }
+        _ => assert_eq!(exact, float, "explain and dense f64, x in {xs:?}"),
+    }
+    exact
+}
+
+fn dense(
+    artifact: &CompiledProgramArtifact,
+    xs: &[Decimal],
+) -> (DenseCompiledProgram, DenseBatchSpec) {
+    let dense = DenseCompiledProgram::from_artifact(artifact, Some("Person"))
+        .expect("the program compiles for dense");
+    let batch = DenseBatchSpec {
+        row_count: xs.len(),
+        inputs: HashMap::from([("x".to_string(), DenseColumn::Decimal(xs.to_vec()))]),
+        relations: HashMap::new(),
+    };
+    (dense, batch)
+}
+
+/// `evaluate` without the `f64` mode, which can put a value beside a bound in
+/// the other row.
+pub fn evaluate_exact(
+    artifact: &CompiledProgramArtifact,
+    period: &PeriodSpec,
+    outputs: &[&str],
+    xs: &[Decimal],
+) -> Answers {
     let run = |mode| {
         execute_request(request(&artifact.program, mode, period, outputs, xs))
             .map_err(|error| error.to_string())
@@ -192,34 +238,12 @@ pub fn evaluate(
     let fast = fast.map(|response| responses(&response, outputs));
     assert_eq!(explain, fast, "explain and fast, x in {xs:?}");
 
-    let dense = DenseCompiledProgram::from_artifact(artifact, Some("Person"))
-        .expect("the program compiles for dense");
-    let batch = DenseBatchSpec {
-        row_count: xs.len(),
-        inputs: HashMap::from([("x".to_string(), DenseColumn::Decimal(xs.to_vec()))]),
-        relations: HashMap::new(),
-    };
+    let (dense, batch) = dense(artifact, xs);
     let names = outputs.iter().map(ToString::to_string).collect::<Vec<_>>();
-    let model = period.to_model().expect("a period");
     let decimal = dense
-        .execute(&model, batch.clone(), &names)
+        .execute(&period.to_model().expect("a period"), batch, &names)
         .map(|result| dense_columns(&result, outputs))
         .map_err(|error| error.to_string());
     assert_eq!(explain, decimal, "explain and dense decimal, x in {xs:?}");
-    let float = dense
-        .execute_f64(&model, batch, &names)
-        .map(|result| dense_columns(&result, outputs))
-        .map_err(|error| error.to_string());
-    match (&explain, &float) {
-        (Ok(exact), Ok(float)) => {
-            for (exact, float) in exact.iter().flatten().zip(float.iter().flatten()) {
-                assert!(
-                    near(exact, float),
-                    "explain {exact}, dense f64 {float}, x in {xs:?}"
-                );
-            }
-        }
-        _ => assert_eq!(explain, float, "explain and dense f64, x in {xs:?}"),
-    }
     explain
 }

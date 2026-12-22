@@ -24,7 +24,7 @@ use axiom_rules_engine::rulespec::CanonicalRuleSpecRoots;
 use axiom_rules_engine::spec::ProgramSpec;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use support::{compile, date, decimal, evaluate, refusal, request, rule, year};
+use support::{compile, date, decimal, evaluate, evaluate_exact, refusal, request, rule, year};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -330,6 +330,45 @@ fn an_integer_table_measures_whole_numbers() {
         "interval_table_bound_type",
         &format!("{VERSION}, row 1"),
     );
+}
+
+/// A date cell keeps to the dates a version can have, however the table
+/// arrives. A year of more than four digits is written with a sign, which the
+/// Python client, for one, does not read.
+#[test]
+fn a_date_cell_has_a_year_of_four_digits() {
+    let due = |date: &str| {
+        format!(
+            "format: rulespec/v1\nrules:\n  - name: bands\n    kind: interval_table\n    input: x\n    boundary_dtype: Decimal\n    columns: {{ due: {{ dtype: Date }} }}\n    versions:\n      - effective_from: 2020-01-01\n        values:\n          - {{ key: 1, lower: 0, upper: 10, values: {{ due: '{date}' }} }}\n"
+        )
+    };
+    compile(&due("0000-01-01"));
+    compile(&due("9999-12-31"));
+    let good = compile(&due("2026-04-15"));
+    let written = serde_json::to_string(&good).unwrap();
+    for date in ["-0001-12-31", "+10000-01-01"] {
+        let refused = |message: String| {
+            let expected = format!(
+                "[interval_table_value_type] interval table `bands`{VERSION}, row 1: column `due` holds {date}, outside the dates a cell can take (0000-01-01 to 9999-12-31)"
+            );
+            assert!(message.contains(&expected), "{message}");
+        };
+        refused(refusal(&due(date)));
+        refused(
+            CompiledProgramArtifact::from_json_str(&written.replace("2026-04-15", date))
+                .expect_err("the loader refuses it")
+                .to_string(),
+        );
+        let change = format!(
+            r#"[{{"kind": "set_value", "table": "bands", "key": 1, "column": "due", "value": {{"kind": "date", "value": "{date}"}}}}]"#
+        );
+        refused(
+            good.clone()
+                .with_interval_table_overrides(&reform(&change))
+                .expect_err("an override cannot bring it in")
+                .to_string(),
+        );
+    }
 }
 
 #[test]
@@ -802,6 +841,114 @@ fn an_overflowing_schedule_fails_only_where_it_overflows() {
         .to_string()
     };
     assert_eq!(run(ExecutionMode::Explain), run(ExecutionMode::Fast));
+}
+
+// ---------------------------------------------------------------------------
+// Exact fractions
+// ---------------------------------------------------------------------------
+
+/// The 28 digits a third is written with, a little below it.
+const THIRD: &str = "0.3333333333333333333333333333";
+
+/// Row 1 up to those digits, them included, and row 2 above them.
+fn split_at_a_third() -> String {
+    let rows = [
+        format!(
+            "key: 1, lower: 0, upper: '{THIRD}', upper_inclusive: true, values: {{ rate: 0.1 }}"
+        ),
+        format!(
+            "key: 2, lower: '{THIRD}', lower_inclusive: false, upper: 1, values: {{ rate: 0.2 }}"
+        ),
+    ];
+    bands(&[&rows[0], &rows[1]])
+}
+
+/// A third is above the bound, though it is written with the same digits. The
+/// second value asked is three times the bound, so its third is the bound.
+/// `f64` cannot tell the two apart.
+#[test]
+fn the_exact_value_picks_the_row_and_not_its_digits() {
+    let artifact = compile(&module(&[
+        split_at_a_third(),
+        rule("share", "Rate", "x / 3"),
+        rule("band", "Integer", "bands.band(share)"),
+        rule("rate", "Rate", r#"bands.value(x / 3, "rate")"#),
+        rule("tax", "Rate", r#"bands.marginal(share, "rate")"#),
+    ]));
+    let xs = ["1", "0.9999999999999999999999999999"].map(decimal);
+    let read = |output: &str| {
+        evaluate_exact(&artifact, &year(2026), &[output], &xs)
+            .expect("both values are covered")
+            .remove(0)
+    };
+    let digits = format!("decimal {THIRD}");
+    assert_eq!(read("share"), [digits.as_str(), digits.as_str()]);
+    assert_eq!(read("band"), ["integer 2", "integer 1"]);
+    assert_eq!(read("rate"), ["decimal 0.2", "decimal 0.1"]);
+    // Above the bound, but by less than 28 digits can show.
+    let tax = "decimal 0.0333333333333333333333333333";
+    assert_eq!(read("tax"), [tax, tax]);
+}
+
+/// `interpolate` divides, and `marginal` can be given a fraction. Both hand on
+/// the exact value, so three thirds of an answer are the whole of it.
+#[test]
+fn an_operation_hands_on_an_exact_fraction() {
+    let rows = [
+        "key: 1, lower: 0, upper: 1, values: { rate: 0.1, start: 0, finish: 0 }",
+        "key: 2, lower: 1, upper: 4, upper_inclusive: true, values: { rate: 0.2, start: 0, finish: 1 }",
+    ];
+    let table = bands(&rows).replace(
+        "      rate: { dtype: Rate }\n",
+        "      rate: { dtype: Rate }\n      start: { dtype: Rate }\n      finish: { dtype: Rate }\n",
+    );
+    let artifact = compile(&module(&[
+        table,
+        rule(
+            "share",
+            "Rate",
+            r#"bands.interpolate(x, "start", "finish")"#,
+        ),
+        rule("whole", "Rate", "share * 3"),
+        rule(
+            "nested",
+            "Rate",
+            r#"bands.interpolate(1 + share, "start", "finish") * 9"#,
+        ),
+        rule("tax", "Money", r#"bands.marginal(x / 3, "rate") * 3"#),
+    ]));
+    assert_eq!(values(&artifact, "share", &["2", "4"]), [THIRD, "1"]);
+    // The 28 digits would give 0.9999999999999999999999999999.
+    assert_eq!(values(&artifact, "whole", &["2", "4"]), ["1", "3"]);
+    assert_eq!(values(&artifact, "nested", &["2"]), ["1"]);
+    // 0.1 + (4 / 3 - 1) * 0.2, three times.
+    assert_eq!(values(&artifact, "tax", &["2", "4"]), ["0.2", "0.5"]);
+}
+
+/// Two reads are one read when they looked up one exact value.
+#[test]
+fn the_trace_tells_two_values_with_the_same_digits_apart() {
+    let formula = format!("bands.band(x / 3) + bands.band(x * 2 / 6) + bands.band({THIRD})");
+    let artifact = compile(&module(&[
+        split_at_a_third(),
+        rule("bands_read", "Integer", &formula),
+    ]));
+    let response = execute_request(request(
+        &artifact.program,
+        ExecutionMode::Explain,
+        &year(2026),
+        &["bands_read"],
+        &[Decimal::ONE],
+    ))
+    .expect("answers");
+    let trace = serde_json::to_value(&response.results[0].trace).unwrap();
+    let reads = trace["bands_read"]["interval_table_reads"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|read| (read["input"].clone(), read["key"].clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(reads, [(json!(THIRD), json!(2)), (json!(THIRD), json!(1))]);
 }
 
 // ---------------------------------------------------------------------------

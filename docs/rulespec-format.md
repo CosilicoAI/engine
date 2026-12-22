@@ -61,6 +61,39 @@ Rule records share these fields:
   inclusive `effective_to`, and either a `formula` (expression source) or,
   for indexed parameters and interval tables, `values`.
 
+The loader rejects YAML merge keys (`<<`) anywhere, including inside
+`metadata`. Write the supplied fields explicitly. With a non-empty `versions`
+list, put dates (`effective_from` or `from`, `effective_to` or `to`) and
+`formula` on the entries only. If any entry has `values`, every entry must
+have a non-empty `values` table and none may have a `formula`. An empty
+(null) field counts as absent. An `interval_table` rule is stricter: it takes no
+rule-level date and no `formula`, not even an empty one, and every entry must
+list its rows under `values`.
+
+Unknown rule and version keys produce an `unknown_rulespec_key` warning
+with the module, rule and key path, except in an `interval_table` rule, which
+[refuses them](#interval-tables). For example, use `effective_to` for
+the end date. A misspelling such as `effective_until` has no effect. Put tool
+records such as `proof` inside rule `metadata`. The keys that only an interval
+table takes (`input`, `boundary_dtype`, `rows`, `columns` and `allow_gaps`) are
+unknown on a rule of any other kind.
+
+A rule may fail to lower because it lacks something it must declare: its `kind`,
+a formula version, a start date, `indexed_by`, its relation block, or a field of
+that block. That error also lists the rule's unknown keys, since a misspelled or
+misplaced key is often the cause. Other errors about a rule, such as an
+unsupported kind or a formula that does not parse, do not list them.
+
+The `compile` and `compile-composed` commands print the warning when the compile
+succeeds. A module that lowers and then fails to compile gives only the compile
+error. For example, when a rule that sums over a relation misspells `entity`, the
+error says that the rule has no entity and does not name the key. Rust callers
+get the warning in `diagnostics` or on standard error. The Python wrapper, the
+dense extension and the WebAssembly build do not show it. Only Rust code can turn
+these warnings into errors, with `RuleSpecLoweringOptions::strict()`, which
+covers imports too. The loader still drops unknown keys in `derived_relation`,
+`source_relation` and `data_relation` without a warning.
+
 ## Interpretations
 
 `module.interpretations` records each reading an encoding adopts when its
@@ -347,7 +380,7 @@ The rule also takes the descriptive keys every kind has: `entity`, `period`,
 `verification` and `metadata`, which holds proof atoms. `entity` and `period`
 restrict nothing.
 
-Unlike the other kinds, this one refuses a key it does not know
+Every other kind warns about a key it does not know. This one refuses it
 (`interval_table_unknown_key`) in five places: the rule, `rows`, a column, a
 version and a row. What `sources`, `verification` and `metadata` hold is not
 checked for unknown keys, as in every other kind.
@@ -366,7 +399,7 @@ do not cover each value once, and names the table, the version and the rows:
 | `interval_table_open_ends` | two rows leave the same side open |
 | `interval_table_bound_type` | a bound is not a number of the table's `boundary_dtype` |
 | `interval_table_missing_column`, `interval_table_extra_column` | a row's values are not the table's columns |
-| `interval_table_value_type` | a value is not of its column's dtype |
+| `interval_table_value_type` | a value is not of its column's dtype, or is a date outside 0000-01-01 to 9999-12-31 |
 
 Between the rows of an `Integer` table only whole numbers count, so 1 to 10
 and 11 to 20, each with both ends included, have no gap. A fractional value
@@ -396,6 +429,13 @@ row a value meets is known only when the formula runs, so one open row
 anywhere in a table refuses every `interpolate` of it: give the row the bound
 its source implies, such as 0 for a share of income, or keep the open row in
 a table of its own.
+
+The exact value of `x` picks the row. With a bound of
+`0.3333333333333333333333333333`, `1 / 3` is above it, though the two are written
+with the same digits. `interpolate` divides, so it can give a fraction, and
+`marginal` can give one when `x` is one. Both hand it on as an
+[exact fraction](execution-semantics.md#exact-fractions). The bounds and the
+numbers in the cells are never fractions, only decimals.
 
 A value no row covers, below the lowest row or above the highest included, is
 an error that names the table and the value, never zero: `levy` above fails
@@ -435,6 +475,11 @@ character, including `\\`, `\"`, `\'`, or a non-ASCII character such as
 end of the line. Date literals are not part of the expression grammar —
 dates come from inputs, parameters, the reserved `period_start` /
 `period_end` identifiers, or the version envelope.
+
+A quotient keeps its exact value, through further arithmetic and through the
+rules that read it: `200 >= (2 / 3) * 300` holds, and still does when `2 / 3`
+is a rule of its own. See
+[exact fractions](execution-semantics.md#exact-fractions).
 
 ```yaml
 format: rulespec/v1
@@ -789,14 +834,14 @@ statements.
 
 Every `effective_from` and `effective_to` a rule declares must lie between
 0000-01-01 and 9999-12-31. That covers each version's two fields and the
-rule-level pair, with or without a `versions:` list. The loader writes the
-version dates of a derived rule or a parameter into the formula source it
-generates, which spells a year in four digits. A parameter table writes only
-its first version's `effective_from`, and an interval table and a relation
-write none. The engine checks
-every date anyway, so one rule holds for every kind. A date outside the
-range, such as `'+10000-01-01'`, fails with a date error, never a formula
-parse error:
+rule-level pair, which dates a rule that has no `versions:` list. A rule-level
+date beside such a list is an error, since the list gives the dates. The loader
+writes the version dates of a derived rule or a parameter into the formula
+source it generates, which spells a year in four digits. A parameter table
+writes only its first version's `effective_from`, and an interval table and a
+relation write none. The engine checks every date anyway, so one rule holds for
+every kind. A date outside the range, such as `'+10000-01-01'`, fails with a
+date error, never a formula parse error:
 
 ```text
 RuleSpec file `<memory>` rule `subject` has effective_from +10000-01-01, outside the dates a RuleSpec version can take (0000-01-01 to 9999-12-31)
@@ -804,8 +849,14 @@ RuleSpec file `<memory>` rule `subject` has effective_from +10000-01-01, outside
 
 `tests/effective_date_range.rs` checks this for derived rules, scalar
 parameters, parameter tables, derived relations and data relations, at every
-place each can hold a date. A rule whose `kind` the loader does not support
-reports its kind, not its date.
+place each can hold a date. The loader does not check the range on a rule whose
+`kind` it does not support, so a date outside it does not hide that error.
+Another mistake in the rule can still come first, such as a rule-level date
+beside a `versions:` list.
+
+A date in a column of an interval table must lie in the same range. One outside
+it fails as `interval_table_value_type`, whether the table comes from a module,
+an artifact or an override.
 
 Python's own dates start in year 1, so the Python client cannot load an
 artifact whose interval table has a version dated in year 0, or name that

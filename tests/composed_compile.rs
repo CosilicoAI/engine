@@ -388,3 +388,38 @@ fn composed_compile_rejects_yaml_like_double_extension_without_redirecting() {
     assert!(error.to_string().contains("double extension"));
     std::fs::remove_dir_all(temp).ok();
 }
+
+#[test]
+fn composition_checks_both_documents_before_merging() {
+    use axiom_rules_engine::rulespec::{
+        RuleSpecLoweringOptions, load_composed_rulespec_file_with_options,
+    };
+
+    let (temp, root, atomic, composed) = fixture("keys");
+    let roots = CanonicalRuleSpecRoots::new([&root]).unwrap();
+    for (file, text) in [(&atomic, ATOMIC_MODULE), (&composed, COMPOSITION)] {
+        let load = |strict| {
+            load_composed_rulespec_file_with_options(
+                &composed,
+                &roots,
+                RuleSpecLoweringOptions { strict },
+            )
+        };
+        let changed = text.replacen("kind: derived", "kind: derived\n    proof: {}", 1);
+        std::fs::write(file, changed).unwrap();
+        assert_eq!(load(false).unwrap().diagnostics.len(), 1);
+        assert!(matches!(
+            load(true),
+            Err(RuleSpecError::StrictDiagnostics(_))
+        ));
+        std::fs::write(file, format!("{text}<<: {{}}\n")).unwrap();
+        for strict in [true, false] {
+            assert!(matches!(
+                load(strict),
+                Err(RuleSpecError::InvalidKey { .. })
+            ));
+        }
+        std::fs::write(file, text).unwrap();
+    }
+    std::fs::remove_dir_all(temp).unwrap();
+}

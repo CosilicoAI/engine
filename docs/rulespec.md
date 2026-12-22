@@ -1263,7 +1263,9 @@ execution path — the explain interpreter, the bulk fast path, and the dense
 columnar path produce the identical rounded value. Rounding is applied to the
 rule's output before it is cached, so a rule that references a rounded rule sees
 the rounded figure (statutory rounding composes, as in SNAP where a rounded net
-income feeds the allotment).
+income feeds the allotment). Rounding reads the
+[exact value](execution-semantics.md#exact-fractions): `(1 / 3) * 0.015` is
+exactly half a cent, so `half_up` gives 0.01.
 
 ```yaml
 units:
@@ -1292,8 +1294,8 @@ Rounding is **opt-in**: a rule with no `rounding:` behaves exactly as before
 (no rounding). Declaring `rounding:` on a rule whose unit is not a currency, on
 a rule with no unit, or on a non-`derived` rule is a compile error. In
 explain-mode traces, a rounded node reports the applied `rounding` mode and,
-when rounding changed the value, the `pre_rounding_value`, so the rounding step
-is auditable.
+when rounding changed the value as written, the `pre_rounding_value`, so the
+rounding step is auditable.
 
 ## Input declarations and elections
 

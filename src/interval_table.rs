@@ -26,7 +26,8 @@ use crate::dense::DenseNum;
 use crate::engine::EvalError;
 use crate::formula::dtype_named;
 use crate::model::{DType, ScalarValue};
-use crate::rulespec::{RuleDefinition, RuleVersion};
+use crate::number::Number;
+use crate::rulespec::{FIRST_FORMULA_DATE, LAST_FORMULA_DATE, RuleDefinition, RuleVersion};
 use crate::spec::{DTypeSpec, ProgramSpec, ScalarValueSpec, SpecError, bounded_for_error};
 
 // ---------------------------------------------------------------------------
@@ -818,6 +819,18 @@ impl IntervalTableSpec {
                     ),
                 )
             })?;
+            // The dates a version can have. A year of more than four digits is
+            // written with a sign, which other readers of an artifact refuse.
+            if let ScalarValue::Date(date) = &cell
+                && !(FIRST_FORMULA_DATE..=LAST_FORMULA_DATE).contains(date)
+            {
+                return Err(error(
+                    Code::ValueType,
+                    format!(
+                        "column `{column}` holds {date}, outside the dates a cell can take (0000-01-01 to 9999-12-31)"
+                    ),
+                ));
+            }
             model.values.insert(column.clone(), cell);
         }
         Ok(model)
@@ -1186,7 +1199,7 @@ fn check_bounds_read(
 
 /// What an operation gives, before an evaluator puts it in its own value or
 /// column type. A decimal is already in the evaluator's number type.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum TableValue<'a, N> {
     Integer(i64),
     Number(N),
@@ -1195,11 +1208,11 @@ pub(crate) enum TableValue<'a, N> {
     Date(NaiveDate),
 }
 
-impl From<TableValue<'_, Decimal>> for ScalarValue {
-    fn from(value: TableValue<'_, Decimal>) -> Self {
+impl From<TableValue<'_, Number>> for ScalarValue {
+    fn from(value: TableValue<'_, Number>) -> Self {
         match value {
             TableValue::Integer(value) => Self::Integer(value),
-            TableValue::Number(value) => Self::Decimal(value),
+            TableValue::Number(value) => value.into(),
             TableValue::Bool(value) => Self::Bool(value),
             TableValue::Text(value) => Self::Text(value.to_string()),
             TableValue::Date(value) => Self::Date(value),
@@ -1225,7 +1238,7 @@ struct PreparedRow<'a, N> {
 }
 
 /// What an operation computes for a value the row covers.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Answer<'a, N> {
     /// The same for every value in the row.
     Fixed(TableValue<'a, N>),
@@ -1241,25 +1254,27 @@ enum Answer<'a, N> {
 }
 
 impl<'a, N: DenseNum> Answer<'a, N> {
-    fn at(self, value: N) -> Result<TableValue<'a, N>, EvalError> {
+    fn at(&self, value: &N) -> Result<TableValue<'a, N>, EvalError> {
         match self {
-            Self::Fixed(fixed) => Ok(fixed),
+            Self::Fixed(fixed) => Ok(fixed.clone()),
             // The ends give the cells themselves, with no arithmetic. A row
             // of one value has only its lower end.
-            Self::Along { lower, start, .. } if value == lower => Ok(TableValue::Number(start)),
-            Self::Along { upper, end, .. } if value == upper => Ok(TableValue::Number(end)),
+            Self::Along { lower, start, .. } if value == lower => {
+                Ok(TableValue::Number(start.clone()))
+            }
+            Self::Along { upper, end, .. } if value == upper => Ok(TableValue::Number(end.clone())),
             Self::Along {
                 lower,
                 upper,
                 start,
                 end,
             } => {
-                let rise = end.try_sub(start)?.try_mul(value.try_sub(lower)?)?;
-                let along = rise.try_div(upper.try_sub(lower)?)?;
-                Ok(TableValue::Number(start.try_add(along)?))
+                let rise = end.try_sub(start)?.try_mul(&value.try_sub(lower)?)?;
+                let along = rise.try_div(&upper.try_sub(lower)?)?;
+                Ok(TableValue::Number(start.try_add(&along)?))
             }
             Self::Marginal { base, lower, rate } => Ok(TableValue::Number(
-                base.try_add(rate.try_mul(value.try_sub(lower)?)?)?,
+                base.try_add(&rate.try_mul(&value.try_sub(lower)?)?)?,
             )),
         }
     }
@@ -1319,13 +1334,13 @@ impl IntervalTable {
         for row in &version.rows {
             let lower = row.lower.as_ref().map(N::from_decimal);
             let upper = row.upper.as_ref().map(N::from_decimal);
-            for (bound, number) in [(row.lower, lower), (row.upper, upper)] {
+            for (bound, number) in [(row.lower, &lower), (row.upper, &upper)] {
                 let (Some(bound), Some(number)) = (bound, number) else {
                     continue;
                 };
-                if let Some((before, before_number)) = last
-                    && before < bound
-                    && before_number.partial_cmp(&number) != Some(Ordering::Less)
+                if let Some((before, before_number)) = &last
+                    && *before < bound
+                    && before_number.partial_cmp(number) != Some(Ordering::Less)
                 {
                     return Err(EvalError::IntervalTableBoundsMerge {
                         table: self.name.clone(),
@@ -1334,7 +1349,7 @@ impl IntervalTable {
                         upper: bound.normalize().to_string(),
                     });
                 }
-                last = Some((bound, number));
+                last = Some((bound, number.clone()));
             }
             let answer = match op {
                 IntervalTableOp::Band {} => Ok(Answer::Fixed(TableValue::Integer(row.key))),
@@ -1342,18 +1357,18 @@ impl IntervalTable {
                 IntervalTableOp::Lower {} => self.bound(row, op, &row.lower).map(Answer::Fixed),
                 IntervalTableOp::Upper {} => self.bound(row, op, &row.upper).map(Answer::Fixed),
                 IntervalTableOp::Interpolate { start, end } => {
-                    self.along(row, op, (lower, upper), (start, end))
+                    self.along(row, op, (lower.clone(), upper.clone()), (start, end))
                 }
                 IntervalTableOp::Marginal { column } => {
                     let answer = below.and_then(|base| {
                         Ok(Answer::Marginal {
                             base,
-                            lower: self.closed(row, op, lower)?,
+                            lower: self.closed(row, op, lower.clone())?,
                             rate: self.number(row, column)?,
                         })
                     });
                     below = answer.clone().and_then(|answer| {
-                        match answer.at(self.closed(row, op, upper)?)? {
+                        match answer.at(&self.closed(row, op, upper.clone())?)? {
                             TableValue::Number(total) => Ok(total),
                             _ => Err(self.open_end(row, op)),
                         }
@@ -1467,7 +1482,10 @@ impl IntervalTable {
 impl<'a, N: DenseNum> PreparedTable<'a, N> {
     /// The row that covers `value` and what the operation gives there. A
     /// value no row covers is an error, never a zero.
-    pub(crate) fn read(&self, value: N) -> Result<(&'a IntervalRow, TableValue<'a, N>), EvalError> {
+    pub(crate) fn read(
+        &self,
+        value: &N,
+    ) -> Result<(&'a IntervalRow, TableValue<'a, N>), EvalError> {
         // No two rows cover one value (`check_neighbours`), so the first
         // that covers it is the only one.
         let covering = self.rows.iter().find(|row| row.covers(value));
@@ -1478,19 +1496,22 @@ impl<'a, N: DenseNum> PreparedTable<'a, N> {
                 version: self.version.effective_from,
             });
         };
-        Ok((row, answer.clone()?.at(value)?))
+        let answer = answer.as_ref().map_err(EvalError::clone)?;
+        Ok((row, answer.at(value)?))
     }
 }
 
 impl<N: DenseNum> PreparedRow<'_, N> {
-    fn covers(&self, value: N) -> bool {
+    fn covers(&self, value: &N) -> bool {
         // A float that is not a number is in no row, not even an open one.
-        value.partial_cmp(&value).is_some()
+        value.partial_cmp(value).is_some()
             && self
                 .lower
+                .as_ref()
                 .is_none_or(|lower| value > lower || (self.row.lower_inclusive && value == lower))
             && self
                 .upper
+                .as_ref()
                 .is_none_or(|upper| value < upper || (self.row.upper_inclusive && value == upper))
     }
 }
@@ -1722,7 +1743,7 @@ impl IntervalTableSpec {
 /// bounds measure and over what period; like a parameter's `period`, they
 /// restrict nothing and are not carried further. `metadata`, which holds the
 /// proof atoms, and `verification` belong to other tools.
-const RULE_KEYS: [&str; 18] = [
+pub(crate) const RULE_KEYS: [&str; 18] = [
     "name",
     "kind",
     "entity",
@@ -1742,6 +1763,11 @@ const RULE_KEYS: [&str; 18] = [
     "metadata",
     "verification",
 ];
+
+/// The rule keys only this kind takes. `RuleDefinition` has a field for each,
+/// so the reader leaves them out of the keys it knows on any other kind.
+pub(crate) const OWN_RULE_KEYS: [&str; 5] =
+    ["input", "boundary_dtype", "rows", "columns", "allow_gaps"];
 
 /// Read a rule of `kind: interval_table`. It refuses a key it does not know
 /// in the rule, in `rows`, in a column, in a version and in a row. What

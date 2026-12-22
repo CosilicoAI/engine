@@ -75,7 +75,9 @@ def _cell(value: Any) -> Any:
         "text": type(held) is str,
         "date": type(held) is str and _is_date(held),
     }
-    if kind in good and not good[kind]:
+    # A kind that isn't text has no entry, and a list cannot even be looked up:
+    # ``ScalarValue`` refuses it.
+    if isinstance(kind, str) and not good.get(kind, True):
         raise ValueError(f"{held!r} is not the value of a cell of kind {kind!r}")
     return value
 

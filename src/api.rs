@@ -1229,7 +1229,7 @@ fn trace_interval_table_read(
         name: table.name.clone(),
         id: table.id.clone(),
         op: read.op.clone(),
-        input: read.input.normalize().to_string(),
+        input: read.input.written().normalize().to_string(),
         key: read.key,
         rows: version.rows[first..=last]
             .iter()
@@ -1580,6 +1580,7 @@ fn format_scalar_value(value: &crate::model::ScalarValue) -> String {
         ScalarValue::Bool(value) => value.to_string(),
         ScalarValue::Integer(value) => value.to_string(),
         ScalarValue::Decimal(value) => value.to_string(),
+        ScalarValue::Fraction(value) => value.to_string(),
         ScalarValue::Text(value) => json_string(value),
         ScalarValue::Date(value) => format!("date({})", json_string(&value.to_string())),
     }

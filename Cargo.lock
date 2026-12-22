@@ -90,6 +90,7 @@ dependencies = [
  "chrono",
  "jsonschema",
  "num-bigint",
+ "num-integer",
  "proptest",
  "rust_decimal",
  "rust_decimal_macros",

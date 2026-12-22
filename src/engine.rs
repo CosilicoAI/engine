@@ -2,10 +2,10 @@
 // uses the checked helpers in engine.rs instead (see clippy.toml).
 #![deny(clippy::arithmetic_side_effects)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use rust_decimal::{Decimal, prelude::ToPrimitive};
+use rust_decimal::Decimal;
 use thiserror::Error;
 
 use crate::interval_table::IntervalTableOp;
@@ -13,6 +13,7 @@ use crate::model::{
     ComparisonOp, DType, DataSet, Derived, DerivedSemantics, Extreme, JudgmentExpr,
     JudgmentOutcome, Period, Program, RelatedValueRef, ScalarExpr, ScalarValue, Term,
 };
+use crate::number::{Number, RelatedSum};
 
 /// Shift by calendar months, clamping a missing target day to month end.
 /// Legal rules decide their own inclusive/exclusive boundaries around this
@@ -54,12 +55,7 @@ pub(crate) fn shift_calendar_years(
 /// or policy eligibility. Integer/integral Decimal admission is exact; no
 /// fractional truncation, saturation, or floating-point conversion is allowed.
 pub(crate) fn calendar_years_to_months(value: &ScalarValue) -> Result<i64, EvalError> {
-    let years = match value {
-        ScalarValue::Integer(years) => Some(*years),
-        ScalarValue::Decimal(years) if years.fract().is_zero() => years.to_i64(),
-        _ => None,
-    }
-    .ok_or_else(|| {
+    let years = value.as_index().ok_or_else(|| {
         EvalError::TypeMismatch(
             "calendar_years_to_months requires Integer or exactly integral Decimal years within the signed 64-bit range".to_string(),
         )
@@ -437,6 +433,7 @@ pub(crate) fn describe_scalar_value(value: &ScalarValue) -> String {
         ScalarValue::Bool(value) => value.to_string(),
         ScalarValue::Integer(value) => value.to_string(),
         ScalarValue::Decimal(value) => value.to_string(),
+        ScalarValue::Fraction(value) => value.to_string(),
         ScalarValue::Text(value) => format!("{value:?}"),
         ScalarValue::Date(value) => value.to_string(),
     }
@@ -611,7 +608,8 @@ pub(crate) struct ParameterTraceRead {
 pub(crate) struct IntervalTableTraceRead {
     pub(crate) table: String,
     pub(crate) op: IntervalTableOp,
-    pub(crate) input: Decimal,
+    /// The exact value that chose the row; a response writes its decimal.
+    pub(crate) input: Number,
     pub(crate) key: i64,
     pub(crate) value: ScalarValue,
     pub(crate) effective_from: chrono::NaiveDate,
@@ -645,8 +643,10 @@ struct NodeTraceIndex {
     /// is compared by equality only, so reads sharing a parameter and key
     /// are compared in full.
     parameter_reads: HashMap<(String, i64), Vec<usize>>,
-    /// One evaluation has one period, so these decide the rest of a read.
-    interval_table_reads: HashSet<(String, IntervalTableOp, Decimal)>,
+    /// One evaluation has one period, so a table, an operation and the exact
+    /// value looked up decide the rest of a read. Two values can be written
+    /// with the same digits and lie in different rows.
+    interval_table_reads: HashMap<(String, IntervalTableOp), BTreeSet<Number>>,
 }
 
 /// The members a derived relation adds for one current entity and period:
@@ -1014,14 +1014,18 @@ struct FoldResume {
 }
 
 /// What an aggregation over related entities has gathered from the members
-/// walked so far. A fold keeps the kind it starts with.
+/// walked so far. A fold keeps the kind it starts with, except that a `sum`
+/// finishes as its total.
 #[derive(Clone, Debug)]
 enum Fold {
-    /// `count` and `sum`: the members selected and the total of their values
-    /// (zero for a count, which reads none).
-    Total { count: usize, total: Decimal },
+    /// `count`: the number of members selected.
+    Count(usize),
+    /// `sum`: the members selected, by the accumulator dense shares.
+    Sum(RelatedSum),
+    /// A finished `sum`, which no longer holds its members.
+    Total(Number),
     /// `min` / `max`: the extreme value so far, `None` before the first
-    /// member. Numbers are held as `Decimal`, as `sum` holds them.
+    /// member. An integer is held as a decimal, as `sum` holds it.
     Extreme {
         extreme: Extreme,
         best: Option<ScalarValue>,
@@ -1044,9 +1048,10 @@ enum MemberPart {
 
 impl Fold {
     /// Take in one selected member. Fails on a value the aggregation cannot
-    /// combine: a non-number for `sum`, an overflowing total, or for
-    /// `min`/`max` a value that is neither a number nor a date, or whose kind
-    /// differs from the members before it.
+    /// combine: a non-number for `sum`, or for `min`/`max` a value that is
+    /// neither a number nor a date, or whose kind differs from the members
+    /// before it. A `sum` out of range fails when it is finished, or with the
+    /// next member that fails (see [`Fold::overflow`]).
     fn add(
         &mut self,
         related_id: &str,
@@ -1055,23 +1060,27 @@ impl Fold {
         filtered: bool,
     ) -> Result<(), EvalError> {
         match self {
-            Self::Total { count, total } => {
-                *count += 1;
-                if let Some(value) = value {
-                    let amount = value.as_decimal().ok_or_else(|| {
-                        EvalError::TypeMismatch(
+            Self::Count(count) => *count += 1,
+            Self::Sum(sum) => match value.and_then(|value| value.as_number()) {
+                Some(amount) => sum.add(amount),
+                None => {
+                    return Err(match sum.overflow() {
+                        Some(earlier) => earlier.into(),
+                        None => EvalError::TypeMismatch(
                             "related aggregation requires numeric values".to_string(),
-                        )
-                    })?;
-                    *total = checked_add(*total, amount)?;
+                        ),
+                    });
                 }
-            }
+            },
+            Self::Total(_) => unreachable!("a finished sum takes in no member"),
             Self::Extreme { extreme, best } => {
                 let function = extreme.call_name(filtered);
                 let candidate = match value {
-                    Some(value @ (ScalarValue::Integer(_) | ScalarValue::Decimal(_))) => {
-                        ScalarValue::Decimal(value.as_decimal().expect("a number is a decimal"))
-                    }
+                    Some(
+                        value @ (ScalarValue::Integer(_)
+                        | ScalarValue::Decimal(_)
+                        | ScalarValue::Fraction(_)),
+                    ) => ScalarValue::from(value.as_number().expect("a number")),
                     Some(ScalarValue::Date(date)) => ScalarValue::Date(date),
                     Some(ScalarValue::Bool(_)) => {
                         return Err(extreme_value_type_error(function, relation, "a boolean"));
@@ -1083,10 +1092,6 @@ impl Fold {
                 };
                 let replace = match (&candidate, best.as_ref()) {
                     (_, None) => true,
-                    (ScalarValue::Decimal(candidate), Some(ScalarValue::Decimal(current))) => {
-                        extreme.improves(candidate, current)
-                            || (candidate == current && decimal_tie_prefers(candidate, current))
-                    }
                     (ScalarValue::Date(candidate), Some(ScalarValue::Date(current))) => {
                         extreme.improves(candidate, current)
                     }
@@ -1097,12 +1102,17 @@ impl Fold {
                             "a date where earlier members are numbers",
                         ));
                     }
-                    (_, Some(_)) => {
+                    (_, Some(ScalarValue::Date(_))) => {
                         return Err(extreme_value_type_error(
                             function,
                             relation,
                             "a number where earlier members are dates",
                         ));
+                    }
+                    (candidate, Some(current)) => {
+                        let candidate = candidate.as_number().expect("a number");
+                        let current = current.as_number().expect("a number");
+                        candidate.replaces(&current, *extreme)
                     }
                 };
                 if replace {
@@ -1112,6 +1122,23 @@ impl Fold {
             Self::Select(selected) => selected.push(related_id.to_string()),
         }
         Ok(())
+    }
+
+    /// The error of a `sum` of decimals that has left the range: it comes
+    /// before the error of any later member (see [`RelatedSum::overflow`]).
+    fn overflow(&self) -> Option<ArithmeticError> {
+        match self {
+            Self::Sum(sum) => sum.overflow(),
+            _ => None,
+        }
+    }
+
+    /// The fold once every member is in: a `sum` becomes its total.
+    fn finished(self) -> Result<Self, EvalError> {
+        match self {
+            Self::Sum(sum) => Ok(Self::Total(sum.total()?)),
+            fold => Ok(fold),
+        }
     }
 }
 
@@ -1255,6 +1282,7 @@ impl<'a> Engine<'a> {
         self.drive(Some((derived_name, entity_id, period)), |engine| {
             engine.scalar_rule(derived_name, entity_id, period)
         })
+        .map(ScalarValue::written)
     }
 
     pub fn evaluate_judgment(
@@ -1364,11 +1392,12 @@ impl<'a> Engine<'a> {
                 }
             };
             match interrupt {
-                Interrupt::Error(error) => return Err(error),
+                Interrupt::Error(error) => return Err(self.first_error(error)),
                 // A rule deferred while a task waiting on it is still open
                 // reaches itself.
                 Interrupt::Defer(deferred) if waiting.contains(&deferred) => {
-                    return Err(EvalError::DependencyCycle(deferred.rule().to_string()));
+                    let cycle = EvalError::DependencyCycle(deferred.rule().to_string());
+                    return Err(self.first_error(cycle));
                 }
                 Interrupt::Defer(deferred) => {
                     waiting.insert(deferred.clone());
@@ -1376,6 +1405,22 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+    }
+
+    /// The error to report when `error` ends the drive. A sum that waits for
+    /// one of its members may hold decimals that have already left the range,
+    /// and that comes first (see [`Fold::overflow`]). The error of a rule the
+    /// member deferred, or of members a relation waits for, does not pass
+    /// through the waiting sum, so the driver asks it here. Only sums that
+    /// wait for what failed are still pending, and all overflow alike.
+    fn first_error(&self, error: EvalError) -> EvalError {
+        self.folds
+            .values()
+            .find_map(|progress| match progress {
+                Progress::Pending(resume) => resume.fold.overflow(),
+                Progress::Done(_) => None,
+            })
+            .map_or(error, EvalError::from)
     }
 
     /// Evaluate one expression level: count it for the deferral threshold.
@@ -1439,12 +1484,16 @@ impl<'a> Engine<'a> {
         })?;
         // Apply the rule's opt-in output rounding before caching, so the
         // rounded value is what both direct queries and dependent rules
-        // (`ScalarExpr::Derived`) observe. Absent `rounding` is a no-op. When
-        // rounding actually moves the value, keep the pre-rounding amount so the
-        // trace can show the rounding step.
-        let rounded = apply_output_rounding(derived, value.clone());
-        if self.tracing && rounded != value {
-            self.pre_rounding_cache.insert(key.clone(), value);
+        // (`ScalarExpr::Derived`) observe. Absent `rounding` is a no-op, and a
+        // dependent rule reads the exact value. When rounding actually moves
+        // the value as written, keep the pre-rounding amount so the trace can
+        // show the rounding step.
+        let rounded = apply_output_rounding(derived, value.clone())?;
+        if self.tracing && derived.rounding.is_some() {
+            let unrounded = value.written();
+            if rounded != unrounded {
+                self.pre_rounding_cache.insert(key.clone(), unrounded);
+            }
         }
         self.scalar_cache.insert(key, rounded.clone());
         Ok(rounded)
@@ -1576,6 +1625,7 @@ impl<'a> Engine<'a> {
                 period: period.clone(),
             })
             .cloned()
+            .map(ScalarValue::written)
     }
 
     /// The pre-rounding value of a derived output, present only when the rule
@@ -2040,8 +2090,11 @@ impl<'a> Engine<'a> {
                 }
             }
             TraceEffect::IntervalTableRead(read) => {
-                let seen = (read.table.clone(), read.op.clone(), read.input);
-                if index.interval_table_reads.insert(seen) {
+                let inputs = index
+                    .interval_table_reads
+                    .entry((read.table.clone(), read.op.clone()))
+                    .or_default();
+                if inputs.insert(read.input.clone()) {
                     trace.interval_table_reads.push(read);
                 }
             }
@@ -2335,36 +2388,38 @@ impl<'a> Engine<'a> {
                 Ok(self.lookup_parameter(parameter, lookup_key, period)?)
             }
             ScalarExpr::IntervalTable { table, op, input } => {
-                let value = self.eval_decimal(input, entity_id, period, relation_context)?;
+                let value = self.eval_number(input, entity_id, period, relation_context)?;
                 Ok(self.read_interval_table(table, op, value, period)?)
             }
             ScalarExpr::Add(items) => {
-                let mut total = Decimal::ZERO;
+                let mut total = Number::ZERO;
                 for item in items {
-                    total = checked_add(
-                        total,
-                        self.eval_decimal(item, entity_id, period, relation_context)?,
-                    )?;
+                    total = total.checked_add(&self.eval_number(
+                        item,
+                        entity_id,
+                        period,
+                        relation_context,
+                    )?)?;
                 }
-                Ok(ScalarValue::Decimal(total))
+                Ok(total.into())
             }
-            ScalarExpr::Sub(left, right) => Ok(ScalarValue::Decimal(checked_sub(
-                self.eval_decimal(left, entity_id, period, relation_context)?,
-                self.eval_decimal(right, entity_id, period, relation_context)?,
-            )?)),
-            ScalarExpr::Mul(left, right) => Ok(ScalarValue::Decimal(checked_mul(
-                self.eval_decimal(left, entity_id, period, relation_context)?,
-                self.eval_decimal(right, entity_id, period, relation_context)?,
-            )?)),
+            ScalarExpr::Sub(left, right) => Ok(self
+                .eval_number(left, entity_id, period, relation_context)?
+                .checked_sub(&self.eval_number(right, entity_id, period, relation_context)?)?
+                .into()),
+            ScalarExpr::Mul(left, right) => Ok(self
+                .eval_number(left, entity_id, period, relation_context)?
+                .checked_mul(&self.eval_number(right, entity_id, period, relation_context)?)?
+                .into()),
             ScalarExpr::Div(left, right) => {
-                let divisor = self.eval_decimal(right, entity_id, period, relation_context)?;
+                let divisor = self.eval_number(right, entity_id, period, relation_context)?;
                 if divisor.is_zero() {
                     return Err(EvalError::DivisionByZero.into());
                 }
-                Ok(ScalarValue::Decimal(checked_div(
-                    self.eval_decimal(left, entity_id, period, relation_context)?,
-                    divisor,
-                )?))
+                Ok(self
+                    .eval_number(left, entity_id, period, relation_context)?
+                    .checked_div(&divisor)?
+                    .into())
             }
             ScalarExpr::Max(items) => {
                 let mut iter = items.iter();
@@ -2374,14 +2429,14 @@ impl<'a> Engine<'a> {
                     )
                     .into());
                 };
-                let mut best = self.eval_decimal(first, entity_id, period, relation_context)?;
+                let mut best = self.eval_number(first, entity_id, period, relation_context)?;
                 for item in iter {
-                    let candidate = self.eval_decimal(item, entity_id, period, relation_context)?;
-                    if candidate > best {
+                    let candidate = self.eval_number(item, entity_id, period, relation_context)?;
+                    if candidate.rank(&best).is_gt() {
                         best = candidate;
                     }
                 }
-                Ok(ScalarValue::Decimal(best))
+                Ok(best.into())
             }
             ScalarExpr::Min(items) => {
                 let mut iter = items.iter();
@@ -2391,23 +2446,23 @@ impl<'a> Engine<'a> {
                     )
                     .into());
                 };
-                let mut best = self.eval_decimal(first, entity_id, period, relation_context)?;
+                let mut best = self.eval_number(first, entity_id, period, relation_context)?;
                 for item in iter {
-                    let candidate = self.eval_decimal(item, entity_id, period, relation_context)?;
-                    if candidate < best {
+                    let candidate = self.eval_number(item, entity_id, period, relation_context)?;
+                    if candidate.rank(&best).is_lt() {
                         best = candidate;
                     }
                 }
-                Ok(ScalarValue::Decimal(best))
+                Ok(best.into())
             }
-            ScalarExpr::Ceil(value) => Ok(ScalarValue::Decimal(
-                self.eval_decimal(value, entity_id, period, relation_context)?
-                    .ceil(),
-            )),
-            ScalarExpr::Floor(value) => Ok(ScalarValue::Decimal(
-                self.eval_decimal(value, entity_id, period, relation_context)?
-                    .floor(),
-            )),
+            ScalarExpr::Ceil(value) => Ok(self
+                .eval_number(value, entity_id, period, relation_context)?
+                .ceil()
+                .into()),
+            ScalarExpr::Floor(value) => Ok(self
+                .eval_number(value, entity_id, period, relation_context)?
+                .floor()
+                .into()),
             ScalarExpr::CalendarYearsToMonths { years } => {
                 let years =
                     self.eval_scalar_expr_inner(years, entity_id, period, relation_context)?;
@@ -2551,14 +2606,11 @@ impl<'a> Engine<'a> {
                     (relation, *current_slot, *related_slot),
                     where_clause.as_deref(),
                     None,
-                    Fold::Total {
-                        count: 0,
-                        total: Decimal::ZERO,
-                    },
+                    Fold::Count(0),
                     entity_id,
                     period,
                 )?;
-                let Fold::Total { count, .. } = fold else {
+                let Fold::Count(count) = fold else {
                     unreachable!("a fold keeps its kind");
                 };
                 // A count of collected ids fits in i64 on every supported target.
@@ -2576,17 +2628,14 @@ impl<'a> Engine<'a> {
                     (relation, *current_slot, *related_slot),
                     where_clause.as_deref(),
                     Some(value),
-                    Fold::Total {
-                        count: 0,
-                        total: Decimal::ZERO,
-                    },
+                    Fold::Sum(RelatedSum::new()),
                     entity_id,
                     period,
                 )?;
-                let Fold::Total { total, .. } = fold else {
-                    unreachable!("a fold keeps its kind");
+                let Fold::Total(total) = fold else {
+                    unreachable!("a sum finishes as its total");
                 };
-                Ok(ScalarValue::Decimal(total))
+                Ok(total.into())
             }
             ScalarExpr::ExtremeRelated {
                 extreme,
@@ -2858,11 +2907,11 @@ impl<'a> Engine<'a> {
 
     /// Walk the related entities of `entity_id` in order, and fold into
     /// `fold` each one `where_clause` selects, with its `value` when one is
-    /// given: a `count` passes no `value` and reads only the count, a `sum`
-    /// reads only the total, a `min`/`max` reads the extreme, and an `only`
-    /// passes no `value` and reads the members selected. The first member
-    /// whose clause or value fails, or that the fold cannot take in, ends the
-    /// walk with its error.
+    /// given: a `count` passes no `value` and reads the count, a `sum` reads
+    /// the total, a `min`/`max` reads the extreme, and an `only` passes no
+    /// `value` and reads the members selected. The first member whose clause
+    /// or value fails, or that the fold cannot take in, ends the walk with its
+    /// error, or with the overflow of the decimals a `sum` added before it.
     ///
     /// When a member defers a rule (see [`crate::depth`]), the fold records
     /// where it stopped before unwinding, and the retry resumes at that member.
@@ -2936,10 +2985,11 @@ impl<'a> Engine<'a> {
                     );
                     return Err(interrupt);
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(fold.overflow().map_or(error, Interrupt::from)),
             }
             next += 1;
         }
+        let fold = fold.finished()?;
         self.folds.insert(key, Progress::Done(fold.clone()));
         Ok(fold)
     }
@@ -3003,16 +3053,16 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn eval_decimal(
+    fn eval_number(
         &mut self,
         expr: &'a ScalarExpr,
         entity_id: &str,
         period: &Period,
         relation_context: Option<RelationEvalContext<'_>>,
-    ) -> Eval<Decimal> {
+    ) -> Eval<Number> {
         Ok(self
             .eval_scalar_expr_inner(expr, entity_id, period, relation_context)?
-            .as_decimal()
+            .as_number()
             .ok_or_else(|| EvalError::TypeMismatch("expected numeric scalar".to_string()))?)
     }
 
@@ -3136,7 +3186,7 @@ impl<'a> Engine<'a> {
         &mut self,
         name: &str,
         op: &IntervalTableOp,
-        input: Decimal,
+        input: Number,
         period: &Period,
     ) -> Result<ScalarValue, EvalError> {
         let table = self
@@ -3144,8 +3194,8 @@ impl<'a> Engine<'a> {
             .interval_tables
             .get(name)
             .ok_or_else(|| EvalError::UnknownIntervalTable(name.to_string()))?;
-        let prepared = table.prepare::<Decimal>(op, period.start)?;
-        let (row, value) = prepared.read(input)?;
+        let prepared = table.prepare::<Number>(op, period.start)?;
+        let (row, value) = prepared.read(&input)?;
         let value = ScalarValue::from(value);
         let read = IntervalTableTraceRead {
             table: name.to_string(),
@@ -4013,10 +4063,10 @@ pub(crate) fn compare_scalar_values(
             ComparisonOp::Ne => left != right,
         }),
         _ => {
-            let left = left.as_decimal().ok_or_else(|| {
+            let left = left.as_number().ok_or_else(|| {
                 EvalError::TypeMismatch("left side of comparison is not numeric".to_string())
             })?;
-            let right = right.as_decimal().ok_or_else(|| {
+            let right = right.as_number().ok_or_else(|| {
                 EvalError::TypeMismatch("right side of comparison is not numeric".to_string())
             })?;
             Ok(match op {
@@ -4198,16 +4248,24 @@ fn collect_judgment_trace_references(
 
 /// Apply a derived rule's opt-in currency rounding to a just-computed scalar
 /// value. Rounding is defined only for decimal (currency) outputs; a rule with
-/// no `rounding` declared, or a non-decimal value, passes through unchanged.
+/// no `rounding` declared, or a non-decimal value, passes through unchanged. A
+/// fraction is rounded from its exact value, to the declared places, and fails
+/// with `ArithmeticOverflow` when a `Decimal` cannot hold those places of it.
 /// This is the sparse/explain counterpart of the columnar rounding the bulk and
 /// dense paths apply, and both call the same [`crate::model::Rounding::apply`].
-pub fn apply_output_rounding(derived: &Derived, value: ScalarValue) -> ScalarValue {
-    match (derived.rounding, value) {
+pub fn apply_output_rounding(
+    derived: &Derived,
+    value: ScalarValue,
+) -> Result<ScalarValue, EvalError> {
+    Ok(match (derived.rounding, value) {
         (Some(rounding), ScalarValue::Decimal(amount)) => {
             ScalarValue::Decimal(rounding.apply(amount))
         }
+        (Some(rounding), ScalarValue::Fraction(amount)) => {
+            ScalarValue::Decimal(Number::Fraction(amount).rounded(rounding)?)
+        }
         (_, value) => value,
-    }
+    })
 }
 
 pub fn expect_decimal(value: ScalarValue) -> Result<Decimal, EvalError> {

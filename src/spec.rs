@@ -1513,7 +1513,7 @@ impl DTypeSpec {
         match value {
             ScalarValue::Bool(_) => Self::Bool,
             ScalarValue::Integer(_) => Self::Integer,
-            ScalarValue::Decimal(_) => Self::Decimal,
+            ScalarValue::Decimal(_) | ScalarValue::Fraction(_) => Self::Decimal,
             ScalarValue::Text(_) => Self::Text,
             ScalarValue::Date(_) => Self::Date,
         }
@@ -1782,6 +1782,9 @@ impl ScalarValueSpec {
             ScalarValue::Integer(value) => Self::Integer { value },
             ScalarValue::Decimal(value) => Self::Decimal {
                 value: value.normalize().to_string(),
+            },
+            ScalarValue::Fraction(value) => Self::Decimal {
+                value: value.written().normalize().to_string(),
             },
             ScalarValue::Text(value) => Self::Text { value },
             ScalarValue::Date(value) => Self::Date { value },

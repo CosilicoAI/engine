@@ -54,7 +54,7 @@ schema = ["dep:schemars"]
 # also runs `cargo test --features "schema unit-derivation"`, which covers the
 # module's unit tests, the stage-3 CLI fixture, and the four experimental
 # stage-3 schemas.
-unit-derivation = ["dep:num-bigint"]
+unit-derivation = []
 
 [[bin]]
 name = "axiom-rules-engine"
@@ -65,7 +65,8 @@ required-features = ["fs"]
 # Default features off: the `clock` feature (wall-clock reads) stays out of
 # the core, which never reads the current time and must not on wasm hosts.
 chrono = { version = "0.4.42", default-features = false, features = ["serde", "std"] }
-num-bigint = { version = "0.4.6", optional = true }
+num-bigint = "0.4.6"
+num-integer = "0.1.46"
 rust_decimal = { version = "1.39.0", features = ["maths", "serde"] }
 rust_decimal_macros = "1.39.0"
 schemars = { version = "1", features = ["chrono04", "rust_decimal1"], optional = true }
