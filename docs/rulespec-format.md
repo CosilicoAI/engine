@@ -383,11 +383,13 @@ scalar expression; column names are string literals.
 | `table.lower(x)`, `table.upper(x)` | that row's bound | any row leaves that side open |
 | `table.marginal(x, "rate")` | each row's rate times the part of `x` inside the row, added up from the lowest row | the lowest row has no lower bound, a row does not start where the one below it ends, or two rows meet at a bound that neither includes |
 
-`marginal` needs rows that leave out no value, not even the one where two rows
-meet, so of two rows that meet one includes the bound they share. A table with
-`allow_gaps: true` that lacks this compiles until a formula reads it with
-`marginal`, which is refused as `interval_table_marginal_gap`. Any other table
-that lacks it is refused as `interval_table_gap`.
+`marginal` needs each row to start at the bound where the row below it ends, and
+one of the two to include that bound. Some tables compile without this: one with
+`allow_gaps: true`, and an `Integer` table whose rows run from 1 to 10 and from
+11 to 20. A formula that reads such a table with `marginal` is refused as
+`interval_table_marginal_gap`, because nothing gives a rate for what lies
+between the two rows. A table with a gap it does not declare is refused as
+`interval_table_gap`, whatever reads it.
 
 `interpolate`'s two columns and `marginal`'s column must hold numbers. Which
 row a value meets is known only when the formula runs, so one open row
@@ -806,7 +808,9 @@ place each can hold a date. A rule whose `kind` the loader does not support
 reports its kind, not its date.
 
 Python's own dates start in year 1, so the Python client cannot load an
-artifact whose interval table has a version dated in year 0.
+artifact whose interval table has a version dated in year 0, or name that
+version in an override. It also refuses a whole response when an explanation in
+it read such a version.
 
 ## Nesting depth and size
 

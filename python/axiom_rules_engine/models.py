@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from calendar import monthrange
 from datetime import date
 from typing import Annotated, Any, Literal
 
@@ -44,6 +45,19 @@ def _version_date(value: Any) -> Any:
     raise ValueError("a version's date is a date or its text, YYYY-MM-DD")
 
 
+# Decimal text as the engine reads it: no exponent, space, infinity or NaN.
+_DECIMAL = re.compile(r"[+-]?(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*)")
+
+
+def _is_date(text: str) -> bool:
+    found = re.fullmatch(r"([0-9]{4})-([0-9]{2})-([0-9]{2})", text)
+    if found is None:
+        return False
+    # Not ``date``, which starts at year 1: a cell may hold a date in year 0.
+    year, month, day = map(int, found.groups())
+    return 1 <= month <= 12 and 1 <= day <= monthrange(year, month)[1]
+
+
 def _cell(value: Any) -> Any:
     # ``ScalarValue`` alone would convert a value that isn't its kind's, such
     # as 1.0 or "1" for an integer, and change what the row holds.
@@ -56,10 +70,10 @@ def _cell(value: Any) -> Any:
     good = {
         "bool": type(held) is bool,
         "integer": type(held) is int and -(2**63) <= held < 2**63,
-        "decimal": type(held) in (int, str),
+        "decimal": type(held) is int
+        or (type(held) is str and _DECIMAL.fullmatch(held) is not None),
         "text": type(held) is str,
-        "date": type(held) is str
-        and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", held) is not None,
+        "date": type(held) is str and _is_date(held),
     }
     if kind in good and not good[kind]:
         raise ValueError(f"{held!r} is not the value of a cell of kind {kind!r}")
@@ -572,7 +586,19 @@ class TraceIntervalTableRead(BaseModel):
     source_url: str | None = None
 
 
-class ScalarTraceNode(BaseModel):
+class _TraceNode(BaseModel):
+    """What the two kinds of trace node share."""
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_table_reads(self, handler: SerializerFunctionWrapHandler):
+        # The engine writes the key only for a node that read a table.
+        data = handler(self)
+        if not data.get("interval_table_reads"):
+            data.pop("interval_table_reads", None)
+        return data
+
+
+class ScalarTraceNode(_TraceNode):
     kind: Literal["scalar"]
     name: str
     id: str | None = None
@@ -585,7 +611,7 @@ class ScalarTraceNode(BaseModel):
     dependencies: list[str] = Field(default_factory=list)
 
 
-class JudgmentTraceNode(BaseModel):
+class JudgmentTraceNode(_TraceNode):
     kind: Literal["judgment"]
     name: str
     id: str | None = None

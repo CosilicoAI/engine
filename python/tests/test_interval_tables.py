@@ -185,9 +185,18 @@ def test_a_row_is_named_by_a_64_bit_integer_and_by_nothing_like_one(annotation, 
     [
         ("bool", [True, False], [1, 0, "true", 1.0]),
         ("integer", [1, -(2**63)], [True, "1", 1.0, 2**63]),
-        ("decimal", ["0.1", 1], [0.1, True]),
+        (
+            "decimal",
+            ["0.1", 1, "-1_000.50", "+3", ".5", "5."],
+            # The engine reads no exponent and only the digits 0 to 9.
+            [0.1, True, "abc", "", ".", "-", "1e3", "NaN", "Infinity", " 1", "1.2.3", chr(0xFF11)],
+        ),
         ("text", ["1"], [1, True, 1.0]),
-        ("date", ["2026-01-01"], [20260101, "1 January 2026", True]),
+        (
+            "date",
+            ["2026-01-01", "2024-02-29", "0000-02-29"],
+            [20260101, "1 January 2026", True, "2026-02-30", "2026-13-01", "2026-00-10", "2026-01-00"],
+        ),
     ],
 )
 def test_a_cell_holds_a_value_of_its_kind_and_is_not_converted(kind, good, bad) -> None:
@@ -206,6 +215,33 @@ def test_a_cell_holds_a_value_of_its_kind_and_is_not_converted(kind, good, bad) 
         ):
             with pytest.raises(ValidationError, match="is not the value of a cell"):
                 read()
+
+
+def test_a_ready_made_value_must_be_of_its_kind_too() -> None:
+    for kind, held in (("decimal", "abc"), ("date", "2026-02-30")):
+        with pytest.raises(ValidationError, match="is not the value of a cell"):
+            SetIntervalValue(**{**CELL, "value": models.ScalarValue(kind=kind, value=held)})
+
+
+def test_a_trace_without_a_table_has_no_table_field() -> None:
+    adapter = TypeAdapter(dict[str, models.DerivedTraceNode])
+    nodes = {
+        "a": {
+            "kind": "scalar",
+            "name": "a",
+            "dtype": "Decimal",
+            "value": {"kind": "decimal", "value": "5"},
+        },
+        "b": {"kind": "judgment", "name": "b", "outcome": "holds"},
+    }
+    trace = adapter.validate_json(json.dumps(nodes))
+    for options in ({}, {"exclude_none": True}):
+        for written in (
+            adapter.dump_python(trace, **options),
+            json.loads(adapter.dump_json(trace, **options)),
+        ):
+            assert not any("interval_table_reads" in node for node in written.values())
+            assert adapter.validate_python(written) == trace
 
 
 def test_a_trace_keeps_what_was_read_from_a_table() -> None:
