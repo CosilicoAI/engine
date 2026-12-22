@@ -996,6 +996,21 @@ include the nodes and payload bytes in every copy. For example,
 `exactly_one` on 158 bare Boolean inputs takes 99,857 nodes. Adding one
 more input puts it over the formula limit.
 
+#### Migrating expanded formulas
+
+Run `axiom-rules-engine migrate scan <path>...` to find expansions and
+`axiom-rules-engine migrate apply <path>...` to preview gated rewrites.
+Add `--write` to save them. Each rewrite targets a parsed version by
+position, checks all truth assignments, and must change the text and
+leave a loadable module with fewer planned rewrites. An unsafe edit
+(such as removing an anchor still in use) fails even in preview mode.
+
+Files are processed in sorted order. Modules that fail the initial
+planning pass are reported as unscanned. Each changed file is
+replaced atomically after all its rewrites pass. A rewrite failure stops
+the command, leaving that file and later files untouched. Earlier writes
+remain in place.
+
 ### Minimum, maximum and exactly-one over related entities
 
 Beside `len(relation)`, `sum(relation.field)`, `count_where(relation,

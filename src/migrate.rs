@@ -378,157 +378,91 @@ fn base_fact_name(base: &Value) -> Option<String> {
     }
 }
 
-/// Replace the formula of `rule`'s `versions[index]` in RuleSpec source text,
-/// preserving everything else byte-for-byte. Handles block (`|-`) and inline
-/// scalars. Returns None if the site cannot be located unambiguously.
+fn formula_slot<'a>(
+    document: &'a mut serde_yaml::Value,
+    rule: &str,
+    index: usize,
+) -> Option<&'a mut serde_yaml::Value> {
+    let mut rules = document["rules"]
+        .as_sequence_mut()?
+        .iter_mut()
+        .filter(|item| item["name"].as_str() == Some(rule));
+    let item = rules.next()?;
+    if rules.next().is_some() {
+        return None;
+    }
+    item.get_mut("versions")?.get_mut(index)?.get_mut("formula")
+}
+
+/// Read the decoded scalar at the same parsed position used for replacement.
+pub fn extract_version_formula(source: &str, rule: &str, version_index: usize) -> Option<String> {
+    let mut document = serde_yaml::from_str(source).ok()?;
+    let slot = formula_slot(&mut document, rule, version_index)?;
+    Some(slot.as_str()?.to_owned())
+}
+
+/// serde_yaml gives us values without source spans. Try local scalar edits,
+/// accepting only the one that reproduces the entire intended YAML tree.
+/// In particular, edits to an anchor must never change another formula.
 pub fn replace_version_formula(
     source: &str,
     rule: &str,
     version_index: usize,
     replacement: &str,
 ) -> Option<String> {
-    let lines: Vec<&str> = source.lines().collect();
-    let rule_marker = format!("- name: {rule}");
-    let rule_start = lines
-        .iter()
-        .position(|line| line.trim_start().trim_end() == rule_marker)?;
-    let rule_indent = indent_of(lines[rule_start]);
-    let rule_end = (rule_start + 1..lines.len())
-        .find(|&i| {
-            let line = lines[i];
-            !line.trim().is_empty()
-                && indent_of(line) <= rule_indent
-                && line.trim_start().starts_with("- ")
-        })
-        .unwrap_or(lines.len());
+    let mut expected = serde_yaml::from_str(source).ok()?;
+    let slot = formula_slot(&mut expected, rule, version_index)?;
+    *slot = serde_yaml::Value::String(replacement.to_owned());
+    let quoted = serde_json::to_string(replacement).ok()?;
+    for (offset, _) in source.match_indices("formula") {
+        let tail = source[offset + "formula".len()..].trim_start_matches(['\'', '"', ' ']);
+        let Some(value) = tail.strip_prefix(':') else {
+            continue;
+        };
+        let prefix = &source[..source.len() - value.len()];
+        let edit = |end: usize, scalar: &str| {
+            let candidate = format!("{prefix} {scalar}{}", &value[end..]);
+            let parsed: serde_yaml::Value = serde_yaml::from_str(&candidate).ok()?;
+            (parsed == expected).then_some(candidate)
+        };
 
-    // The index-th `- effective_from` item inside this rule's versions list.
-    let mut seen = 0usize;
-    let mut version_start = None;
-    for i in rule_start + 1..rule_end {
-        if lines[i].trim_start().starts_with("- effective_from") {
-            if seen == version_index {
-                version_start = Some(i);
-                break;
+        let mut lines = value.lines();
+        let first = lines.next().unwrap_or_default();
+        let mut end = first.len();
+        let header = first.split('#').next()?.trim_end();
+        if header.ends_with(['|', '>', '-', '+']) {
+            let before = source[..offset].rsplit('\n').next()?;
+            let indent = before.trim_end_matches(['\'', '"']).len();
+            let mut pos = 0;
+            for line in lines {
+                pos += value[pos..].find('\n')? + 1;
+                if line.trim_matches(' ').is_empty() {
+                    continue;
+                }
+                if indent_of(line) <= indent {
+                    break;
+                }
+                end = pos + line.len();
             }
-            seen += 1;
+        }
+        if let Some(result) = edit(end, replacement) {
+            return Some(result);
+        }
+        // A comma in exactly_one requires quoting in a flow mapping.
+        for (i, _) in first.match_indices([',', '}', '#']) {
+            if let Some(result) = edit(first[..i].trim_end().len(), &quoted) {
+                return Some(result);
+            }
+        }
+        if let Some(result) = edit(end, &quoted) {
+            return Some(result);
         }
     }
-    let version_start = version_start?;
-    let version_indent = indent_of(lines[version_start]);
-    let version_end = (version_start + 1..rule_end)
-        .find(|&i| {
-            let line = lines[i];
-            !line.trim().is_empty() && indent_of(line) <= version_indent
-        })
-        .unwrap_or(rule_end);
-
-    let formula_line =
-        (version_start..version_end).find(|&i| lines[i].trim_start().starts_with("formula:"))?;
-    let key_indent = indent_of(lines[formula_line]);
-    let is_block = lines[formula_line].trim_end().ends_with("|-")
-        || lines[formula_line].trim_end().ends_with('|');
-    let block_end = if is_block {
-        (formula_line + 1..version_end)
-            .find(|&i| {
-                let line = lines[i];
-                !line.trim().is_empty() && indent_of(line) <= key_indent
-            })
-            .unwrap_or(version_end)
-    } else {
-        formula_line + 1
-    };
-
-    // lines() omits LF and CRLF, so the last line's content ends just
-    // before the terminator we want to keep, or at EOF.
-    let mut line_offsets = vec![0];
-    line_offsets.extend(source.match_indices('\n').map(|(offset, _)| offset + 1));
-    // Blank lines after a block formula separate it from what follows. A line with a
-    // tab is part of the formula: PyYAML rejects one between two keys.
-    let last = (formula_line..block_end).rfind(|&i| !lines[i].trim_matches(' ').is_empty())?;
-    let prefix = &source[..line_offsets[formula_line] + key_indent];
-    let suffix = &source[line_offsets[last] + lines[last].len()..];
-    Some(format!("{prefix}formula: {replacement}{suffix}"))
+    None
 }
 
 fn indent_of(line: &str) -> usize {
     line.len() - line.trim_start().len()
-}
-
-/// Extract the formula source of `rule`'s `versions[index]` verbatim.
-pub fn extract_version_formula(source: &str, rule: &str, version_index: usize) -> Option<String> {
-    let lines: Vec<&str> = source.lines().collect();
-    let rule_marker = format!("- name: {rule}");
-    let rule_start = lines
-        .iter()
-        .position(|line| line.trim_start().trim_end() == rule_marker)?;
-    let rule_indent = indent_of(lines[rule_start]);
-    let rule_end = (rule_start + 1..lines.len())
-        .find(|&i| {
-            let line = lines[i];
-            !line.trim().is_empty()
-                && indent_of(line) <= rule_indent
-                && line.trim_start().starts_with("- ")
-        })
-        .unwrap_or(lines.len());
-    let mut seen = 0usize;
-    let mut version_start = None;
-    for i in rule_start + 1..rule_end {
-        if lines[i].trim_start().starts_with("- effective_from") {
-            if seen == version_index {
-                version_start = Some(i);
-                break;
-            }
-            seen += 1;
-        }
-    }
-    let version_start = version_start?;
-    let version_indent = indent_of(lines[version_start]);
-    let version_end = (version_start + 1..rule_end)
-        .find(|&i| {
-            let line = lines[i];
-            !line.trim().is_empty() && indent_of(line) <= version_indent
-        })
-        .unwrap_or(rule_end);
-    let formula_line =
-        (version_start..version_end).find(|&i| lines[i].trim_start().starts_with("formula:"))?;
-    let key_indent = indent_of(lines[formula_line]);
-    let trimmed = lines[formula_line].trim_start();
-    if trimmed.trim_end().ends_with("|-") || trimmed.trim_end().ends_with('|') {
-        let block_end = (formula_line + 1..version_end)
-            .find(|&i| {
-                let line = lines[i];
-                !line.trim().is_empty() && indent_of(line) <= key_indent
-            })
-            .unwrap_or(version_end);
-        let body: Vec<&str> = lines[formula_line + 1..block_end].iter().copied().collect();
-        let strip = body
-            .iter()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| indent_of(line))
-            .min()
-            .unwrap_or(0);
-        Some(
-            body.iter()
-                .map(|line| {
-                    if line.len() >= strip {
-                        &line[strip..]
-                    } else {
-                        line.trim_start()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
-    } else {
-        Some(
-            trimmed
-                .trim_start_matches("formula:")
-                .trim()
-                .trim_matches('"')
-                .to_string(),
-        )
-    }
 }
 
 /// Behavioral equivalence report for one rewrite.

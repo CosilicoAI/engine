@@ -1,5 +1,5 @@
 use std::env;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 
 use axiom_rules_engine::api::{
@@ -15,6 +15,7 @@ use axiom_rules_engine::lifetime_api::{
     LifetimeApiError, MAX_ARTIFACT_BYTES, MAX_REQUEST_BYTES, execute_lifetime_wire_request,
     parse_lifetime_artifact, parse_lifetime_wire_request,
 };
+use axiom_rules_engine::migrate::{ManualSite, RewritePlan, plan_rewrites};
 use axiom_rules_engine::rulespec::CanonicalRuleSpecRoots;
 
 fn main() {
@@ -1499,16 +1500,17 @@ fn run_migrate_apply(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>
         }
         let shown = file.display().to_string();
         let mut source = original.clone();
+        let mut pending = match plan_rewrites(&source) {
+            Ok(result) => result,
+            Err(error) => {
+                reports.push(serde_json::json!({
+                    "file": shown, "unscanned": error.to_string(),
+                }));
+                continue;
+            }
+        };
         loop {
-            let (plans, manual) = match axiom_rules_engine::migrate::plan_rewrites(&source) {
-                Ok(result) => result,
-                Err(error) => {
-                    reports.push(serde_json::json!({
-                        "file": shown, "unscanned": error.to_string(),
-                    }));
-                    break;
-                }
-            };
+            let (plans, manual) = pending;
             for site in &manual {
                 manual_total += 1;
                 reports.push(serde_json::json!({
@@ -1549,18 +1551,22 @@ fn run_migrate_apply(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>
                 "replacement": plan.replacement,
                 "gate": {"assignments": gate.assignments, "outcomes_match": true, "rescan_clean": true},
             }));
-            source = axiom_rules_engine::migrate::replace_version_formula(
+            let next = axiom_rules_engine::migrate::replace_version_formula(
                 &source,
                 &plan.rule,
                 version_index,
                 &plan.replacement,
             )
             .ok_or_else(|| format!("{shown}: text surgery failed for `{}`", plan.rule))?;
+            pending = check_rewrite(&source, &next, plans.len())
+                .map_err(|error| format!("{shown}: {} ({}): {error}", plan.rule, plan.idiom))?;
+            source = next;
         }
         if source != original {
             rewritten_files += 1;
             if write {
-                std::fs::write(file, &source)?;
+                write_migration(file, |out| out.write_all(source.as_bytes()))
+                    .map_err(|error| format!("{shown}: {error}"))?;
             }
         }
     }
@@ -1586,4 +1592,81 @@ fn run_migrate_apply(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>
         if write { "written" } else { "dry-run" },
     );
     Ok(())
+}
+
+fn check_rewrite(
+    source: &str,
+    next: &str,
+    remaining: usize,
+) -> Result<(Vec<RewritePlan>, Vec<ManualSite>), String> {
+    if source == next {
+        return Err("rewrite left text unchanged".into());
+    }
+    // Planning lowers the entire module again, including on the last pass.
+    let pending =
+        plan_rewrites(next).map_err(|error| format!("cannot replan rewritten module: {error}"))?;
+    // Strict descent bounds successful edits by the initial plan length.
+    if pending.0.len() >= remaining {
+        return Err("rewrite did not reduce the plan".into());
+    }
+    Ok(pending)
+}
+
+fn write_migration(
+    file: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::fs;
+
+    let target = file.canonicalize()?;
+    let permissions = target.metadata()?.permissions();
+    let temp = target.with_file_name(format!(".migrate-{}.tmp", std::process::id()));
+    let mut output = fs::File::create_new(&temp)?;
+    let result = (|| {
+        output.set_permissions(permissions)?;
+        write(&mut output)?;
+        output.sync_all()?;
+        drop(output);
+        fs::rename(&temp, target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+#[test]
+fn rewrite_guards() {
+    let module = "format: rulespec/v1
+rules:
+  - name: gate
+    kind: derived
+    entity: Household
+    dtype: Judgment
+    versions:
+      - effective_from: 2026-01-01
+        formula: (a and not b) or (not a and b)
+";
+    let error = |next: &str, count| check_rewrite(module, next, count).unwrap_err();
+    assert!(error(module, 1).contains("unchanged"));
+    assert!(error("rules: [", 1).contains("replan"));
+    assert!(error(&format!("{module}\n"), 1).contains("reduce"));
+}
+
+#[test]
+fn failed_migration_write_preserves_original() {
+    use std::fs;
+
+    let dir = env::temp_dir().join(format!("migration-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("module.yaml");
+    fs::write(&path, "original").unwrap();
+    let result = write_migration(&path, |out| {
+        out.write_all(b"partial")?;
+        Err(io::Error::other("injected write failure"))
+    });
+    assert_eq!(result.unwrap_err().to_string(), "injected write failure");
+    assert_eq!(fs::read_to_string(path).unwrap(), "original");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::remove_dir_all(dir).unwrap();
 }
