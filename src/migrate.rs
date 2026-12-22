@@ -383,7 +383,8 @@ fn formula_slot<'a>(
     rule: &str,
     index: usize,
 ) -> Option<&'a mut serde_yaml::Value> {
-    let mut rules = document["rules"]
+    let mut rules = document
+        .get_mut("rules")?
         .as_sequence_mut()?
         .iter_mut()
         .filter(|item| item["name"].as_str() == Some(rule));
@@ -391,7 +392,19 @@ fn formula_slot<'a>(
     if rules.next().is_some() {
         return None;
     }
-    item.get_mut("versions")?.get_mut(index)?.get_mut("formula")
+    let has_versions = item
+        .get("versions")
+        .and_then(serde_yaml::Value::as_sequence)
+        .is_some_and(|versions| !versions.is_empty());
+    let version = if has_versions {
+        item.get_mut("versions")?.get_mut(index)?
+    } else if index == 0 {
+        // Without versions, the rule itself holds its only formula.
+        item
+    } else {
+        return None;
+    };
+    version.get_mut("formula")
 }
 
 /// Read the decoded scalar at the same parsed position used for replacement.
@@ -401,18 +414,47 @@ pub fn extract_version_formula(source: &str, rule: &str, version_index: usize) -
     Some(slot.as_str()?.to_owned())
 }
 
-/// serde_yaml gives us values without source spans. Try local scalar edits,
-/// accepting only the one that reproduces the entire intended YAML tree.
-/// In particular, edits to an anchor must never change another formula.
+/// [`edit_version_formula`] without the reason for a refusal.
 pub fn replace_version_formula(
     source: &str,
     rule: &str,
     version_index: usize,
     replacement: &str,
 ) -> Option<String> {
+    edit_version_formula(source, rule, version_index, replacement).ok()
+}
+
+/// Replace one formula in the source text and keep all other text, comments
+/// included. The error is the reason to leave the site for hands.
+pub fn edit_version_formula(
+    source: &str,
+    rule: &str,
+    version_index: usize,
+    replacement: &str,
+) -> Result<String, &'static str> {
+    match find_formula_edit(source, rule, version_index, replacement) {
+        Some((edited, false)) => Ok(edited),
+        Some((_, true)) => Err("the text to replace holds a comment"),
+        None => Err(
+            "no edit of the text changes this formula alone; it may wrap over lines or hold an anchor still in use",
+        ),
+    }
+}
+
+/// serde_yaml gives us values without source spans. Try local scalar edits,
+/// accepting only the one that reproduces the entire intended YAML tree.
+/// In particular, edits to an anchor must never change another formula.
+/// The flag says whether the replaced text holds a comment, which the parsed
+/// trees can't show.
+fn find_formula_edit(
+    source: &str,
+    rule: &str,
+    version_index: usize,
+    replacement: &str,
+) -> Option<(String, bool)> {
     let mut expected = serde_yaml::from_str(source).ok()?;
     let slot = formula_slot(&mut expected, rule, version_index)?;
-    *slot = serde_yaml::Value::String(replacement.to_owned());
+    let old = std::mem::replace(slot, serde_yaml::Value::String(replacement.to_owned()));
     let quoted = serde_json::to_string(replacement).ok()?;
     for (offset, _) in source.match_indices("formula") {
         let tail = source[offset + "formula".len()..].trim_start_matches(['\'', '"', ' ']);
@@ -423,12 +465,23 @@ pub fn replace_version_formula(
         let edit = |end: usize, scalar: &str| {
             let candidate = format!("{prefix} {scalar}{}", &value[end..]);
             let parsed: serde_yaml::Value = serde_yaml::from_str(&candidate).ok()?;
-            (parsed == expected).then_some(candidate)
+            // The formula language has `#` comments and `"""` blocks too.
+            let comment = [&value[..end], old.as_str().unwrap_or_default()]
+                .iter()
+                .any(|text| text.contains('#') || text.contains("\"\"\""));
+            (parsed == expected).then_some((candidate, comment))
         };
 
         let mut lines = value.lines();
         let first = lines.next().unwrap_or_default();
-        let mut end = first.len();
+        // Stop before a comment that follows the whole formula, to keep it.
+        let before_comment = first
+            .match_indices('#')
+            .map(|(i, _)| &first[..i])
+            .find(|text| {
+                serde_yaml::from_str::<serde_yaml::Value>(text).is_ok_and(|scalar| scalar == old)
+            });
+        let mut end = before_comment.map_or(first.len(), |text| text.trim_end().len());
         let header = first.split('#').next()?.trim_end();
         if header.ends_with(['|', '>', '-', '+']) {
             let before = source[..offset].rsplit('\n').next()?;
@@ -449,7 +502,8 @@ pub fn replace_version_formula(
             return Some(result);
         }
         // A comma in exactly_one requires quoting in a flow mapping.
-        for (i, _) in first.match_indices([',', '}', '#']) {
+        let line = first.get(..end).unwrap_or(first);
+        for (i, _) in line.match_indices([',', '}']) {
             if let Some(result) = edit(first[..i].trim_end().len(), &quoted) {
                 return Some(result);
             }

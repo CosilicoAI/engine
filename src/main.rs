@@ -1329,8 +1329,9 @@ fn collect_yaml_files(
         files.push(root.to_path_buf());
         return Ok(());
     }
-    for entry in std::fs::read_dir(root)? {
-        let path = entry?.path();
+    let named = |error: io::Error| format!("{}: {error}", root.display());
+    for entry in std::fs::read_dir(root).map_err(named)? {
+        let path = entry.map_err(named)?.path();
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -1461,8 +1462,9 @@ fn run_migrate_artifact(args: Vec<String>) -> Result<(), Box<dyn std::error::Err
 /// hand-expanded exactly-one sites to `exactly_one(...)`, gating every
 /// rewrite on engine-executed behavioral equivalence over all 2^n base
 /// assignments plus a rescan proving the pattern is gone. Dry-run by
-/// default; `--write` saves. Sites with non-fact bases are reported for
-/// hands and left untouched.
+/// default; `--write` saves, once every file has been read and planned.
+/// Sites with non-fact bases, and formulas whose text can't be edited
+/// safely, are reported for hands and left untouched.
 fn run_migrate_apply(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut json = false;
     let mut write = false;
@@ -1488,17 +1490,20 @@ fn run_migrate_apply(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>
         collect_yaml_files(root, &mut files)?;
     }
     files.sort();
+    // A folder and a file inside it can both be named.
+    files.dedup();
 
     let mut reports: Vec<serde_json::Value> = Vec::new();
-    let mut rewritten_files = 0usize;
+    let mut rewritten: Vec<(&PathBuf, String)> = Vec::new();
     let mut gated_ok = 0usize;
     let mut manual_total = 0usize;
     for file in &files {
-        let original = std::fs::read_to_string(file)?;
+        let shown = file.display().to_string();
+        let original =
+            std::fs::read_to_string(file).map_err(|error| format!("{shown}: {error}"))?;
         if !original.contains("format: rulespec/v1") {
             continue;
         }
-        let shown = file.display().to_string();
         let mut source = original.clone();
         let mut pending = match plan_rewrites(&source) {
             Ok(result) => result,
@@ -1510,21 +1515,46 @@ fn run_migrate_apply(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>
             }
         };
         loop {
-            let (plans, manual) = pending;
-            for site in &manual {
-                manual_total += 1;
-                reports.push(serde_json::json!({
-                    "file": shown, "rule": site.rule, "site": site.site,
-                    "manual": site.reason, "idiom": site.idiom,
-                }));
+            let (plans, mut manual) = pending;
+            // Take the first plan whose text can be edited. A later pass tries
+            // the others again: an anchor is free once its aliases are gone.
+            let mut rewrite = None;
+            for plan in &plans {
+                let version_index: usize = plan
+                    .site
+                    .trim_start_matches("versions[")
+                    .trim_end_matches("].expr")
+                    .parse()
+                    .map_err(|_| format!("{shown}: unparseable site `{}`", plan.site))?;
+                match axiom_rules_engine::migrate::edit_version_formula(
+                    &source,
+                    &plan.rule,
+                    version_index,
+                    &plan.replacement,
+                ) {
+                    Ok(next) => {
+                        rewrite = Some((plan, version_index, next));
+                        break;
+                    }
+                    Err(reason) => manual.push(ManualSite {
+                        rule: plan.rule.clone(),
+                        site: plan.site.clone(),
+                        arity: plan.arity,
+                        idiom: plan.idiom,
+                        reason: reason.to_string(),
+                    }),
+                }
             }
-            let Some(plan) = plans.first() else { break };
-            let version_index: usize = plan
-                .site
-                .trim_start_matches("versions[")
-                .trim_end_matches("].expr")
-                .parse()
-                .map_err(|_| format!("unparseable site `{}`", plan.site))?;
+            let Some((plan, version_index, next)) = rewrite else {
+                manual_total += manual.len();
+                reports.extend(manual.iter().map(|site| {
+                    serde_json::json!({
+                        "file": shown, "rule": site.rule, "site": site.site,
+                        "manual": site.reason, "idiom": site.idiom,
+                    })
+                }));
+                break;
+            };
             let old_formula = axiom_rules_engine::migrate::extract_version_formula(
                 &source,
                 &plan.rule,
@@ -1551,23 +1581,36 @@ fn run_migrate_apply(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>
                 "replacement": plan.replacement,
                 "gate": {"assignments": gate.assignments, "outcomes_match": true, "rescan_clean": true},
             }));
-            let next = axiom_rules_engine::migrate::replace_version_formula(
-                &source,
-                &plan.rule,
-                version_index,
-                &plan.replacement,
-            )
-            .ok_or_else(|| format!("{shown}: text surgery failed for `{}`", plan.rule))?;
             pending = check_rewrite(&source, &next, plans.len())
                 .map_err(|error| format!("{shown}: {} ({}): {error}", plan.rule, plan.idiom))?;
             source = next;
         }
         if source != original {
-            rewritten_files += 1;
             if write {
-                write_migration(file, |out| out.write_all(source.as_bytes()))
-                    .map_err(|error| format!("{shown}: {error}"))?;
+                // The rename in `write_migration` would replace a read-only file.
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(file)
+                    .map_err(|error| format!("{shown}: cannot write: {error}"))?;
             }
+            rewritten.push((file, source));
+        }
+    }
+    let rewritten_files = rewritten.len();
+
+    if write {
+        let mut saved: Vec<String> = Vec::new();
+        for (file, source) in &rewritten {
+            let shown = file.display().to_string();
+            write_migration(file, |out| out.write_all(source.as_bytes())).map_err(|error| {
+                let saved = if saved.is_empty() {
+                    "none".to_string()
+                } else {
+                    saved.join(", ")
+                };
+                format!("{shown}: {error}\nfiles already saved: {saved}")
+            })?;
+            saved.push(shown);
         }
     }
 
