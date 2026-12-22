@@ -530,6 +530,7 @@ fn dense_raw_value(column: &DenseColumn, row: usize) -> ScalarValueSpec {
         DenseColumn::Decimal(values) => ScalarValueSpec::Decimal {
             value: values[row].to_string(),
         },
+        DenseColumn::Exact(_) => panic!("execution returns fractions as decimals"),
         DenseColumn::Date(values) => ScalarValueSpec::Date { value: values[row] },
         DenseColumn::Bool(values) => ScalarValueSpec::Bool { value: values[row] },
         DenseColumn::Text(values) => ScalarValueSpec::Text {
