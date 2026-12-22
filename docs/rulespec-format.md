@@ -303,6 +303,11 @@ end of the line. Date literals are not part of the expression grammar —
 dates come from inputs, parameters, the reserved `period_start` /
 `period_end` identifiers, or the version envelope.
 
+A quotient keeps its exact value, through further arithmetic and through the
+rules that read it: `200 >= (2 / 3) * 300` holds, and still does when `2 / 3`
+is a rule of its own. See
+[exact fractions](execution-semantics.md#exact-fractions).
+
 ```yaml
 format: rulespec/v1
 rules:

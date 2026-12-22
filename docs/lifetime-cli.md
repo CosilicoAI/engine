@@ -3,7 +3,7 @@
 `axiom-rules-engine run-lifetime --artifact compiled.json` reads one JSON request
 from standard input and runs the compiled artifact through
 [`DenseCompiledProgram::execute_lifetime`](../src/dense.rs), using Decimal
-arithmetic. The command and [Rust API](../src/lifetime_api.rs) share validation.
+arithmetic with [exact fractions](execution-semantics.md#exact-fractions). The command and [Rust API](../src/lifetime_api.rs) share validation.
 The existing `run-compiled` command keeps its scalar request format.
 
 Both lifetime wire versions compile only the requested outputs and the rules

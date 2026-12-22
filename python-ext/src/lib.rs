@@ -441,6 +441,11 @@ fn execution_to_pydict(
                         .collect::<PyResult<Vec<f64>>>()?;
                     output_dict.set_item(name, PyArray1::from_vec(py, materialised))?;
                 }
+                DenseColumn::Exact(_) => {
+                    return Err(PyRuntimeError::new_err(
+                        "Decimal execution returned an unwritten fraction column",
+                    ));
+                }
                 DenseColumn::Float(values) => {
                     output_dict.set_item(name, PyArray1::from_vec(py, values))?;
                 }

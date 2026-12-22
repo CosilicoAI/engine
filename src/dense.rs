@@ -1,5 +1,5 @@
 // rust_decimal and chrono operators panic on overflow. Evaluator arithmetic
-// uses the checked helpers in engine.rs instead (see clippy.toml).
+// uses the checked operations of number.rs instead (see clippy.toml).
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -14,8 +14,7 @@ use thiserror::Error;
 
 use crate::compile::CompiledProgramArtifact;
 use crate::engine::{
-    ArithmeticError, EvalError, checked_add, checked_div, checked_mul, checked_sub,
-    decimal_tie_prefers, extreme_value_type_error, relation_member_outside_derived_relation,
+    ArithmeticError, EvalError, extreme_value_type_error, relation_member_outside_derived_relation,
 };
 use crate::lazy::{
     Quoted, QuotedError, QuotedValue, RowError, RowErrors, RowMask, copied_rows, filled_rows,
@@ -26,6 +25,8 @@ use crate::model::{
     JudgmentOutcome, OverPeriodsKind, Period, Program, RelatedValueRef, Rounding, RoundingMode,
     SCALAR_ENTITY, ScalarExpr, ScalarValue, Term,
 };
+pub use crate::number::ExactColumn;
+use crate::number::{Fraction, Number, RelatedSum};
 
 #[cfg(test)]
 #[path = "dense_relation_chain_tests.rs"]
@@ -36,6 +37,10 @@ pub enum DenseColumn {
     Bool(Vec<bool>),
     Integer(Vec<i64>),
     Decimal(Vec<Decimal>),
+    /// Numbers inside a `Decimal` execution, at least one of them a fraction
+    /// such as `2 / 3`. Execution returns [`ExactColumn::into_decimals`] in a
+    /// `Decimal` column instead, and nothing outside the engine can build one.
+    Exact(ExactColumn),
     /// f64 column for the fast (`execute_f64`) execution mode. Decimal mode
     /// also accepts these as inputs, converting losslessly where possible.
     Float(Vec<f64>),
@@ -53,6 +58,7 @@ impl DenseColumn {
             Self::Bool(values) => values.len(),
             Self::Integer(values) => values.len(),
             Self::Decimal(values) => values.len(),
+            Self::Exact(values) => values.len(),
             Self::Float(values) => values.len(),
             Self::Text(values) => values.len(),
             Self::Date(values) => values.len(),
@@ -65,6 +71,7 @@ impl DenseColumn {
             (Self::Integer(values), DType::Integer) => ScalarValue::Integer(values[index]),
             (Self::Integer(values), _) => ScalarValue::Decimal(Decimal::from(values[index])),
             (Self::Decimal(values), _) => ScalarValue::Decimal(values[index]),
+            (Self::Exact(values), _) => ScalarValue::Decimal(values.get(index).written()),
             (Self::Float(values), _) => {
                 ScalarValue::Decimal(Decimal::from_f64(values[index]).unwrap_or_default())
             }
@@ -72,146 +79,289 @@ impl DenseColumn {
             (Self::Date(values), _) => ScalarValue::Date(values[index]),
         }
     }
+
+    /// The column execution returns: each fraction as its written decimal.
+    fn written(self) -> Self {
+        match self {
+            Self::Exact(values) => Self::Decimal(values.into_decimals()),
+            other => other,
+        }
+    }
 }
 
 /// Numeric type the dense executor evaluates arithmetic in. `Decimal` is the
 /// canonical mode (exact, matches the sparse engine); `f64` trades exactness
 /// for roughly an order of magnitude in throughput for bulk microsimulation.
-trait DenseNum: Copy + PartialOrd {
+trait DenseNum: Clone + PartialOrd {
+    /// One value of this mode per row.
+    type Rows: NumberRows<Self>;
     const ZERO: Self;
 
     /// Arithmetic. The trait deliberately has no `std::ops` bounds, so generic
-    /// code cannot reach rust_decimal's panicking operators. `Decimal` reports
+    /// code cannot reach rust_decimal's panicking operators. `Number` reports
     /// a result outside its range as `ArithmeticOverflow` and a zero divisor as
     /// `DivisionByZero`, the same errors as the explain and bulk paths; `f64`
     /// follows IEEE 754 except that a zero divisor is `DivisionByZero` here too.
-    fn try_add(self, other: Self) -> Result<Self, ArithmeticError>;
-    fn try_sub(self, other: Self) -> Result<Self, ArithmeticError>;
-    fn try_mul(self, other: Self) -> Result<Self, ArithmeticError>;
-    fn try_div(self, other: Self) -> Result<Self, ArithmeticError>;
+    fn try_add(&self, other: &Self) -> Result<Self, ArithmeticError>;
+    fn try_sub(&self, other: &Self) -> Result<Self, ArithmeticError>;
+    fn try_mul(&self, other: &Self) -> Result<Self, ArithmeticError>;
+    fn try_div(&self, other: &Self) -> Result<Self, ArithmeticError>;
+    fn is_zero(&self) -> bool;
     fn from_decimal(value: &Decimal) -> Self;
     fn from_integer(value: i64) -> Self;
     /// An `f64` column value in this mode, or `None` when it has no value here
     /// (a non-finite or out-of-range float in `Decimal` mode).
     fn from_float(value: f64) -> Option<Self>;
-    fn ceil(self) -> Self;
-    fn floor(self) -> Self;
-    /// Round to a currency scale under a declared mode. `Decimal` rounds
-    /// exactly (identical to the sparse and bulk paths); `f64` is best-effort,
-    /// consistent with this mode being for throughput, not exact legal
-    /// determinations.
-    fn round_to(self, rounding: Rounding) -> Self;
+    fn ceil(&self) -> Self;
+    fn floor(&self) -> Self;
+    /// Round to a currency scale under a declared mode. `Number` rounds
+    /// exactly (identical to the sparse and bulk paths), or reports an
+    /// `ArithmeticOverflow` when a `Decimal` cannot hold the declared places;
+    /// `f64` is best-effort, consistent with this mode being for throughput,
+    /// not exact legal determinations.
+    fn round_to(&self, rounding: Rounding) -> Result<Self, ArithmeticError>;
     /// Truncate toward zero to an exact `i64`, or `None` when the value is
     /// non-finite or lies beyond the `i64` range. Used to read the `n` of
     /// `sum_top_n_over_periods`: `None` (and any out-of-range integer) is a hard
     /// error under the strict n contract, never a silent saturation.
-    fn try_to_i64_trunc(self) -> Option<i64>;
+    fn try_to_i64_trunc(&self) -> Option<i64>;
+    /// Whether `self` replaces `best` in `max` / `min` over operands or
+    /// periods. Between equal values the first stays, except as
+    /// [`Number::rank`] tells two equal numbers apart.
+    fn exceeds(&self, best: &Self) -> bool;
+    fn undercuts(&self, best: &Self) -> bool;
     /// A total order for ranking period values (`sum_top_n_over_periods`).
     /// `f64` ranks NaN above every number, so a NaN value is always selected
     /// and poisons the sum, as it does `sum_over_periods`; ordering it with
     /// `partial_cmp` made the sort's comparator inconsistent, which lets
     /// `sort_by` panic.
     fn rank_cmp(&self, other: &Self) -> std::cmp::Ordering;
-    /// Whether `self` replaces an equal `other` as a `min`/`max` over related
-    /// entities, so the result does not depend on member order: explain's
-    /// rule for decimals (larger scale, then non-negative zero), and
+    /// Whether `self` replaces `best` as a `min`/`max` over related entities.
+    /// The result does not depend on member order: between equal values,
+    /// explain's rule for decimals (larger scale, then non-negative zero), and
     /// non-negative zero for `f64`.
-    fn tie_prefers(&self, other: &Self) -> bool;
+    fn replaces(&self, best: &Self, extreme: Extreme) -> bool;
     /// Wrap evaluated values in the column variant for this mode.
-    fn into_column(values: Vec<Self>) -> DenseColumn;
+    fn into_column(values: Self::Rows) -> DenseColumn;
 }
 
-impl DenseNum for Decimal {
-    const ZERO: Self = Decimal::ZERO;
+/// One value of a numeric mode per row. Buffers are reserved fallibly.
+trait NumberRows<N>: Sized {
+    /// `rows` copies of `value`.
+    fn filled(rows: usize, value: &N) -> Result<Self, EvalError>;
+    fn from_integers(values: &[i64]) -> Result<Self, EvalError>;
+    fn from_decimals(values: &[Decimal]) -> Result<Self, EvalError>;
+    fn from_exact(values: &ExactColumn) -> Result<Self, EvalError>;
+    fn get(&self, row: usize) -> N;
+    fn set(&mut self, row: usize, value: N) -> Result<(), EvalError>;
+    /// Move `source`'s values on `rows` into this column.
+    fn assign(&mut self, source: Self, rows: &RowMask) -> Result<(), EvalError>;
+    /// The column's exact numbers, when it may hold a fraction. A sum over
+    /// related entities then goes by [`RelatedSum`]. `f64` holds none.
+    fn with_fractions(&self) -> Option<&ExactColumn>;
+}
 
-    #[inline]
-    fn try_add(self, other: Self) -> Result<Self, ArithmeticError> {
-        checked_add(self, other)
+impl NumberRows<f64> for Vec<f64> {
+    fn filled(rows: usize, value: &f64) -> Result<Self, EvalError> {
+        filled_rows(rows, *value)
+    }
+
+    fn from_integers(values: &[i64]) -> Result<Self, EvalError> {
+        let mut numbers = row_buffer(values.len())?;
+        numbers.extend(values.iter().map(|value| f64::from_integer(*value)));
+        Ok(numbers)
+    }
+
+    fn from_decimals(values: &[Decimal]) -> Result<Self, EvalError> {
+        let mut numbers = row_buffer(values.len())?;
+        numbers.extend(values.iter().map(f64::from_decimal));
+        Ok(numbers)
+    }
+
+    fn from_exact(values: &ExactColumn) -> Result<Self, EvalError> {
+        Self::from_decimals(&values.copied()?.into_decimals())
     }
 
     #[inline]
-    fn try_sub(self, other: Self) -> Result<Self, ArithmeticError> {
-        checked_sub(self, other)
+    fn get(&self, row: usize) -> f64 {
+        self[row]
     }
 
     #[inline]
-    fn try_mul(self, other: Self) -> Result<Self, ArithmeticError> {
-        checked_mul(self, other)
+    fn set(&mut self, row: usize, value: f64) -> Result<(), EvalError> {
+        self[row] = value;
+        Ok(())
+    }
+
+    fn assign(&mut self, source: Self, rows: &RowMask) -> Result<(), EvalError> {
+        assign_rows(self, source, rows);
+        Ok(())
+    }
+
+    fn with_fractions(&self) -> Option<&ExactColumn> {
+        None
+    }
+}
+
+impl NumberRows<Number> for ExactColumn {
+    fn filled(rows: usize, value: &Number) -> Result<Self, EvalError> {
+        if let Number::Decimal(value) = value {
+            return ExactColumn::filled(rows, *value);
+        }
+        let mut filled = ExactColumn::filled(rows, Decimal::ZERO)?;
+        for row in 0..rows {
+            filled.set(row, value.clone())?;
+        }
+        Ok(filled)
+    }
+
+    fn from_integers(values: &[i64]) -> Result<Self, EvalError> {
+        let mut numbers = row_buffer(values.len())?;
+        numbers.extend(values.iter().map(|value| Decimal::from(*value)));
+        Ok(ExactColumn::from_decimals(numbers))
+    }
+
+    fn from_decimals(values: &[Decimal]) -> Result<Self, EvalError> {
+        Ok(ExactColumn::from_decimals(copied_rows(values)?))
+    }
+
+    fn from_exact(values: &ExactColumn) -> Result<Self, EvalError> {
+        values.copied()
     }
 
     #[inline]
-    fn try_div(self, other: Self) -> Result<Self, ArithmeticError> {
-        checked_div(self, other)
+    fn get(&self, row: usize) -> Number {
+        ExactColumn::get(self, row)
+    }
+
+    #[inline]
+    fn set(&mut self, row: usize, value: Number) -> Result<(), EvalError> {
+        ExactColumn::set(self, row, value)
+    }
+
+    fn assign(&mut self, source: Self, rows: &RowMask) -> Result<(), EvalError> {
+        ExactColumn::assign(self, source, rows)
+    }
+
+    fn with_fractions(&self) -> Option<&ExactColumn> {
+        self.has_fractions().then_some(self)
+    }
+}
+
+/// `Decimal` execution: decimals and exact fractions, the numbers of the
+/// explain and bulk paths.
+impl DenseNum for Number {
+    type Rows = ExactColumn;
+    const ZERO: Self = Number::ZERO;
+
+    #[inline]
+    fn try_add(&self, other: &Self) -> Result<Self, ArithmeticError> {
+        self.checked_add(other)
+    }
+
+    #[inline]
+    fn try_sub(&self, other: &Self) -> Result<Self, ArithmeticError> {
+        self.checked_sub(other)
+    }
+
+    #[inline]
+    fn try_mul(&self, other: &Self) -> Result<Self, ArithmeticError> {
+        self.checked_mul(other)
+    }
+
+    #[inline]
+    fn try_div(&self, other: &Self) -> Result<Self, ArithmeticError> {
+        self.checked_div(other)
+    }
+
+    fn is_zero(&self) -> bool {
+        Number::is_zero(self)
     }
 
     fn from_decimal(value: &Decimal) -> Self {
-        *value
+        Number::Decimal(*value)
     }
 
     fn from_integer(value: i64) -> Self {
-        Decimal::from(value)
+        Number::Decimal(Decimal::from(value))
     }
 
     fn from_float(value: f64) -> Option<Self> {
-        Decimal::from_f64(value)
+        Decimal::from_f64(value).map(Number::Decimal)
     }
 
-    fn ceil(self) -> Self {
-        Decimal::ceil(&self)
+    fn ceil(&self) -> Self {
+        Number::ceil(self)
     }
 
-    fn floor(self) -> Self {
-        Decimal::floor(&self)
+    fn floor(&self) -> Self {
+        Number::floor(self)
     }
 
-    fn round_to(self, rounding: Rounding) -> Self {
-        rounding.apply(self)
+    fn round_to(&self, rounding: Rounding) -> Result<Self, ArithmeticError> {
+        self.rounded(rounding).map(Number::Decimal)
+    }
+
+    fn exceeds(&self, best: &Self) -> bool {
+        self.rank(best).is_gt()
+    }
+
+    fn undercuts(&self, best: &Self) -> bool {
+        self.rank(best).is_lt()
     }
 
     fn rank_cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.cmp(other)
+        self.rank(other)
     }
 
-    fn tie_prefers(&self, other: &Self) -> bool {
-        decimal_tie_prefers(self, other)
+    fn replaces(&self, best: &Self, extreme: Extreme) -> bool {
+        Number::replaces(self, best, extreme)
     }
 
-    fn try_to_i64_trunc(self) -> Option<i64> {
-        // Truncate toward zero; `to_i64` returns None when the truncated value
-        // is beyond the i64 range, which the strict n contract treats as a hard
-        // error (never a saturation to i64::MAX).
-        self.trunc().to_i64()
+    fn try_to_i64_trunc(&self) -> Option<i64> {
+        // Truncate toward zero; `truncated` returns None when the truncated
+        // value is beyond the i64 range, which the strict n contract treats as
+        // a hard error (never a saturation to i64::MAX).
+        self.truncated()
     }
 
-    fn into_column(values: Vec<Self>) -> DenseColumn {
-        DenseColumn::Decimal(values)
+    fn into_column(values: ExactColumn) -> DenseColumn {
+        match values.plain() {
+            Ok(decimals) => DenseColumn::Decimal(decimals),
+            Err(exact) => DenseColumn::Exact(exact),
+        }
     }
 }
 
 impl DenseNum for f64 {
+    type Rows = Vec<f64>;
     const ZERO: Self = 0.0;
 
     #[inline]
-    fn try_add(self, other: Self) -> Result<Self, ArithmeticError> {
+    fn try_add(&self, other: &Self) -> Result<Self, ArithmeticError> {
         Ok(self + other)
     }
 
     #[inline]
-    fn try_sub(self, other: Self) -> Result<Self, ArithmeticError> {
+    fn try_sub(&self, other: &Self) -> Result<Self, ArithmeticError> {
         Ok(self - other)
     }
 
     #[inline]
-    fn try_mul(self, other: Self) -> Result<Self, ArithmeticError> {
+    fn try_mul(&self, other: &Self) -> Result<Self, ArithmeticError> {
         Ok(self * other)
     }
 
     #[inline]
-    fn try_div(self, other: Self) -> Result<Self, ArithmeticError> {
-        if other == 0.0 {
+    fn try_div(&self, other: &Self) -> Result<Self, ArithmeticError> {
+        if *other == 0.0 {
             return Err(ArithmeticError::DivisionByZero);
         }
         Ok(self / other)
+    }
+
+    fn is_zero(&self) -> bool {
+        *self == 0.0
     }
 
     fn from_decimal(value: &Decimal) -> Self {
@@ -226,15 +376,15 @@ impl DenseNum for f64 {
         Some(value)
     }
 
-    fn ceil(self) -> Self {
-        f64::ceil(self)
+    fn ceil(&self) -> Self {
+        f64::ceil(*self)
     }
 
-    fn floor(self) -> Self {
-        f64::floor(self)
+    fn floor(&self) -> Self {
+        f64::floor(*self)
     }
 
-    fn round_to(self, rounding: Rounding) -> Self {
+    fn round_to(&self, rounding: Rounding) -> Result<Self, ArithmeticError> {
         // Best-effort f64 rounding at the currency scale. f64 cannot represent
         // most decimal fractions exactly, so this is intentionally not the
         // exact Decimal path; the f64 mode is documented as throughput-oriented,
@@ -249,7 +399,15 @@ impl DenseNum for f64 {
             RoundingMode::Floor => scaled.floor(),
             RoundingMode::Ceil => scaled.ceil(),
         };
-        rounded / scale
+        Ok(rounded / scale)
+    }
+
+    fn exceeds(&self, best: &Self) -> bool {
+        self > best
+    }
+
+    fn undercuts(&self, best: &Self) -> bool {
+        self < best
     }
 
     fn rank_cmp(&self, other: &Self) -> std::cmp::Ordering {
@@ -261,11 +419,12 @@ impl DenseNum for f64 {
         }
     }
 
-    fn tie_prefers(&self, other: &Self) -> bool {
-        !self.is_sign_negative() && other.is_sign_negative()
+    fn replaces(&self, best: &Self, extreme: Extreme) -> bool {
+        extreme.improves(self, best)
+            || (self == best && !self.is_sign_negative() && best.is_sign_negative())
     }
 
-    fn try_to_i64_trunc(self) -> Option<i64> {
+    fn try_to_i64_trunc(&self) -> Option<i64> {
         // Reject non-finite and out-of-range values instead of saturating: the
         // strict n contract errors on a garbage n rather than silently reading
         // it as 0 (NaN) or a clamped extreme. Comparing against
@@ -274,7 +433,7 @@ impl DenseNum for f64 {
         f64_as_index(self.trunc())
     }
 
-    fn into_column(values: Vec<Self>) -> DenseColumn {
+    fn into_column(values: Vec<f64>) -> DenseColumn {
         DenseColumn::Float(values)
     }
 }
@@ -283,7 +442,7 @@ impl DenseNum for f64 {
 /// Currency formulas evaluate to numeric columns (`Integer`/`Decimal`/`Float`),
 /// which are read as `N`, rounded elementwise, and rebuilt in `N`'s column
 /// variant; non-numeric columns are impossible for a currency rule and pass
-/// through unchanged.
+/// through unchanged. A row whose value cannot be rounded fails in `errors`.
 fn round_dense_column<N: DenseNum>(
     column: DenseColumn,
     rounding: Rounding,
@@ -295,7 +454,10 @@ fn round_dense_column<N: DenseNum>(
         numeric => {
             let mut values = numeric_values::<N>(&numeric, live, errors)?;
             for row in live.without(errors)?.rows() {
-                values[row] = values[row].round_to(rounding);
+                match values.get(row).round_to(rounding) {
+                    Ok(rounded) => values.set(row, rounded)?,
+                    Err(error) => errors.record(row, error.into()),
+                }
             }
             N::into_column(values)
         }
@@ -379,7 +541,8 @@ const WIDEST_DENSE_ELEMENT: usize = {
         size_of::<JudgmentOutcome>(),
         size_of::<ScalarValue>(),
         // `min`/`max` over a relation keep each root's best value so far.
-        size_of::<Option<Decimal>>(),
+        size_of::<Option<Number>>(),
+        size_of::<Option<Fraction>>(),
         size_of::<Option<f64>>(),
         size_of::<Option<NaiveDate>>(),
     ];
@@ -606,6 +769,8 @@ impl From<&ScalarValue> for DenseLiteral {
             ScalarValue::Bool(value) => Self::Bool(*value),
             ScalarValue::Integer(value) => Self::Integer(*value),
             ScalarValue::Decimal(value) => Self::Decimal(*value),
+            // A literal is a decimal: only an evaluation makes a fraction.
+            ScalarValue::Fraction(value) => Self::Decimal(value.written()),
             ScalarValue::Text(value) => Self::Text(Arc::from(value.as_str())),
             ScalarValue::Date(value) => Self::Date(*value),
         }
@@ -1203,7 +1368,7 @@ impl CalculationLifetimePlan {
         // commencement at the bound legal date only for this private plan.
         Ok(self
             .compiled
-            .execute_lifetime_with::<Decimal>(periods, batches, outputs)?)
+            .execute_lifetime_with::<Number>(periods, batches, outputs)?)
     }
 }
 
@@ -1522,7 +1687,7 @@ impl DenseCompiledProgram {
         batch: DenseBatchSpec,
         outputs: &[String],
     ) -> Result<DenseExecutionResult, EvalError> {
-        self.execute_with::<Decimal>(period, batch, outputs)
+        self.execute_with::<Number>(period, batch, outputs)
     }
 
     /// Execute in `f64` arithmetic. Numeric outputs come back as
@@ -1564,7 +1729,7 @@ impl DenseCompiledProgram {
                         |executor| executor.evaluate_scalar(derived_index, &all),
                         |index| self.derived[index].name.clone(),
                     )?;
-                    (DenseOutputValue::Scalar(column), errors)
+                    (DenseOutputValue::Scalar(column.written()), errors)
                 }
                 CompiledSemantics::Judgment(_) => {
                     let (values, errors) = drive(
@@ -1615,7 +1780,7 @@ impl DenseCompiledProgram {
         batches: Vec<DenseBatchSpec>,
         outputs: &[String],
     ) -> Result<DenseExecutionResult, EvalError> {
-        self.execute_lifetime_with::<Decimal>(periods, batches, outputs)
+        self.execute_lifetime_with::<Number>(periods, batches, outputs)
     }
 
     /// Execute over an entity's lifetime in `f64` arithmetic (throughput mode).
@@ -1744,7 +1909,7 @@ impl DenseCompiledProgram {
                         |executor| executor.evaluate_scalar(derived_index, &all),
                         |index| self.derived[index].name.clone(),
                     )?;
-                    (DenseOutputValue::Scalar(column), errors)
+                    (DenseOutputValue::Scalar(column.written()), errors)
                 }
                 CompiledSemantics::Judgment(_) => {
                     let (values, errors) = drive(
@@ -4396,6 +4561,7 @@ fn merge_dense_rows<N: DenseNum>(
             assign_rows(&mut target, source, added_rows);
             DenseColumn::Float(target)
         }
+        // A column with a fraction and one without combine as numbers here.
         (existing, added) => {
             return select_dense::<N>(existing_rows, existing, added_rows, added, errors);
         }
@@ -4481,7 +4647,7 @@ fn fail_numeric<N: DenseNum>(
     error: EvalError,
 ) -> Result<DenseEval, EvalError> {
     Ok(fail_all(
-        N::into_column(filled_rows(len, N::ZERO)?),
+        N::into_column(N::Rows::filled(len, &N::ZERO)?),
         mask,
         error,
     ))
@@ -4567,7 +4733,7 @@ fn numeric_operand<N: DenseNum, E, A: ColumnAxis<N, E>>(
     expr: &E,
     mask: &RowMask,
     errors: &mut RowErrors,
-) -> Flow<(Vec<N>, RowMask)> {
+) -> Flow<(N::Rows, RowMask)> {
     let (column, operand_errors) = axis.eval_column(expr, mask)?;
     let mut live = mask.without(&operand_errors)?;
     errors.absorb(operand_errors);
@@ -4633,13 +4799,13 @@ fn eval_add<N: DenseNum, E, A: ColumnAxis<N, E>>(
 ) -> Flow<DenseEval> {
     let mut errors = RowErrors::new();
     let mut live = mask.clone();
-    let mut total = filled_rows(axis.axis_len(), N::ZERO)?;
+    let mut total = N::Rows::filled(axis.axis_len(), &N::ZERO)?;
     for item in items {
         let (values, next) = numeric_operand::<N, E, A>(axis, item, &live, &mut errors)?;
         let mut overflow = RowErrors::new();
         for row in next.rows() {
-            match total[row].try_add(values[row]) {
-                Ok(sum) => total[row] = sum,
+            match total.get(row).try_add(&values.get(row)) {
+                Ok(sum) => total.set(row, sum)?,
                 Err(error) => overflow.record(row, error.into()),
             }
         }
@@ -4654,15 +4820,15 @@ fn eval_binary<N: DenseNum, E, A: ColumnAxis<N, E>>(
     left: &E,
     right: &E,
     mask: &RowMask,
-    operation: impl Fn(N, N) -> Result<N, ArithmeticError>,
+    operation: impl Fn(&N, &N) -> Result<N, ArithmeticError>,
 ) -> Flow<DenseEval> {
     let mut errors = RowErrors::new();
     let (left, live) = numeric_operand::<N, E, A>(axis, left, mask, &mut errors)?;
     let (right, live) = numeric_operand::<N, E, A>(axis, right, &live, &mut errors)?;
-    let mut values = filled_rows(axis.axis_len(), N::ZERO)?;
+    let mut values = N::Rows::filled(axis.axis_len(), &N::ZERO)?;
     for row in live.rows() {
-        match operation(left[row], right[row]) {
-            Ok(value) => values[row] = value,
+        match operation(&left.get(row), &right.get(row)) {
+            Ok(value) => values.set(row, value)?,
             Err(error) => errors.record(row, error.into()),
         }
     }
@@ -4686,7 +4852,7 @@ fn eval_div<N: DenseNum, E, A: ColumnAxis<N, E>>(
         let (divisors, live) = numeric_operand::<N, E, A>(axis, right, mask, &mut errors)?;
         let mut zero = RowErrors::new();
         for row in live.rows() {
-            if divisors[row] == N::ZERO {
+            if divisors.get(row).is_zero() {
                 zero.record(row, EvalError::DivisionByZero);
             }
         }
@@ -4699,10 +4865,10 @@ fn eval_div<N: DenseNum, E, A: ColumnAxis<N, E>>(
         let (divisors, live) = numeric_operand::<N, E, A>(axis, right, &live, &mut errors)?;
         (dividends, divisors, live)
     };
-    let mut quotients = filled_rows(axis.axis_len(), N::ZERO)?;
+    let mut quotients = N::Rows::filled(axis.axis_len(), &N::ZERO)?;
     for row in live.rows() {
-        match dividends[row].try_div(divisors[row]) {
-            Ok(quotient) => quotients[row] = quotient,
+        match dividends.get(row).try_div(&divisors.get(row)) {
+            Ok(quotient) => quotients.set(row, quotient)?,
             Err(error) => errors.record(row, error.into()),
         }
     }
@@ -4714,7 +4880,7 @@ fn eval_extremum<N: DenseNum, E, A: ColumnAxis<N, E>>(
     items: &[E],
     mask: &RowMask,
     function: &str,
-    replaces: impl Fn(N, N) -> bool,
+    replaces: impl Fn(&N, &N) -> bool,
 ) -> Flow<DenseEval> {
     let Some((first, rest)) = items.split_first() else {
         return Ok(fail_numeric::<N>(
@@ -4729,12 +4895,37 @@ fn eval_extremum<N: DenseNum, E, A: ColumnAxis<N, E>>(
         let (candidates, next) = numeric_operand::<N, E, A>(axis, item, &live, &mut errors)?;
         live = next;
         for row in live.rows() {
-            if replaces(candidates[row], best[row]) {
-                best[row] = candidates[row];
+            let candidate = candidates.get(row);
+            if replaces(&candidate, &best.get(row)) {
+                best.set(row, candidate)?;
             }
         }
     }
     Ok((N::into_column(best), errors))
+}
+
+/// One root's sum over its related rows `members`: those in `live`, by
+/// explain's accumulator. A member in `failures` ends the walk with its error,
+/// or with the overflow of the decimals before it.
+fn exact_related_total(
+    amounts: &ExactColumn,
+    members: std::ops::Range<usize>,
+    live: &RowMask,
+    failures: &RowErrors,
+) -> Result<Number, RowError> {
+    let mut sum = RelatedSum::new();
+    for related in members {
+        if let Some(error) = failures.get(related) {
+            return Err(match sum.overflow() {
+                Some(earlier) => RowError::Ready(earlier.into()),
+                None => error.clone(),
+            });
+        }
+        if live.contains(related) {
+            sum.add(amounts.get(related));
+        }
+    }
+    sum.total().map_err(|error| RowError::Ready(error.into()))
 }
 
 fn eval_round<N: DenseNum, E, A: ColumnAxis<N, E>>(
@@ -4753,13 +4944,13 @@ fn eval_unary<N: DenseNum, E, A: ColumnAxis<N, E>>(
     axis: &mut A,
     value: &E,
     mask: &RowMask,
-    operation: impl Fn(N) -> N,
+    operation: impl Fn(&N) -> N,
 ) -> Flow<DenseEval> {
     let mut errors = RowErrors::new();
     let (values, live) = numeric_operand::<N, E, A>(axis, value, mask, &mut errors)?;
-    let mut result = filled_rows(axis.axis_len(), N::ZERO)?;
+    let mut result = N::Rows::filled(axis.axis_len(), &N::ZERO)?;
     for row in live.rows() {
-        result[row] = operation(values[row]);
+        result.set(row, operation(&values.get(row)))?;
     }
     Ok((N::into_column(result), errors))
 }
@@ -4782,6 +4973,9 @@ fn eval_calendar_years_to_months<N: DenseNum, E, A: ColumnAxis<N, E>>(
             }
             DenseColumn::Decimal(values) => {
                 crate::engine::calendar_years_to_months(&ScalarValue::Decimal(values[row]))
+            }
+            DenseColumn::Exact(values) => {
+                crate::engine::calendar_years_to_months(&ScalarValue::from(values.get(row)))
             }
             DenseColumn::Float(_) => Err(EvalError::TypeMismatch(
                 "calendar_years_to_months does not accept Float years; use exact Decimal execution"
@@ -5369,21 +5563,13 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
                 eval_div::<N, _, _>(self, left, right, mask, true)
             }
             CompiledScalarExpr::Max(items) => {
-                eval_extremum::<N, _, _>(self, items, mask, "max", |candidate, best| {
-                    candidate > best
-                })
+                eval_extremum::<N, _, _>(self, items, mask, "max", N::exceeds)
             }
             CompiledScalarExpr::Min(items) => {
-                eval_extremum::<N, _, _>(self, items, mask, "min", |candidate, best| {
-                    candidate < best
-                })
+                eval_extremum::<N, _, _>(self, items, mask, "min", N::undercuts)
             }
-            CompiledScalarExpr::Ceil(value) => {
-                eval_unary::<N, _, _>(self, value, mask, |value| value.ceil())
-            }
-            CompiledScalarExpr::Floor(value) => {
-                eval_unary::<N, _, _>(self, value, mask, |value| value.floor())
-            }
+            CompiledScalarExpr::Ceil(value) => eval_unary::<N, _, _>(self, value, mask, N::ceil),
+            CompiledScalarExpr::Floor(value) => eval_unary::<N, _, _>(self, value, mask, N::floor),
             CompiledScalarExpr::CalendarYearsToMonths { years } => {
                 eval_calendar_years_to_months::<N, _, _>(self, years, mask)
             }
@@ -5758,13 +5944,27 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
         related_errors.absorb(value_errors);
         let numbers = numeric_values::<N>(&values, &live, &mut related_errors)?;
         let live = live.without(&related_errors)?;
-        // Explain adds each member in turn and stops a root at its first
-        // member whose `where` clause or value fails, or whose addition
-        // overflows, whichever comes first; relation-filter errors (already in
-        // `errors`) come before all of them. So walk the live and failed
-        // members together in batch order.
+        // A member may be a fraction, so each root adds its members up as
+        // explain does.
+        if let Some(amounts) = numbers.with_fractions() {
+            let offsets = &self.batch.relations[relation].offsets;
+            let mut totals = ExactColumn::filled(self.batch.row_count, Decimal::ZERO)?;
+            for row in mask.without(&errors)?.rows() {
+                let members = offsets[row]..offsets[row + 1];
+                match exact_related_total(amounts, members, &live, &related_errors) {
+                    Ok(total) => totals.set(row, total)?,
+                    Err(error) => errors.record_error(row, error),
+                }
+            }
+            return Ok((Number::into_column(totals), errors));
+        }
+        // Among decimals, explain stops a root at its first member whose
+        // `where` clause or value fails, or whose addition overflows,
+        // whichever comes first; relation-filter errors (already in `errors`)
+        // come before all of them. So walk the live and failed members
+        // together in batch order.
         let owners = &self.batch.relations[relation].owners;
-        let mut totals = filled_rows(self.batch.row_count, N::ZERO)?;
+        let mut totals = N::Rows::filled(self.batch.row_count, &N::ZERO)?;
         let mut stopped = RowErrors::new();
         let mut failures = related_errors.iter().peekable();
         for related in live.rows() {
@@ -5775,8 +5975,8 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
             if errors.contains(owner) || stopped.contains(owner) {
                 continue;
             }
-            match totals[owner].try_add(numbers[related]) {
-                Ok(total) => totals[owner] = total,
+            match totals.get(owner).try_add(&numbers.get(related)) {
+                Ok(total) => totals.set(owner, total)?,
                 Err(error) => stopped.record(owner, error.into()),
             }
         }
@@ -5826,7 +6026,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
                     &extreme_value_type_error(function, relation_name, found),
                 );
                 Extremes::Numbers {
-                    values: Vec::new(),
+                    values: N::Rows::filled(0, &N::ZERO)?,
                     best: filled_rows(row_count, None)?,
                 }
             }
@@ -5862,11 +6062,11 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
             );
         };
         let column = match extremes {
-            Extremes::Numbers { best, .. } => {
-                let mut column = filled_rows(row_count, N::ZERO)?;
+            Extremes::Numbers { mut best, .. } => {
+                let mut column = N::Rows::filled(row_count, &N::ZERO)?;
                 for row in mask.without(&errors)?.rows() {
-                    match best[row] {
-                        Some(value) => column[row] = value,
+                    match best[row].take() {
+                        Some(value) => column.set(row, value)?,
                         None => empty(&mut errors, row),
                     }
                 }
@@ -6149,7 +6349,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
                 items,
                 mask,
                 "max",
-                |candidate, best| candidate > best,
+                N::exceeds,
             ),
             CompiledRelatedScalarExpr::Min(items) => eval_extremum::<N, _, _>(
                 &mut RelatedAxis {
@@ -6159,7 +6359,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
                 items,
                 mask,
                 "min",
-                |candidate, best| candidate < best,
+                N::undercuts,
             ),
             CompiledRelatedScalarExpr::Ceil(value) => eval_unary::<N, _, _>(
                 &mut RelatedAxis {
@@ -6168,7 +6368,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
                 },
                 value,
                 mask,
-                |value| value.ceil(),
+                N::ceil,
             ),
             CompiledRelatedScalarExpr::Floor(value) => eval_unary::<N, _, _>(
                 &mut RelatedAxis {
@@ -6177,7 +6377,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
                 },
                 value,
                 mask,
-                |value| value.floor(),
+                N::floor,
             ),
             CompiledRelatedScalarExpr::CalendarYearsToMonths { years } => {
                 eval_calendar_years_to_months::<N, _, _>(
@@ -6732,21 +6932,13 @@ impl<'a, N: DenseNum> LifetimeExecutor<'a, N> {
                 eval_div::<N, _, _>(self, left, right, mask, false)
             }
             CompiledScalarExpr::Max(items) => {
-                eval_extremum::<N, _, _>(self, items, mask, "max", |candidate, best| {
-                    candidate > best
-                })
+                eval_extremum::<N, _, _>(self, items, mask, "max", N::exceeds)
             }
             CompiledScalarExpr::Min(items) => {
-                eval_extremum::<N, _, _>(self, items, mask, "min", |candidate, best| {
-                    candidate < best
-                })
+                eval_extremum::<N, _, _>(self, items, mask, "min", N::undercuts)
             }
-            CompiledScalarExpr::Ceil(value) => {
-                eval_unary::<N, _, _>(self, value, mask, |value| value.ceil())
-            }
-            CompiledScalarExpr::Floor(value) => {
-                eval_unary::<N, _, _>(self, value, mask, |value| value.floor())
-            }
+            CompiledScalarExpr::Ceil(value) => eval_unary::<N, _, _>(self, value, mask, N::ceil),
+            CompiledScalarExpr::Floor(value) => eval_unary::<N, _, _>(self, value, mask, N::floor),
             CompiledScalarExpr::CalendarYearsToMonths { years } => {
                 eval_calendar_years_to_months::<N, _, _>(self, years, mask)
             }
@@ -6830,18 +7022,18 @@ impl<'a, N: DenseNum> LifetimeExecutor<'a, N> {
                 "count/len over a relation",
             )),
             CompiledScalarExpr::SumRelated { .. } => Ok(ambiguous(
-                N::into_column(filled_rows(len, N::ZERO)?),
+                N::into_column(N::Rows::filled(len, &N::ZERO)?),
                 "sum over a relation",
             )),
             CompiledScalarExpr::ExtremeRelated { extreme, .. } => Ok(ambiguous(
-                N::into_column(filled_rows(len, N::ZERO)?),
+                N::into_column(N::Rows::filled(len, &N::ZERO)?),
                 match extreme {
                     Extreme::Min => "min over a relation",
                     Extreme::Max => "max over a relation",
                 },
             )),
             CompiledScalarExpr::SingleRelated { .. } => Ok(ambiguous(
-                N::into_column(filled_rows(len, N::ZERO)?),
+                N::into_column(N::Rows::filled(len, &N::ZERO)?),
                 "only over a relation",
             )),
         }
@@ -6884,7 +7076,7 @@ impl<'a, N: DenseNum> LifetimeExecutor<'a, N> {
         }
 
         // period-major: per_period[p][r] is entity r's inner value in period p.
-        let mut per_period: Vec<Vec<N>> = Vec::with_capacity(period_count);
+        let mut per_period: Vec<N::Rows> = Vec::with_capacity(period_count);
         for executor in &mut self.period_executors {
             let (column, period_errors) = executor.drive_expr(value, &live)?;
             live = live.without(&period_errors)?;
@@ -6895,7 +7087,7 @@ impl<'a, N: DenseNum> LifetimeExecutor<'a, N> {
             errors.absorb(conversion);
         }
 
-        let mut result = filled_rows(self.row_count, N::ZERO)?;
+        let mut result = N::Rows::filled(self.row_count, &N::ZERO)?;
         match kind {
             // Handled above: count does not build the numeric period matrix.
             OverPeriodsKind::Count => unreachable!("count is handled above"),
@@ -6904,9 +7096,9 @@ impl<'a, N: DenseNum> LifetimeExecutor<'a, N> {
                 for row in live.rows() {
                     match per_period
                         .iter()
-                        .try_fold(N::ZERO, |total, period| total.try_add(period[row]))
+                        .try_fold(N::ZERO, |total, period| total.try_add(&period.get(row)))
                     {
-                        Ok(total) => result[row] = total,
+                        Ok(total) => result.set(row, total)?,
                         Err(error) => overflow.record(row, error.into()),
                     }
                 }
@@ -6915,13 +7107,14 @@ impl<'a, N: DenseNum> LifetimeExecutor<'a, N> {
             OverPeriodsKind::Max => {
                 for row in live.rows() {
                     // period_count >= 1 is guaranteed by the caller.
-                    let mut best = per_period[0][row];
+                    let mut best = per_period[0].get(row);
                     for period in &per_period[1..] {
-                        if period[row] > best {
-                            best = period[row];
+                        let candidate = period.get(row);
+                        if candidate.exceeds(&best) {
+                            best = candidate;
                         }
                     }
-                    result[row] = best;
+                    result.set(row, best)?;
                 }
             }
             OverPeriodsKind::SumTopN => {
@@ -6936,7 +7129,8 @@ impl<'a, N: DenseNum> LifetimeExecutor<'a, N> {
                 errors.absorb(count_errors);
                 let mut overflow = RowErrors::new();
                 for row in live.rows() {
-                    let mut values: Vec<N> = per_period.iter().map(|period| period[row]).collect();
+                    let mut values: Vec<N> =
+                        per_period.iter().map(|period| period.get(row)).collect();
                     // Descending, under a total order: `rank_cmp` ranks an
                     // f64 NaN above every number, so it is always selected
                     // and poisons the sum, as it does `sum_over_periods`.
@@ -6945,9 +7139,9 @@ impl<'a, N: DenseNum> LifetimeExecutor<'a, N> {
                     // genuine prefix of the sorted values (no zero padding).
                     match values[..counts[row]]
                         .iter()
-                        .try_fold(N::ZERO, |total, value| total.try_add(*value))
+                        .try_fold(N::ZERO, |total, value| total.try_add(value))
                     {
-                        Ok(total) => result[row] = total,
+                        Ok(total) => result.set(row, total)?,
                         Err(error) => overflow.record(row, error.into()),
                     }
                 }
@@ -7030,7 +7224,7 @@ impl<'a, N: DenseNum> LifetimeExecutor<'a, N> {
         for row in live.rows() {
             // Non-finite or beyond the i64 range: a garbage n, reported as out
             // of range rather than saturated to a clamp.
-            let Some(as_i64) = raw[row].try_to_i64_trunc() else {
+            let Some(as_i64) = raw.get(row).try_to_i64_trunc() else {
                 // `raw` holds only rows `numeric_values` converted, so `n` is
                 // a number here and its label is short; a text `n` failed
                 // that conversion above.
@@ -7319,7 +7513,11 @@ fn dense_value_label(column: &DenseColumn, row: usize) -> String {
         DenseColumn::Bool(values) => values.get(row).map(ToString::to_string),
         DenseColumn::Integer(values) => values.get(row).map(ToString::to_string),
         DenseColumn::Decimal(values) => values.get(row).map(ToString::to_string),
-        DenseColumn::Float(values) => values.get(row).map(ToString::to_string),
+        DenseColumn::Exact(values) => {
+            (row < values.len()).then(|| values.get(row).written().to_string())
+        }
+        // The slice's `get`, not `NumberRows::get`.
+        DenseColumn::Float(values) => values.as_slice().get(row).map(ToString::to_string),
         DenseColumn::Text(values) => values.get(row).map(|value| format!("{value:?}")),
         DenseColumn::Date(values) => values.get(row).map(ToString::to_string),
     };
@@ -7327,7 +7525,7 @@ fn dense_value_label(column: &DenseColumn, row: usize) -> String {
         let dtype = match column {
             DenseColumn::Bool(_) => "bool",
             DenseColumn::Integer(_) => "integer",
-            DenseColumn::Decimal(_) => "decimal",
+            DenseColumn::Decimal(_) | DenseColumn::Exact(_) => "decimal",
             DenseColumn::Float(_) => "float",
             DenseColumn::Text(_) => "text",
             DenseColumn::Date(_) => "date",
@@ -7461,6 +7659,21 @@ fn project_root_column_to_related(
             }
             DenseColumn::Decimal(projected)
         }
+        DenseColumn::Exact(values) => {
+            fn project<T: Clone>(values: &[T], offsets: &[usize]) -> Result<Vec<T>, EvalError> {
+                let mut projected = row_buffer(*offsets.last().unwrap_or(&0))?;
+                for (value, related) in values.iter().zip(offsets.windows(2)) {
+                    for _ in related[0]..related[1] {
+                        projected.push(value.clone());
+                    }
+                }
+                Ok(projected)
+            }
+            DenseColumn::Exact(values.rearranged(
+                |decimals| project(decimals, offsets),
+                |fractions| project(fractions, offsets),
+            )?)
+        }
         DenseColumn::Float(values) => {
             let mut projected = row_buffer(*offsets.last().unwrap_or(&0))?;
             for row in 0..row_count {
@@ -7514,6 +7727,7 @@ fn accumulate_nonzero_counts(
             DenseColumn::Bool(values) => values[row],
             DenseColumn::Integer(values) => values[row] != 0,
             DenseColumn::Decimal(values) => !values[row].is_zero(),
+            DenseColumn::Exact(values) => !values.get(row).is_zero(),
             DenseColumn::Float(values) => values[row] != 0.0,
             DenseColumn::Text(_) | DenseColumn::Date(_) => {
                 errors.record_all(
@@ -7547,26 +7761,30 @@ fn values_differ(left: &DenseColumn, right: &DenseColumn, row: usize) -> bool {
         (DenseColumn::Bool(a), DenseColumn::Bool(b)) => a[row] != b[row],
         (DenseColumn::Text(a), DenseColumn::Text(b)) => a[row] != b[row],
         (DenseColumn::Date(a), DenseColumn::Date(b)) => a[row] != b[row],
-        _ => match (decimal_at(left, row), decimal_at(right, row)) {
+        _ => match (number_at(left, row), number_at(right, row)) {
             (Some(a), Some(b)) => a != b,
             _ => true,
         },
     }
 }
 
-fn decimal_at(column: &DenseColumn, row: usize) -> Option<Decimal> {
+fn number_at(column: &DenseColumn, row: usize) -> Option<Number> {
     match column {
-        DenseColumn::Integer(values) => Some(Decimal::from(values[row])),
-        DenseColumn::Decimal(values) => Some(values[row]),
-        DenseColumn::Float(values) => Decimal::from_f64(values[row]),
-        _ => None,
+        DenseColumn::Integer(values) => Some(Number::from_integer(values[row])),
+        DenseColumn::Decimal(values) => Some(Number::Decimal(values[row])),
+        DenseColumn::Exact(values) => Some(values.get(row)),
+        DenseColumn::Float(values) => Number::from_float(values[row]),
+        DenseColumn::Bool(_) | DenseColumn::Text(_) | DenseColumn::Date(_) => None,
     }
 }
 
 fn is_numeric(column: &DenseColumn) -> bool {
     matches!(
         column,
-        DenseColumn::Integer(_) | DenseColumn::Decimal(_) | DenseColumn::Float(_)
+        DenseColumn::Integer(_)
+            | DenseColumn::Decimal(_)
+            | DenseColumn::Exact(_)
+            | DenseColumn::Float(_)
     )
 }
 
@@ -7577,23 +7795,16 @@ fn numeric_values<N: DenseNum>(
     column: &DenseColumn,
     live: &RowMask,
     errors: &mut RowErrors,
-) -> Result<Vec<N>, EvalError> {
+) -> Result<N::Rows, EvalError> {
     Ok(match column {
-        DenseColumn::Integer(values) => {
-            let mut numbers = row_buffer(values.len())?;
-            numbers.extend(values.iter().map(|value| N::from_integer(*value)));
-            numbers
-        }
-        DenseColumn::Decimal(values) => {
-            let mut numbers = row_buffer(values.len())?;
-            numbers.extend(values.iter().map(N::from_decimal));
-            numbers
-        }
+        DenseColumn::Integer(values) => N::Rows::from_integers(values)?,
+        DenseColumn::Decimal(values) => N::Rows::from_decimals(values)?,
+        DenseColumn::Exact(values) => N::Rows::from_exact(values)?,
         DenseColumn::Float(values) => {
-            let mut numbers = filled_rows(values.len(), N::ZERO)?;
+            let mut numbers = N::Rows::filled(values.len(), &N::ZERO)?;
             for (row, value) in values.iter().enumerate() {
                 match N::from_float(*value) {
-                    Some(number) => numbers[row] = number,
+                    Some(number) => numbers.set(row, number)?,
                     None if live.contains(row) => errors.record(
                         row,
                         EvalError::TypeMismatch(
@@ -7606,7 +7817,7 @@ fn numeric_values<N: DenseNum>(
             numbers
         }
         DenseColumn::Bool(_) | DenseColumn::Text(_) | DenseColumn::Date(_) => {
-            let placeholder = filled_rows(column.len(), N::ZERO)?;
+            let placeholder = N::Rows::filled(column.len(), &N::ZERO)?;
             errors.record_all(
                 live,
                 &EvalError::TypeMismatch("expected decimal-compatible dense column".to_string()),
@@ -7622,7 +7833,8 @@ fn numeric_values<N: DenseNum>(
 fn index_at(column: &DenseColumn, row: usize) -> Option<i64> {
     match column {
         DenseColumn::Integer(values) => Some(values[row]),
-        DenseColumn::Decimal(values) if values[row].fract().is_zero() => values[row].to_i64(),
+        DenseColumn::Decimal(values) => Number::Decimal(values[row]).as_index(),
+        DenseColumn::Exact(values) => values.get(row).as_index(),
         DenseColumn::Float(values) => f64_as_index(values[row]),
         _ => None,
     }
@@ -7645,7 +7857,7 @@ fn broadcast_scalar_literal<N: DenseNum>(
         DenseLiteral::Bool(value) => DenseColumn::Bool(filled_rows(length, *value)?),
         DenseLiteral::Integer(value) => DenseColumn::Integer(filled_rows(length, *value)?),
         DenseLiteral::Decimal(value) => {
-            N::into_column(filled_rows(length, N::from_decimal(value))?)
+            N::into_column(N::Rows::filled(length, &N::from_decimal(value))?)
         }
         // Each row shares the compiled literal's text.
         DenseLiteral::Text(value) => DenseColumn::Text(filled_rows(length, Arc::clone(value))?),
@@ -7659,6 +7871,7 @@ fn copy_column(column: &DenseColumn) -> Result<DenseColumn, EvalError> {
         DenseColumn::Bool(values) => DenseColumn::Bool(copied_rows(values)?),
         DenseColumn::Integer(values) => DenseColumn::Integer(copied_rows(values)?),
         DenseColumn::Decimal(values) => DenseColumn::Decimal(copied_rows(values)?),
+        DenseColumn::Exact(values) => DenseColumn::Exact(values.copied()?),
         DenseColumn::Float(values) => DenseColumn::Float(copied_rows(values)?),
         DenseColumn::Text(values) => DenseColumn::Text(copied_rows(values)?),
         DenseColumn::Date(values) => DenseColumn::Date(copied_rows(values)?),
@@ -7691,7 +7904,7 @@ fn table_kind(values: &std::collections::BTreeMap<i64, ScalarValue>) -> TableKin
             ScalarValue::Bool(_) => TableKind::Bool,
             ScalarValue::Text(_) => TableKind::Text,
             ScalarValue::Date(_) => TableKind::Date,
-            ScalarValue::Decimal(_) => TableKind::Numeric,
+            ScalarValue::Decimal(_) | ScalarValue::Fraction(_) => TableKind::Numeric,
         })
         .collect::<HashSet<_>>();
     match kinds.into_iter().collect::<Vec<_>>().as_slice() {
@@ -7785,10 +7998,10 @@ fn lookup_parameter_dense<N: DenseNum>(
                 DenseColumn::Date(values)
             }
             TableKind::Numeric => {
-                let mut values = filled_rows(len, N::ZERO)?;
+                let mut values = N::Rows::filled(len, &N::ZERO)?;
                 for row in live.rows() {
                     match lookup(row).map(ScalarValue::as_decimal) {
-                        Ok(Some(number)) => values[row] = N::from_decimal(&number),
+                        Ok(Some(number)) => values.set(row, N::from_decimal(&number))?,
                         Ok(None) => errors.record(
                             row,
                             EvalError::TypeMismatch(
@@ -7808,7 +8021,7 @@ fn lookup_parameter_dense<N: DenseNum>(
 /// numbers in mode `N`, or dates.
 enum Extremes<'v, N: DenseNum> {
     Numbers {
-        values: Vec<N>,
+        values: N::Rows,
         best: Vec<Option<N>>,
     },
     Dates {
@@ -7819,20 +8032,17 @@ enum Extremes<'v, N: DenseNum> {
 
 impl<N: DenseNum> Extremes<'_, N> {
     /// Fold `related`'s value into `owner`'s extreme. Ties keep the first
-    /// unless `tie_prefers` says otherwise, so member order never shows.
+    /// unless `replaces` says otherwise, so member order never shows.
     fn take(&mut self, extreme: Extreme, owner: usize, related: usize) {
         match self {
             Self::Numbers { values, best } => {
-                let candidate = values[related];
-                best[owner] = Some(match best[owner] {
-                    Some(current)
-                        if !(extreme.improves(&candidate, &current)
-                            || (candidate == current && candidate.tie_prefers(&current))) =>
-                    {
-                        current
-                    }
-                    _ => candidate,
-                });
+                let candidate = values.get(related);
+                if best[owner]
+                    .as_ref()
+                    .is_none_or(|current| candidate.replaces(current, extreme))
+                {
+                    best[owner] = Some(candidate);
+                }
             }
             Self::Dates { values, best } => {
                 let candidate = values[related];
@@ -7877,6 +8087,10 @@ fn gather_to_owners(
         DenseColumn::Decimal(values) => {
             DenseColumn::Decimal(gather(values, Decimal::ZERO, owners, rows, row_count)?)
         }
+        DenseColumn::Exact(values) => DenseColumn::Exact(values.rearranged(
+            |decimals| gather(decimals, Decimal::ZERO, owners, rows, row_count),
+            |fractions| gather(fractions, None, owners, rows, row_count),
+        )?),
         DenseColumn::Float(values) => {
             DenseColumn::Float(gather(values, 0.0, owners, rows, row_count)?)
         }
@@ -7936,7 +8150,7 @@ fn select_dense<N: DenseNum>(
         (then_values, else_values) if is_numeric(&then_values) && is_numeric(&else_values) => {
             let mut numbers = numeric_values::<N>(&then_values, then_rows, errors)?;
             let others = numeric_values::<N>(&else_values, else_rows, errors)?;
-            assign_rows(&mut numbers, others, else_rows);
+            numbers.assign(others, else_rows)?;
             N::into_column(numbers)
         }
         (then_values, else_values) => {
@@ -8010,7 +8224,7 @@ fn compare_dense<N: DenseNum>(
             let right = numeric_values::<N>(right, live, &mut conversion)?;
             for row in live.rows() {
                 if !conversion.contains(row) {
-                    outcomes[row] = outcome(ordered(op, &left[row], &right[row]));
+                    outcomes[row] = outcome(ordered(op, &left.get(row), &right.get(row)));
                 }
             }
             errors.absorb(conversion);

@@ -163,6 +163,11 @@ impl LifetimeColumn {
                     "Decimal execution returned a float column".into(),
                 ));
             }
+            DenseColumn::Exact(_) => {
+                return Err(LifetimeApiError::Output(
+                    "Decimal execution returned an unwritten fraction column".into(),
+                ));
+            }
         };
         if actual != *dtype {
             return Err(LifetimeApiError::Output(format!(
@@ -183,6 +188,7 @@ impl LifetimeColumn {
             },
             DenseColumn::Date(values) => Self::Date { values },
             DenseColumn::Float(_) => unreachable!("float column was refused above"),
+            DenseColumn::Exact(_) => unreachable!("fraction column was refused above"),
         })
     }
 }

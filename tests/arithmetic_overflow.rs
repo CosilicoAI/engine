@@ -7,6 +7,7 @@
 //! an overflow in a branch some row does not take falls back to explain, which
 //! evaluates only the branch each row takes.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::str::FromStr;
 
@@ -25,6 +26,7 @@ use axiom_rules_engine::spec::{
     DatasetSpec, InputRecordSpec, IntervalSpec, PeriodKindSpec, PeriodSpec, RelationRecordSpec,
     ScalarValueSpec,
 };
+use num_bigint::BigInt;
 use rust_decimal::Decimal;
 
 /// The repro from the #183 merge-gate review: household-a takes the `then`
@@ -913,37 +915,150 @@ impl Expr {
         }
     }
 
-    /// The reference: rust_decimal's own checked operations, independent of
-    /// the engine's helpers. `None` means the operation has no Decimal result
-    /// (an overflow or a zero divisor), where the raw operator panics.
+    /// The reference, independent of the engine's helpers: rust_decimal's own
+    /// checked operations, and big integers where a quotient does not end in
+    /// decimal. `None` means the operation has no result (one beyond
+    /// `Decimal::MAX`, or a zero divisor), where the raw operator panics.
     fn reference(&self, a: Decimal, b: Decimal) -> Option<Decimal> {
+        self.value(a, b).map(|value| value.written())
+    }
+
+    fn value(&self, a: Decimal, b: Decimal) -> Option<Reference> {
         match self {
-            Expr::Input("a") => Some(a),
-            Expr::Input(_) => Some(b),
-            Expr::Literal(value) => Some(decimal(value)),
-            Expr::Binary(op, left, right) => {
-                let (left, right) = (left.reference(a, b)?, right.reference(a, b)?);
-                match op {
-                    '+' => left.checked_add(right),
-                    '-' => left.checked_sub(right),
-                    '*' => left.checked_mul(right),
-                    _ => left.checked_div(right),
-                }
-            }
+            Expr::Input("a") => Some(Reference::plain(a)),
+            Expr::Input(_) => Some(Reference::plain(b)),
+            Expr::Literal(value) => Some(Reference::plain(decimal(value))),
+            Expr::Binary(op, left, right) => left.value(a, b)?.apply(*op, &right.value(a, b)?),
         }
     }
+}
+
+/// `docs/execution-semantics.md` ("Exact fractions"): a value is the exact
+/// ratio `n / d` beside its running decimal, the one the same operations give
+/// when each quotient is rounded. `d` is positive.
+struct Reference {
+    n: BigInt,
+    d: BigInt,
+    running: Decimal,
+}
+
+impl Reference {
+    fn plain(value: Decimal) -> Self {
+        Self {
+            n: BigInt::from(value.mantissa()),
+            d: BigInt::from(10).pow(value.scale()),
+            running: value,
+        }
+    }
+
+    /// The decimal equal to the value, if there is one.
+    fn held(&self) -> Option<Decimal> {
+        let nearest = rounded(&self.n, &self.d);
+        let held = Self::plain(nearest);
+        (&held.n * &self.d == &self.n * &held.d).then_some(nearest)
+    }
+
+    fn apply(&self, op: char, other: &Self) -> Option<Self> {
+        let decimal = |left: Decimal, right: Decimal| match op {
+            '+' => left.checked_add(right),
+            '-' => left.checked_sub(right),
+            '*' => left.checked_mul(right),
+            _ => left.checked_div(right),
+        };
+        let running = decimal(self.running, other.running);
+        // Two values that decimals hold add, subtract and multiply as those
+        // decimals, whatever their running decimals.
+        if op != '/'
+            && let (Some(left), Some(right)) = (self.held(), other.held())
+        {
+            let value = decimal(left, right)?;
+            return Some(Self {
+                running: running.unwrap_or(value),
+                ..Self::plain(value)
+            });
+        }
+        let (n, d) = match op {
+            '+' => (&self.n * &other.d + &other.n * &self.d, &self.d * &other.d),
+            '-' => (&self.n * &other.d - &other.n * &self.d, &self.d * &other.d),
+            '*' => (&self.n * &other.n, &self.d * &other.d),
+            _ => (&self.n * &other.d, &self.d * &other.n),
+        };
+        let zero = BigInt::from(0);
+        let (n, d) = match d.cmp(&zero) {
+            Ordering::Equal => return None,
+            Ordering::Less => (-n, -d),
+            Ordering::Greater => (n, d),
+        };
+        let most = BigInt::from(Decimal::MAX.mantissa()) * &d;
+        if n > most || n < -most {
+            return None;
+        }
+        // A divisor too small for a `Decimal` runs as zero, so the decimal
+        // operation can fail where the exact one does not.
+        let running = running.unwrap_or_else(|| rounded(&n, &d));
+        Some(Self { n, d, running })
+    }
+
+    /// The value itself where a `Decimal` holds it. Otherwise the running
+    /// decimal, unless that is more than one part in 10^18 away (10^-18, for
+    /// a value below one): then the value rounded to the digits a `Decimal`
+    /// holds.
+    fn written(&self) -> Decimal {
+        if let Some(value) = self.held() {
+            return value;
+        }
+        let running = Self::plain(self.running);
+        let magnitude = |value: BigInt| {
+            if value < BigInt::from(0) {
+                -value
+            } else {
+                value
+            }
+        };
+        // |running - exact| * 10^18 against max(1, |exact|), over one divisor.
+        let drift = magnitude(&running.n * &self.d - &self.n * &running.d);
+        let whole = &self.d * &running.d;
+        let bound = whole.max(magnitude(&self.n * &running.d));
+        if drift * BigInt::from(10).pow(18) <= bound {
+            self.running
+        } else {
+            rounded(&self.n, &self.d)
+        }
+    }
+}
+
+/// `n / d`, half to even, to as many decimal places as a `Decimal` holds.
+fn rounded(n: &BigInt, d: &BigInt) -> Decimal {
+    let zero = BigInt::from(0);
+    (0..=28_u32)
+        .rev()
+        .find_map(|scale| {
+            let scaled = n * BigInt::from(10).pow(scale);
+            // Division truncates toward zero; step the units away from it.
+            let (units, rest) = (&scaled / d, &scaled % d);
+            let away = BigInt::from(if rest < zero { -1 } else { 1 });
+            let twice = BigInt::from(2) * if rest < zero { -rest } else { rest };
+            let up = match twice.cmp(d) {
+                Ordering::Less => false,
+                Ordering::Greater => true,
+                Ordering::Equal => &units % BigInt::from(2) != zero,
+            };
+            let units = if up { units + away } else { units };
+            Decimal::try_from_i128_with_scale(i128::try_from(units).ok()?, scale).ok()
+        })
+        .expect("within Decimal's range")
 }
 
 /// Invariants over generated formulas and operands, including the extremes
 /// of the Decimal range:
 /// 1. No evaluator panics.
 /// 2. Explain equals the reference: the same value where every operation on
-///    the selected branch has a Decimal result, and an arithmetic error
+///    the selected branch has a result in range, and an arithmetic error
 ///    (ArithmeticOverflow or DivisionByZero) where one does not.
 /// 3. Fast mode returns explain's values, or explain's exact error.
 /// 4. Dense equals the reference, except that it evaluates both branches of
 ///    a conditional for every row: it may instead report an arithmetic error,
-///    and only when some household's unselected branch has no Decimal result.
+///    and only when some household's unselected branch has no result.
 ///    That divergence is intended until dense evaluates branches per row
 ///    (#180).
 #[test]

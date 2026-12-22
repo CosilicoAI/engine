@@ -189,6 +189,89 @@ is total. So are `household_size > 0 and income / household_size < limit`, an
 input that is read only on one branch, and a derived rule that is referenced
 only from a branch no row selects.
 
+### Exact fractions
+
+A `Decimal` holds 28 significant digits, so `2 / 3` is not one. When a quotient
+is not a decimal, explain, fast and decimal dense keep it as a fraction: the
+exact ratio of two integers. They share one number type (`src/number.rs`), so
+everything below holds in all three. `f64` dense stays inexact.
+
+- **A fraction stays exact.** Arithmetic on one is exact, and so is what a rule,
+  a `sum`, `min`, `max` or `only` over related entities, or a lifetime reduction
+  hands on. `(2 / 3) * 300` is 200, whether `2 / 3` is written there or is its
+  own rule.
+- **The exact value decides.** Comparisons, `min` and `max`, `floor` and `ceil`,
+  declared rounding, the zero-divisor check, table keys, and the counts of
+  `sum_top_n_over_periods` and `calendar_years_to_months` all read it. No
+  comparison has a tolerance.
+- **Only division makes a fraction.** Two values that decimals hold add, subtract
+  and multiply as those decimals, however they were computed: a result that
+  needs more than 28 digits is rounded, and the rounded value is the exact one
+  from then on. A program that does not divide computes in decimals throughout.
+- **Declared rounding keeps the declared places.** A fraction is rounded from its
+  exact value to the places the rule's currency has. If the rounded value needs
+  more digits than a decimal holds, zeros at its end aside, the row fails with
+  `ArithmeticOverflow` and is never rounded to fewer places. For cents that
+  can happen from about 7.9 * 10^26 on. A decimal is rounded from the digits it
+  has, and always fits.
+- **A value is written as a decimal** in a response, a trace and a dense column.
+  The written value keeps the digits it had before there were fractions, those
+  the same operations give when each quotient is rounded to a decimal: `2 / 3` is
+  `0.6666666666666666666666666667` and `(2 / 3) * 100` is
+  `66.66666666666666666666666667`. There are three exceptions:
+  - A value that a decimal holds is written as itself, so the product above is
+    `200`.
+  - Subtraction, or scaling up a very small quotient, can leave those digits far
+    from the value. When they are more than one part in 10^18 away (or 10^-18, for
+    a value below one), the decimal nearest the value is written.
+    `((1 / 3) * 3 - 1) * 10000000000000000000000000000.0 + 1 / 7` is one seventh
+    and is written as `0.1428571428571428571428571429`; its rounded quotients
+    give a value near `-0.857`.
+  - A comparison, a branch, a `min`, a `max`, a ranking, `floor`, `ceil`, declared
+    rounding, a table key and a count are decided on the exact value. Where that
+    gives another result than the rounded quotients did, the digits written are
+    those that follow from the new result. `ceil((2 / 3) * 300) / 7` is 200
+    sevenths, where the rounded quotients gave 201.
+- **A written value read back is a decimal.** Inputs, parameter values, literals
+  and pins are decimals. Passing a written fraction back as an input, or pinning
+  a rule to one, gives the 28 digits and not the fraction.
+- **Size is bounded.** A result beyond the decimal range (about 7.9 * 10^28)
+  fails with `ArithmeticOverflow`, as it does for decimals. A result whose
+  denominator, in lowest terms, is longer than 4,096 bits is rounded to the
+  nearest decimal, and evaluation continues from that decimal. A sum gets there after a little over two hundred terms
+  whose divisors share nothing and have six digits, and `1 / 3` at its twelfth
+  squaring. Each evaluator applies a formula's operations in the order the
+  formula gives, so all of them round at the same step. Lifetime reductions,
+  which only dense has, add their periods in time order, or from the largest
+  value down for `sum_top_n_over_periods`.
+- **A sum over related entities does not depend on their order** once the value
+  of one of them is a fraction. Explain and fast meet related entities in the
+  order of their ids, dense in the order of its batch, and the law gives them
+  no order. So the exact total, whether it is rounded and whether it overflows
+  follow from the values alone, and so does every decision on the total:
+  - The total is the exact sum of the values. Nothing is rounded or refused on
+    the way, and only a total beyond the decimal range is an
+    `ArithmeticOverflow`.
+  - The size bound applies to the least common multiple of the values'
+    denominators, in lowest terms. When that is longer than 4,096 bits, each
+    value is rounded to the nearest decimal, and the total is the exact sum of
+    those decimals, rounded once in the same way.
+  - A total that no decimal holds is written like any other value: with the
+    digits that adding the rounded values one at a time gives, unless those are
+    too far from the total or out of range. The last digits can depend on the
+    order, as they could before, within one part in 10^18 of the total (or
+    10^-18, for a total below one). They decide nothing.
+  - A related entity whose `where` clause or value fails still ends the sum with
+    its error, the first one in the evaluator's order. If the values before it
+    are all decimals and their sum has left the range, the overflow comes first.
+    Explain and fast now read the values after such an overflow too, since a
+    fraction among them could bring the total back into the range.
+
+  When a decimal holds every value, the sum is what it was: the decimals are
+  added one at a time in the evaluator's order. That order can show in the last
+  digit of a total that needs more than 28 digits, and in whether a sum leaves
+  the decimal range on the way.
+
 ### Relation predicate compilation
 
 Terms carry their relation slot's kind; a bound variable carries its
@@ -328,7 +411,9 @@ batch happens to look up.
    `dense if() branches must have the same dtype`. A branch that no row selects
    never constrains the dtype.
 2. **`f64` mode is inexact.** `execute_f64` and `execute_lifetime_f64` trade
-   exactness for throughput; they are not for published amounts.
+   exactness for throughput; they are not for published amounts. They keep no
+   [fractions](#exact-fractions), so a comparison at a threshold can go the
+   other way.
 3. **Absent columns are missing for every row.** A root or related input
    column the caller does not supply is a missing input on every row. It is an
    error only if a live row reads it, exactly as a missing input record is in
@@ -379,7 +464,10 @@ it for the related entity.
 A dense call can also fail where explain would not, for want of memory.
 Dense holds a column per node for every row, so it sizes each buffer by the
 batch's root row count or a relation's related count. Binding refuses a count
-nothing confirms, and execution reserves every such buffer fallibly. When the
+nothing confirms, and execution reserves every such buffer fallibly. (A row
+that holds a [fraction](#exact-fractions) also allocates that fraction, about
+100 bytes, and a sum with a fraction in it holds one root row's values while it
+adds them. Neither is reserved ahead.) When the
 allocator refuses one, the call fails with a `TypeMismatch` naming the count,
 whichever rows reach it. On a host that overcommits memory, a large but
 possible count can pass its reservation and still exhaust memory as the buffer
@@ -651,5 +739,8 @@ permuting the queries permutes the results, and that every response, trace
 and error is identical with deferral at every rule reference and with none.
 `src/api/trace_tests.rs` compares member queries with a fresh engine's
 entity-wide trace and checks the complete results in both query orders.
+`tests/exact_fractions.rs` checks random programs that divide against an exact
+rational evaluator of its own, and random programs that do not against plain
+decimal arithmetic, in explain, fast and dense.
 `tests/lazy_branches.rs` holds
 named cases for the `rulespec-us` idioms that failed before masking.

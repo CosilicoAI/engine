@@ -39,6 +39,63 @@ because existing modules have some: two in `rulespec-us` have `visibility`.
 - An unknown key in a block inside a rule, such as `derived_relation`, is still
   dropped without a diagnostic.
 
+## 2026-12-21 — A quotient that is not a decimal stays exact
+
+**Decision.** When a rule states no rounding, the engine keeps the exact value.
+A division whose quotient a `Decimal` cannot hold gives a fraction, and explain,
+fast and decimal dense compute with it exactly until a rule rounds it or it is
+written. Comparisons get no tolerance. `f64` dense stays inexact.
+
+**Why.** `2 / 3` rounded to 28 digits is a little above two thirds, so
+`200 >= (2 / 3) * 300` was false and a rule decided against the household at its
+own threshold (#318). A tolerance would trade that error for another one nobody
+wrote into the law, and rewriting each rule to multiply first fails where the
+fraction is a rule of its own.
+
+**Consequences.**
+
+- A comparison, `min`, `max`, `floor`, `ceil`, declared rounding, zero-divisor
+  check or table key downstream of an inexact quotient can change, and only
+  where the 28 digits fell on the wrong side of the exact value.
+- A written value keeps the digits it had, with three exceptions. One that a
+  decimal holds is written as itself: `(2 / 3) * 300` now writes `200`, not
+  `200.00000000000000000000000001`. And where those digits have drifted from the
+  exact value by more than one part in 10^18 (or 10^-18, for a value below
+  one), the decimal nearest the exact value is written. And where a comparison,
+  branch, `min`, `max`, ranking, `floor`, `ceil`, declared rounding, table key or
+  count gives another result on the exact value than on the rounded quotients,
+  the digits that follow from the new result are written.
+- Each number carries the decimal it used to be beside its exact value, because
+  those digits are what recorded expectations hold. Writing the decimal nearest
+  the exact value instead would change the last digit of some of them.
+- A fraction's denominator is bounded at 4,096 bits, in every evaluator. One with
+  a longer denominator is rounded to the nearest decimal, and evaluation
+  continues from that. The numerator needs no bound: the decimal range keeps it
+  within 96 bits of the denominator.
+- Nothing decided depends on the order of related entities once the value of one
+  of them is a fraction. Their sum is exact, only the total can overflow, and the
+  bound applies to the least common multiple of their denominators, past which
+  each value is rounded before they are added. Testing each step of the sum
+  instead gave explain, which goes by id, and dense, which goes by batch order,
+  different answers. The digits that adding rounded quotients gives, whose last
+  places can still depend on the order, are only ever written.
+- Whether two values add, subtract and multiply as decimals depends on their
+  exact values and not on how they were computed, for the same reason.
+- Declared rounding gives a fraction the declared places or fails with
+  `ArithmeticOverflow`. Rounding to as many places as fit would have turned
+  10^27 + 1/30, rounded up to the cent, into 10^27 + 0.1.
+- Decimal products and sums still round in the 28th digit, and a sum of decimals
+  over related entities still adds them in the evaluator's order. Making them
+  exact too would change what programs that never divide compute.
+- `num-bigint`, until now a dependency of the `unit-derivation` feature alone, is
+  a dependency of the core, with `num-integer`, which it already used.
+- `ScalarValue` and `DenseColumn` each gain a variant for values inside an
+  evaluation. No request, response, artifact or public method returns one, but
+  an exhaustive `match` in Rust needs an arm. `apply_output_rounding` returns a
+  `Result`, since rounding can now fail. The artifact format is unchanged:
+  compiling and loading do not evaluate.
+- [Exact fractions](docs/execution-semantics.md#exact-fractions) is the contract.
+
 ## 2026-11-05 — Lifetime requests compile only what their outputs reach
 
 **Decision.** Both lifetime wire versions bind each requested output's durable

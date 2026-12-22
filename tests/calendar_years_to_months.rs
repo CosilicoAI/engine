@@ -80,6 +80,7 @@ fn batch(column: DenseColumn) -> DenseBatchSpec {
     let row_count = match &column {
         DenseColumn::Integer(v) => v.len(),
         DenseColumn::Decimal(v) => v.len(),
+        DenseColumn::Exact(v) => v.len(),
         DenseColumn::Float(v) => v.len(),
         DenseColumn::Bool(v) => v.len(),
         DenseColumn::Text(v) => v.len(),

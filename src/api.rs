@@ -1481,6 +1481,7 @@ fn format_scalar_value(value: &crate::model::ScalarValue) -> String {
         ScalarValue::Bool(value) => value.to_string(),
         ScalarValue::Integer(value) => value.to_string(),
         ScalarValue::Decimal(value) => value.to_string(),
+        ScalarValue::Fraction(value) => value.to_string(),
         ScalarValue::Text(value) => json_string(value),
         ScalarValue::Date(value) => format!("date({})", json_string(&value.to_string())),
     }
