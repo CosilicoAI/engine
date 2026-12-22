@@ -8,9 +8,9 @@
 //! every date a rule declares.
 //!
 //! The tests walk every rule kind below and every place a date can sit in
-//! it: a version's two fields, a later version's two fields, the rule-level
-//! pair that stands in for `versions:`, and a rule-level `effective_from`
-//! beside a `versions:` list.
+//! it: a version's two fields, a later version's two fields, and the
+//! rule-level pair that stands in for `versions:`. A rule-level date beside a
+//! `versions:` list is refused whatever it says (#317).
 
 use axiom_rules_engine::rulespec::{RuleSpecError, lower_rulespec_str};
 use chrono::{Datelike, NaiveDate};
@@ -47,8 +47,6 @@ enum Position {
     RuleFrom,
     /// The rule-level `effective_to`, with no `versions:` list.
     RuleTo,
-    /// A rule-level `effective_from` beside a valid `versions:` list.
-    RuleBesideVersions,
 }
 
 impl Position {
@@ -69,14 +67,13 @@ impl Position {
     }
 }
 
-const ALL_POSITIONS: [Position; 7] = [
+const ALL_POSITIONS: [Position; 6] = [
     Position::FirstFrom,
     Position::FirstTo,
     Position::LaterFrom,
     Position::LaterTo,
     Position::RuleFrom,
     Position::RuleTo,
-    Position::RuleBesideVersions,
 ];
 
 /// The places a date can sit in a rule of `kind` that otherwise lowers. A
@@ -92,14 +89,12 @@ fn positions(kind: Kind) -> &'static [Position] {
             Position::FirstTo,
             Position::LaterFrom,
             Position::LaterTo,
-            Position::RuleBesideVersions,
         ],
         Kind::DerivedRelation => &[
             Position::FirstFrom,
             Position::FirstTo,
             Position::RuleFrom,
             Position::RuleTo,
-            Position::RuleBesideVersions,
         ],
     }
 }
@@ -169,10 +164,6 @@ fn module(kind: Kind, position: Position, date: NaiveDate) -> String {
         Position::RuleTo => {
             format!("    effective_from: '2026-01-01'\n    effective_to: '{date}'\n{rule_body}")
         }
-        Position::RuleBesideVersions => format!(
-            "    effective_from: '{date}'\n    versions:\n{}",
-            version("2026-01-01", None)
-        ),
     };
     format!(
         "format: rulespec/v1\nrules:\n  - name: earlier\n    kind: parameter\n    dtype: Decimal\n    versions:\n      - effective_from: '2026-01-01'\n        formula: '2'\n  - name: relative_of\n    kind: data_relation\n    data_relation:\n      arity: 2\n      arguments: [Person, Person]\n  - name: subject\n{header}{dates}"
@@ -225,6 +216,30 @@ fn every_position_refuses_the_issue_examples() {
                     !message.contains("parse error"),
                     "{kind:?} {position:?}: {message}"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rule_level_date_beside_versions_is_refused() {
+    // The versions decide when the rule applies, so the loader would not use it.
+    for kind in ALL_KINDS {
+        let yaml = module(kind, Position::FirstFrom, Position::FirstFrom.valid_date());
+        for field in ["effective_from", "effective_to"] {
+            for date in ["2026-06-01", "+10000-01-01"] {
+                let yaml = yaml.replacen(
+                    "  - name: subject\n",
+                    &format!("  - name: subject\n    {field}: '{date}'\n"),
+                    1,
+                );
+                match lower_rulespec_str(&yaml) {
+                    Err(RuleSpecError::InvalidKey { message, .. }) => assert_eq!(
+                        message,
+                        format!("rule `subject`: rules[2].{field} conflicts with versions"),
+                    ),
+                    other => panic!("{kind:?}: expected a conflict, got {other:?}\n---\n{yaml}"),
+                }
             }
         }
     }
