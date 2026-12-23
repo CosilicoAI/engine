@@ -85,6 +85,64 @@
       ],
       "type": "object"
     },
+    "IntervalRowEnd": {
+      "enum": [
+        "lower",
+        "upper"
+      ],
+      "type": "string"
+    },
+    "IntervalRowSpec": {
+      "additionalProperties": false,
+      "description": "Both bounds are always written, `null` for an open end, so a forgotten one\nis an error here as it is in a module.",
+      "properties": {
+        "key": {
+          "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "lower": {
+          "description": "The decimal text of the row's lower bound. `null` leaves it open.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lower_inclusive": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "upper": {
+          "description": "The decimal text of the row's upper bound. `null` leaves it open.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "upper_inclusive": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "values": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ScalarValueSpec"
+          },
+          "default": {},
+          "type": "object"
+        }
+      },
+      "required": [
+        "key",
+        "lower",
+        "upper"
+      ],
+      "type": "object"
+    },
     "IntervalSpec": {
       "properties": {
         "end": {
@@ -99,6 +157,155 @@
       "required": [
         "start",
         "end"
+      ],
+      "type": "object"
+    },
+    "IntervalTableOverride": {
+      "description": "One change a reform makes to a table. `table` is the table's public id or\nits name.\n\nA list of overrides applies in order and is checked once, at the end, as\na module with those rows is. Moving the bound two rows share therefore\ntakes two overrides, and only their joint result has to be a good table.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Give one end of one row a bound. To leave an end open instead,\nreplace the table.",
+          "properties": {
+            "effective_from": {
+              "description": "The start date of the version to change. It may be left out when\nthe table has one version.",
+              "format": "date",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "end": {
+              "$ref": "#/$defs/IntervalRowEnd"
+            },
+            "inclusive": {
+              "description": "Whether the row includes the new bound. Unchanged when left out.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "key": {
+              "format": "int64",
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "set_bound",
+              "type": "string"
+            },
+            "table": {
+              "type": "string"
+            },
+            "value": {
+              "description": "Decimal text, as in a compiled table.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "table",
+            "key",
+            "end",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Change one cell.",
+          "properties": {
+            "column": {
+              "type": "string"
+            },
+            "effective_from": {
+              "format": "date",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "key": {
+              "format": "int64",
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "set_value",
+              "type": "string"
+            },
+            "table": {
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/ScalarValueSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "table",
+            "key",
+            "column",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Replace every version. The columns, the type of the bounds and the\ntable's defaults stay, so formulas that read the table still fit.",
+          "properties": {
+            "kind": {
+              "const": "replace_table",
+              "type": "string"
+            },
+            "table": {
+              "type": "string"
+            },
+            "versions": {
+              "items": {
+                "$ref": "#/$defs/IntervalTableVersionSpec"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "table",
+            "versions"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "IntervalTableVersionSpec": {
+      "additionalProperties": false,
+      "description": "The whole table in force over one date range.",
+      "properties": {
+        "effective_from": {
+          "format": "date",
+          "type": "string"
+        },
+        "effective_to": {
+          "format": "date",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "values": {
+          "items": {
+            "$ref": "#/$defs/IntervalRowSpec"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "effective_from",
+        "values"
       ],
       "type": "object"
     },
@@ -324,6 +531,13 @@
   "properties": {
     "dataset": {
       "$ref": "#/$defs/DatasetSpec"
+    },
+    "interval_table_overrides": {
+      "description": "Changes to the program's interval tables for this request, applied in\norder before the pins and checked as a module's tables are. Naming a\ntable, version, row or column the program does not have is an error.",
+      "items": {
+        "$ref": "#/$defs/IntervalTableOverride"
+      },
+      "type": "array"
     },
     "mode": {
       "$ref": "#/$defs/ExecutionMode"

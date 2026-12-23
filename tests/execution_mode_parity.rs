@@ -2323,6 +2323,7 @@ fn walk_scalar(expr: &ScalarExprSpec, visit: &mut dyn FnMut(Ref<'_>)) {
             visit(Ref::Parameter(parameter));
             walk_scalar(index, visit);
         }
+        ScalarExprSpec::IntervalTable { input, .. } => walk_scalar(input, visit),
         ScalarExprSpec::Add { items }
         | ScalarExprSpec::Max { items }
         | ScalarExprSpec::Min { items } => {
@@ -4492,6 +4493,8 @@ fn retired_sums_in_scalar(expr: &ScalarExprSpec) -> usize {
         | ScalarExprSpec::PeriodStart
         | ScalarExprSpec::PeriodEnd => 0,
         ScalarExprSpec::ParameterLookup { index, .. } => retired_sums_in_scalar(index),
+        // A table read is no blocker itself; its input can hold one.
+        ScalarExprSpec::IntervalTable { input, .. } => retired_sums_in_scalar(input),
         ScalarExprSpec::Add { items }
         | ScalarExprSpec::Max { items }
         | ScalarExprSpec::Min { items } => items.iter().map(retired_sums_in_scalar).sum(),
@@ -5085,6 +5088,7 @@ fn random_pins_match_explain_and_never_read_original_inputs() {
                         dataset: dataset.clone(),
                         queries: lowered.queries.clone(),
                         pins: pins.clone(),
+                        interval_table_overrides: vec![],
                     },
                 )
             };

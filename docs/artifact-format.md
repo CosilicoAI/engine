@@ -411,6 +411,36 @@ malformed.
 An unused parameter `indexed_by` label is insufficient: a declaration must
 name an expression read even when the label appears in the input catalog.
 
+### Interval tables
+
+`interval_tables` is present only when the program declares an
+[interval table](rulespec-format.md#interval-tables), with one entry per
+table, sorted by name:
+
+```jsonc
+"interval_tables": [
+  { "name": "levy_schedule", "id": "zz:policies/levy#levy_schedule",
+    "boundary_dtype": "decimal",
+    "columns": { "rate": { "dtype": "decimal", "unit": null } } }
+]
+```
+
+It says what a [reform](rulespec.md#reforming-an-interval-table) can name.
+The rows are at `program.interval_tables`, which is also left out when empty,
+between `parameters` and `derived`. A bound is decimal text, or `null` for an
+open end; a row without its `lower` or `upper` key is refused.
+
+Neither addition raises the format version. An engine without interval
+tables refuses every artifact that has one: the interface refuses the unknown
+key `interval_tables`, whether or not a formula reads the table, and a
+formula that does has the unknown expression kind `interval_table`.
+
+A program without an interval table has neither key, and no explanation or
+response of one has a field about tables. One engine build writes the rest of
+its artifact as if the kind did not exist. The artifact records the build in
+`engine_build`, so two builds differ there, and this addition makes them
+differ nowhere else.
+
 ### Relations
 
 One entry per `program.relations` entry, with its name, arity and effective

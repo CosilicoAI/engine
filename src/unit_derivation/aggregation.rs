@@ -2649,6 +2649,7 @@ fn execute_engine_computation(
             assessment_date: None,
         }],
         pins: Vec::new(),
+        interval_table_overrides: vec![],
     };
     let response = crate::api::execute_compiled_request(artifact.source_artifact.clone(), request)
         .map_err(|error| {

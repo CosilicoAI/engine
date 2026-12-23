@@ -146,6 +146,7 @@ fn run(
                     value: value.spec(),
                 })
                 .collect(),
+            interval_table_overrides: vec![],
         },
     )
 }

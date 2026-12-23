@@ -327,6 +327,7 @@ fn run(
             dataset,
             queries,
             pins: Vec::new(),
+            interval_table_overrides: vec![],
         },
     )
 }
@@ -1082,6 +1083,7 @@ fn only_returns_text_and_boolean_values_in_every_mode() {
                 dataset: data.clone(),
                 queries: vec![query(Roster::family_id(0), &["only_name", "only_flag"])],
                 pins: Vec::new(),
+                interval_table_overrides: vec![],
             },
         )
         .unwrap();
@@ -1250,6 +1252,7 @@ fn a_boolean_or_text_value_is_a_type_error_that_names_the_aggregate() {
                 dataset: data.clone(),
                 queries: vec![query(Roster::family_id(0), &[output])],
                 pins: Vec::new(),
+                interval_table_overrides: vec![],
             },
         )
         .expect_err("not comparable");
@@ -2264,6 +2267,7 @@ fn the_rulespec_reference_example_answers_as_documented() {
                     assessment_date: None,
                 }],
                 pins: Vec::new(),
+                interval_table_overrides: vec![],
             },
         )
         .map(|response| match &response.results[0].outputs[output] {

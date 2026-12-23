@@ -232,8 +232,8 @@ pub fn compiled_artifact_schema() -> Value {
         "compiled-artifact.v3",
         "Axiom compiled program artifact",
         "A compiled RuleSpec program, artifact format 3: the ProgramSpec IR \
-         with its interface block (entity roster, input slots and \
-         relations), evaluation order, fast-path metadata and input \
+         with its interface block (entity roster, input slots, relations \
+         and interval tables), evaluation order, fast-path metadata and input \
          catalog, stamped with the artifact format version, the compiling \
          engine's version and build, and the digests of the RuleSpec module \
          texts it was compiled from. Produced by `axiom-rules-engine \
@@ -611,6 +611,55 @@ pub fn dtype_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Sch
     })
 }
 
+/// The spellings [`dtype_schema`] lists for a type that an interval table's
+/// bounds may have ([`crate::interval_table`]).
+#[cfg(feature = "schema")]
+pub fn table_boundary_dtype_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "string",
+        "enum": [
+            "integer", "Integer",
+            "decimal", "Decimal", "Money", "money", "Rate", "rate"
+        ]
+    })
+}
+
+/// The spellings [`dtype_schema`] lists for a type that an interval table's
+/// column may have: any but a judgment.
+#[cfg(feature = "schema")]
+pub fn table_column_dtype_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "string",
+        "enum": [
+            "bool", "Bool", "Boolean", "boolean",
+            "integer", "Integer",
+            "decimal", "Decimal", "Money", "money", "Rate", "rate",
+            "text", "Text",
+            "date", "Date"
+        ]
+    })
+}
+
+/// [`table_boundary_dtype_schema`] in `program.interface`, which the loader
+/// compares as written, so it holds no alias.
+#[cfg(feature = "schema")]
+pub fn interface_boundary_dtype_schema(
+    _generator: &mut schemars::SchemaGenerator,
+) -> schemars::Schema {
+    schemars::json_schema!({ "type": "string", "enum": ["integer", "decimal"] })
+}
+
+/// [`table_column_dtype_schema`] in `program.interface`, with no alias.
+#[cfg(feature = "schema")]
+pub fn interface_column_dtype_schema(
+    _generator: &mut schemars::SchemaGenerator,
+) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "string",
+        "enum": ["bool", "integer", "decimal", "text", "date"]
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Shared hand-written fragments.
 // ---------------------------------------------------------------------------
@@ -900,12 +949,12 @@ pub fn interpretations_json_schema(_generator: &mut schemars::SchemaGenerator) -
         .expect("interpretations fragment is an object schema")
 }
 
+// Match the Unicode White_Space definition used by the loader's str::trim.
+const NON_BLANK_PATTERN: &str =
+    r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]";
+
 fn non_blank_string_schema() -> Value {
-    // Match the Unicode White_Space definition used by the loader's str::trim.
-    json!({
-        "type": "string",
-        "pattern": r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]"
-    })
+    json!({ "type": "string", "pattern": NON_BLANK_PATTERN })
 }
 
 fn https_record_schema() -> Value {
@@ -1046,15 +1095,16 @@ fn rule_definition_schema() -> Value {
         "required": ["name"],
         "properties": {
             "name": { "type": "string" },
-            // RuleKind::deserialize accepts ANY string: the five known kinds
+            // RuleKind::deserialize accepts ANY string: the known kinds
             // plus Unsupported(other). Unknown kinds deserialize and only
             // fail at lowering, so this stays an open string rather than a
             // closed enum. Known values are advertised for tooling.
             "kind": {
                 "type": "string",
-                "description": "Rule kind. Known: parameter, derived, data_relation, derived_relation, source_relation. Any other string deserializes but fails at lowering (RuleKind::Unsupported).",
+                "description": "Rule kind. Known: parameter, interval_table, derived, data_relation, derived_relation, source_relation. Any other string deserializes but fails at lowering (RuleKind::Unsupported).",
                 "examples": [
                     "parameter",
+                    "interval_table",
                     "derived",
                     "data_relation",
                     "derived_relation",
@@ -1102,8 +1152,139 @@ fn rule_definition_schema() -> Value {
             "effective_to": date_schema(),
             "from": date_schema(),
             "to": date_schema(),
-            "formula": string_like_schema(),
-            "versions": versions
+            "formula": string_like_schema()
+        },
+        "if": {
+            "required": ["kind"],
+            "properties": { "kind": { "const": "interval_table" } }
+        },
+        "then": interval_table_rule_schema(),
+        "else": {
+            "properties": { "versions": versions }
+        }
+    })
+}
+
+/// The rest of a `rules[]` entry of `kind: interval_table`, read by
+/// [`crate::interval_table`], which refuses an unknown key in the rule, in
+/// `rows`, in a column, in a version and in a row. What `sources`,
+/// `verification` and `metadata` hold is left as open as for every other
+/// kind. What the rows must satisfy together is checked at lowering.
+fn interval_table_rule_schema() -> Value {
+    let boundary_dtypes = [
+        "Money", "money", "Rate", "rate", "Decimal", "decimal", "float", "Integer", "integer",
+        "int",
+    ];
+    let mut column_dtypes = boundary_dtypes.to_vec();
+    column_dtypes.extend([
+        "Boolean", "Bool", "boolean", "bool", "Text", "text", "String", "string", "Date", "date",
+    ]);
+    let nullable_date = json!({ "oneOf": [date_schema(), { "type": "null" }] });
+    let row = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "lower", "upper"],
+        "properties": {
+            "key": {
+                "type": "integer",
+                "minimum": i64::MIN,
+                "maximum": i64::MAX,
+                "description": "Names the row; `table.band(x)` gives it. Unique within a version."
+            },
+            "lower": {
+                "type": ["number", "string", "null"],
+                "description": "The row's lower bound; null for an open end."
+            },
+            "upper": {
+                "type": ["number", "string", "null"],
+                "description": "The row's upper bound; null for an open end."
+            },
+            "lower_inclusive": {
+                "type": "boolean",
+                "description": "Whether this row includes its lower bound, when it differs from the table's default."
+            },
+            "upper_inclusive": {
+                "type": "boolean",
+                "description": "Whether this row includes its upper bound, when it differs from the table's default."
+            },
+            "values": {
+                "type": "object",
+                "description": "One value for each of the table's columns.",
+                "additionalProperties": { "type": ["string", "number", "boolean"] }
+            }
+        }
+    });
+    let version = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["values"],
+        "oneOf": [{ "required": ["effective_from"] }, { "required": ["from"] }],
+        "not": { "required": ["effective_to", "to"] },
+        "properties": {
+            "effective_from": date_schema(),
+            "from": date_schema(),
+            "effective_to": nullable_date.clone(),
+            "to": nullable_date,
+            "values": { "type": "array", "items": row }
+        }
+    });
+    json!({
+        "additionalProperties": false,
+        "required": ["input", "boundary_dtype"],
+        "properties": {
+            // Typed above, with every kind's.
+            "name": true,
+            "kind": true,
+            "entity": true,
+            "period": true,
+            "label": true,
+            "description": true,
+            "status": true,
+            "source": true,
+            "source_url": true,
+            "sources": true,
+            "verification": true,
+            // Free-form, for other tools: the proof atoms live here.
+            "metadata": true,
+            "input": {
+                "type": "string",
+                "pattern": NON_BLANK_PATTERN,
+                "description": "What the bounds measure."
+            },
+            "boundary_dtype": {
+                "type": "string",
+                "enum": boundary_dtypes,
+                "description": "The type of `lower` and `upper`."
+            },
+            "rows": {
+                "type": ["object", "null"],
+                "additionalProperties": false,
+                "description": "Which bounds a row includes unless it says otherwise: the lower and not the upper, when this is left out.",
+                "properties": {
+                    "lower_inclusive": { "type": "boolean" },
+                    "upper_inclusive": { "type": "boolean" }
+                }
+            },
+            "allow_gaps": {
+                "type": ["boolean", "null"],
+                "description": "Whether the law leaves values between two rows uncovered. Without it a gap is refused."
+            },
+            "columns": {
+                "type": ["object", "null"],
+                "propertyNames": {
+                    "not": { "enum": crate::interval_table::RESERVED_COLUMNS }
+                },
+                "additionalProperties": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["dtype"],
+                    "properties": {
+                        "dtype": { "type": "string", "enum": column_dtypes },
+                        "unit": { "type": ["string", "null"], "pattern": NON_BLANK_PATTERN }
+                    }
+                }
+            },
+            "versions": nullable_array(version)
         }
     })
 }
@@ -1232,9 +1413,10 @@ fn rule_version_schema() -> Value {
             // string; a string is re-parsed as int/decimal/date/text). This
             // is NOT the internally-tagged {kind: …} ScalarValueSpec used by
             // the artifact — expressing it needs the bare-scalar value shape
-            // and integer-string keys below.
+            // and integer-string keys below. `values:` with nothing after it
+            // is an empty map, and reads as null here.
             "values": {
-                "type": "object",
+                "type": ["object", "null"],
                 "description": "Indexed parameter table: integer keys (as strings in JSON) to bare scalar values. Distinct from the tagged ScalarValueSpec in compiled artifacts. If any version of a rule has `values`, the loader rejects a version that has no values or that has a `formula`.",
                 "propertyNames": { "pattern": "^-?\\d+$" },
                 "additionalProperties": {

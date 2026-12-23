@@ -296,3 +296,81 @@ fn duplicates_and_typed_parse_errors_keep_their_locations() {
     let message = lower_rulespec_str(&bad).unwrap_err().to_string();
     assert!(message.contains(&original.to_string()), "{message}");
 }
+
+/// The reader has a field for each of these keys, but only an interval table
+/// reads them, so on another kind they do nothing.
+#[test]
+fn an_interval_tables_own_keys_are_unknown_on_any_other_kind() {
+    let own = ["input", "boundary_dtype", "rows", "columns", "allow_gaps"];
+    let expected = own.map(|key| format!("unknown key \"rules[0].{key}\""));
+    let expected = expected.each_ref().map(String::as_str);
+    let keys = own.map(|key| format!("{key}: x, ")).concat();
+    for rule in [
+        "kind: parameter, versions: [{from: 2025-01-01, formula: '1'}]}",
+        "kind: derived, entity: Person, dtype: Decimal, period: Year, versions: [{from: 2025-01-01, formula: '1'}]}",
+        "kind: data_relation, data_relation: {arity: 2}}",
+    ] {
+        let module =
+            |keys: &str| format!("format: rulespec/v1\nrules:\n  - {{name: p, {keys}{rule}\n");
+        exercise(&module(""), None, &[]);
+        exercise(&module(&keys), None, &expected);
+        // Nor is one of them what a misspelt key should have been.
+        let lowered = lower_rulespec_str_with_options(
+            &module("colums: x, "),
+            RuleSpecLoweringOptions { strict: false },
+        );
+        let message = lowered.unwrap().diagnostics[0].message.clone();
+        assert!(
+            message.ends_with("unknown key \"rules[0].colums\""),
+            "{message}"
+        );
+    }
+}
+
+/// An interval table reads all five and lists its rows under `values`, so the
+/// key check has nothing to say about it. Its own reader refuses a key it does
+/// not know, whether or not loading is strict.
+#[test]
+fn an_interval_table_refuses_an_unknown_key() {
+    let table = "format: rulespec/v1
+rules:
+  - name: p
+    kind: interval_table
+    input: income
+    boundary_dtype: Money
+    rows: {upper_inclusive: false}
+    columns: {rate: {dtype: Rate}}
+    allow_gaps: false
+    versions:
+      - from: 2025-01-01
+        to: 2025-12-31
+        values:
+          - {key: 1, lower: 0, upper: null, values: {rate: 0.1}}
+";
+    exercise(table, None, &[]);
+    for (module, code) in [
+        ("    input:", "stray: 1"),
+        ("    input:", "effective_from: 2025-01-01"),
+        ("    input:", "formula: '1'"),
+        ("        to:", "stray: 1"),
+        ("        to:", "formula: '1'"),
+    ]
+    .map(|(at, key)| {
+        let indent = &at[..at.len() - at.trim_start().len()];
+        (
+            table.replace(at, &format!("{indent}{key}\n{at}")),
+            "interval_table_unknown_key",
+        )
+    })
+    .into_iter()
+    .chain([(
+        table.replace(&table[table.find("        values:").unwrap()..], ""),
+        "interval_table_missing_key",
+    )]) {
+        for strict in [false, true] {
+            let options = RuleSpecLoweringOptions { strict };
+            let error = lower_rulespec_str_with_options(&module, options).unwrap_err();
+            assert!(error.to_string().contains(&format!("[{code}]")), "{error}");
+        }
+    }
+}

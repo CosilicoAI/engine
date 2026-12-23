@@ -7,11 +7,12 @@ entry per decision, most recent first.
 ## 2026-12-22 — RuleSpec reports the keys it does not know
 
 **Decision.** An unknown key in a rule or a version gives an
-`unknown_rulespec_key` diagnostic, which strict loading makes an error. When a
-rule fails to lower because it lacks something it must declare, the error also
-lists that rule's unknown keys. A YAML merge key (`<<`) is an error. So are a
-rule-level date or formula beside a non-empty `versions` list, and a version of
-a table rule that has a formula or no values.
+`unknown_rulespec_key` diagnostic, which strict loading makes an error. An
+interval table refuses one in either mode, and the keys only it takes are
+unknown on any other kind. When a rule fails to lower because it lacks something
+it must declare, the error also lists that rule's unknown keys. A YAML merge key
+(`<<`) is an error. So are a rule-level date or formula beside a non-empty
+`versions` list, and a version of a table rule that has a formula or no values.
 
 **Why.** An encoder candidate wrote the end date of a version as
 `effective_until`. The loader dropped the key, and the version never ended
@@ -55,16 +56,18 @@ fraction is a rule of its own.
 **Consequences.**
 
 - A comparison, `min`, `max`, `floor`, `ceil`, declared rounding, zero-divisor
-  check or table key downstream of an inexact quotient can change, and only
-  where the 28 digits fell on the wrong side of the exact value.
+  check, table key or choice of an interval table row downstream of an inexact
+  quotient can change, and only where the 28 digits fell on the wrong side of the
+  exact value.
 - A written value keeps the digits it had, with three exceptions. One that a
   decimal holds is written as itself: `(2 / 3) * 300` now writes `200`, not
   `200.00000000000000000000000001`. And where those digits have drifted from the
   exact value by more than one part in 10^18 (or 10^-18, for a value below
   one), the decimal nearest the exact value is written. And where a comparison,
-  branch, `min`, `max`, ranking, `floor`, `ceil`, declared rounding, table key or
-  count gives another result on the exact value than on the rounded quotients,
-  the digits that follow from the new result are written.
+  branch, `min`, `max`, ranking, `floor`, `ceil`, declared rounding, table key,
+  choice of an interval table row or count gives another result on the exact value
+  than on the rounded quotients, the digits that follow from the new result are
+  written.
 - Each number carries the decimal it used to be beside its exact value, because
   those digits are what recorded expectations hold. Writing the decimal nearest
   the exact value instead would change the last digit of some of them.

@@ -2,12 +2,13 @@
 // uses the checked helpers in engine.rs instead (see clippy.toml).
 #![deny(clippy::arithmetic_side_effects)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use rust_decimal::Decimal;
 use thiserror::Error;
 
+use crate::interval_table::IntervalTableOp;
 use crate::model::{
     ComparisonOp, DType, DataSet, Derived, DerivedSemantics, Extreme, JudgmentExpr,
     JudgmentOutcome, Period, Program, RelatedValueRef, ScalarExpr, ScalarValue, Term,
@@ -211,6 +212,32 @@ pub enum EvalError {
         parameter: String,
         key: i64,
         at: chrono::NaiveDate,
+    },
+    #[error("unknown interval table: {0}")]
+    UnknownIntervalTable(String),
+    #[error("interval table `{table}` has no version at {at}")]
+    MissingIntervalTableVersion {
+        table: String,
+        at: chrono::NaiveDate,
+    },
+    #[error(
+        "interval table `{table}` has no row that covers {value} in its version effective from {version}"
+    )]
+    IntervalTableUncovered {
+        table: String,
+        value: String,
+        version: chrono::NaiveDate,
+    },
+    /// Only in `f64` mode: a value at one of the two bounds would be read in
+    /// the other's row, so the version is not read at all.
+    #[error(
+        "interval table `{table}` cannot be read as f64 in its version effective from {version}: its bounds {lower} and {upper} are different numbers that f64 cannot tell apart; use decimal arithmetic"
+    )]
+    IntervalTableBoundsMerge {
+        table: String,
+        version: chrono::NaiveDate,
+        lower: String,
+        upper: String,
     },
     #[error("derived `{derived}` has no formula version at {at}")]
     MissingDerivedFormulaVersion {
@@ -560,6 +587,7 @@ pub(crate) enum SkippedTraceDependency {
         key: CacheKey,
         reason: TraceSkipReason,
     },
+    /// A parameter, or an interval table: no two share a name.
     Parameter {
         parameter: String,
         reason: TraceSkipReason,
@@ -575,6 +603,18 @@ pub(crate) struct ParameterTraceRead {
     pub(crate) effective_to: Option<chrono::NaiveDate>,
 }
 
+/// One interval table operation and the row it used.
+#[derive(Clone, Debug)]
+pub(crate) struct IntervalTableTraceRead {
+    pub(crate) table: String,
+    pub(crate) op: IntervalTableOp,
+    /// The exact value that chose the row; a response writes its decimal.
+    pub(crate) input: Number,
+    pub(crate) key: i64,
+    pub(crate) value: ScalarValue,
+    pub(crate) effective_from: chrono::NaiveDate,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SelectedYearTraceRead {
     pub(crate) input: String,
@@ -588,6 +628,7 @@ pub(crate) struct NodeExecutionTrace {
     pub(crate) dependencies: Vec<CacheKey>,
     pub(crate) not_evaluated_dependencies: Vec<SkippedTraceDependency>,
     pub(crate) parameter_reads: Vec<ParameterTraceRead>,
+    pub(crate) interval_table_reads: Vec<IntervalTableTraceRead>,
     pub(crate) selected_year_reads: Vec<SelectedYearTraceRead>,
 }
 
@@ -602,6 +643,10 @@ struct NodeTraceIndex {
     /// is compared by equality only, so reads sharing a parameter and key
     /// are compared in full.
     parameter_reads: HashMap<(String, i64), Vec<usize>>,
+    /// One evaluation has one period, so a table, an operation and the exact
+    /// value looked up decide the rest of a read. Two values can be written
+    /// with the same digits and lie in different rows.
+    interval_table_reads: HashMap<(String, IntervalTableOp), BTreeSet<Number>>,
 }
 
 /// The members a derived relation adds for one current entity and period:
@@ -622,6 +667,7 @@ enum TraceEffect {
     Evaluated(CacheKey),
     Skipped(SkippedTraceDependency),
     ParameterRead(ParameterTraceRead),
+    IntervalTableRead(IntervalTableTraceRead),
     SelectedYearRead(SelectedYearTraceRead),
     /// Every record resolving these derived members made, in its place.
     Members(DerivedMembersKey),
@@ -2043,6 +2089,15 @@ impl<'a> Engine<'a> {
                     trace.parameter_reads.push(read);
                 }
             }
+            TraceEffect::IntervalTableRead(read) => {
+                let inputs = index
+                    .interval_table_reads
+                    .entry((read.table.clone(), read.op.clone()))
+                    .or_default();
+                if inputs.insert(read.input.clone()) {
+                    trace.interval_table_reads.push(read);
+                }
+            }
             TraceEffect::Members(key) => self.replay_members(parent, key),
         }
     }
@@ -2331,6 +2386,10 @@ impl<'a> Engine<'a> {
                         ))
                     })?;
                 Ok(self.lookup_parameter(parameter, lookup_key, period)?)
+            }
+            ScalarExpr::IntervalTable { table, op, input } => {
+                let value = self.eval_number(input, entity_id, period, relation_context)?;
+                Ok(self.read_interval_table(table, op, value, period)?)
             }
             ScalarExpr::Add(items) => {
                 let mut total = Number::ZERO;
@@ -3120,6 +3179,33 @@ impl<'a> Engine<'a> {
             effective_from,
             effective_to,
         });
+        Ok(value)
+    }
+
+    fn read_interval_table(
+        &mut self,
+        name: &str,
+        op: &IntervalTableOp,
+        input: Number,
+        period: &Period,
+    ) -> Result<ScalarValue, EvalError> {
+        let table = self
+            .program
+            .interval_tables
+            .get(name)
+            .ok_or_else(|| EvalError::UnknownIntervalTable(name.to_string()))?;
+        let prepared = table.prepare::<Number>(op, period.start)?;
+        let (row, value) = prepared.read(&input)?;
+        let value = ScalarValue::from(value);
+        let read = IntervalTableTraceRead {
+            table: name.to_string(),
+            op: op.clone(),
+            input,
+            key: row.key,
+            value: value.clone(),
+            effective_from: prepared.version.effective_from,
+        };
+        self.record_effect(TraceEffect::IntervalTableRead(read));
         Ok(value)
     }
 
@@ -4020,7 +4106,12 @@ fn collect_scalar_trace_references(
         ScalarExpr::RoleDerived { term, name } => {
             derived.push(TraceReference::Term(*term, name.clone()));
         }
-        ScalarExpr::ParameterLookup { parameter, index } => {
+        ScalarExpr::ParameterLookup { parameter, index }
+        | ScalarExpr::IntervalTable {
+            table: parameter,
+            input: index,
+            ..
+        } => {
             parameters.push(parameter.clone());
             collect_scalar_trace_references(index, derived, parameters);
         }

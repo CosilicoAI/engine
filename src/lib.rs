@@ -15,6 +15,7 @@ mod digest;
 pub mod engine;
 mod formula;
 pub mod interface;
+pub mod interval_table;
 mod json;
 mod lazy;
 pub mod lifetime_api;

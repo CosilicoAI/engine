@@ -398,6 +398,7 @@ fn fast_mode_answers_the_shape_the_retired_blocker_named() {
                 dataset: dataset.clone(),
                 queries: queries.clone(),
                 pins: Vec::new(),
+                interval_table_overrides: vec![],
                 relation_binding: Default::default(),
             },
         )

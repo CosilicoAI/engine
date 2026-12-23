@@ -6,6 +6,10 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::interval_table::{
+    IntervalTable, IntervalTableError, IntervalTableOp, IntervalTableSpec, check_operation,
+    name_read, reject_name_collisions,
+};
 use crate::model::{
     ComparisonOp, DType, DataSet, Derived, DerivedSemantics, DerivedVersion, Extreme,
     IndexedParameter, InputRecord, Interval, JudgmentExpr, JudgmentOutcome, OverPeriodsKind,
@@ -148,6 +152,18 @@ pub enum SpecError {
     /// and dense then each fail with a type mismatch carrying this text.
     #[error("{function}() requires at least one operand")]
     EmptyExtremum { function: &'static str },
+    #[error(transparent)]
+    IntervalTable(#[from] Box<IntervalTableError>),
+    #[error(
+        "dataset input `{reference}` names interval table `{table}`; a table is law, not a dataset input; use `interval_table_overrides` to change it"
+    )]
+    IntervalTableDatasetInput { reference: String, table: String },
+}
+
+impl From<IntervalTableError> for SpecError {
+    fn from(error: IntervalTableError) -> Self {
+        Self::IntervalTable(Box::new(error))
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -167,6 +183,10 @@ pub struct ProgramSpec {
     pub relations: Vec<RelationSpec>,
     #[serde(default)]
     pub parameters: Vec<IndexedParameterSpec>,
+    /// Law whose rows are keyed by ranges of a number
+    /// ([`crate::interval_table`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interval_tables: Vec<IntervalTableSpec>,
     #[serde(default)]
     pub derived: Vec<DerivedSpec>,
     /// What the program's modules declare about their inputs, sorted by
@@ -326,6 +346,15 @@ impl ProgramSpec {
                 )?;
             }
         }
+        for table in &self.interval_tables {
+            check_name("interval table", &table.name)?;
+            check_name("interval table id", table.id.as_deref().unwrap_or_default())?;
+            check_name("interval table input", &table.input)?;
+            for (column, spec) in &table.columns {
+                check_name("interval table column", column)?;
+                check_name("unit", spec.unit.as_deref().unwrap_or_default())?;
+            }
+        }
         for relation in &self.relations {
             check_name("relation", &relation.name)?;
             for entity in &relation.slot_entities {
@@ -441,6 +470,15 @@ impl ProgramSpec {
                 validate_citation_path(&format!("parameter `{}`", parameter.name), citation_path)?;
             }
         }
+        for table in &self.interval_tables {
+            let location = format!("interval table `{}`", table.name);
+            if let Some(id) = table.id.as_deref() {
+                validate_public_rule_id(&location, id, &table.name)?;
+            }
+            if let Some(citation_path) = table.corpus_citation_path.as_deref() {
+                validate_citation_path(&location, citation_path)?;
+            }
+        }
         for derived in &self.derived {
             if let Some(id) = derived.id.as_deref() {
                 validate_public_rule_id(&format!("derived `{}`", derived.name), id, &derived.name)?;
@@ -496,6 +534,25 @@ impl ProgramSpec {
         Ok(())
     }
 
+    /// Check `tables` as this program's interval tables: what each is called,
+    /// what it holds, and every formula that reads one.
+    /// [`Self::to_program`] passes the program's own and an override passes
+    /// the ones it would put in their place, so both meet the same checks.
+    pub(crate) fn check_interval_tables(
+        &self,
+        tables: &[IntervalTableSpec],
+    ) -> Result<HashMap<String, IntervalTable>, SpecError> {
+        reject_name_collisions(self, tables)?;
+        let mut checked = Program::default();
+        for table in tables {
+            checked.add_interval_table(table.to_model()?)?;
+        }
+        for (name, id, expression) in self.expressions() {
+            expression.check_interval_tables(name, id, &checked.interval_tables)?;
+        }
+        Ok(checked.interval_tables)
+    }
+
     pub fn to_program(&self) -> Result<Program, SpecError> {
         self.to_program_with(|_| Ok(()))
     }
@@ -527,6 +584,8 @@ impl ProgramSpec {
         for parameter in &self.parameters {
             program.add_parameter(parameter.to_model()?)?;
         }
+
+        program.interval_tables = self.check_interval_tables(&self.interval_tables)?;
 
         // Units are already in `program`, so a derived rule's `rounding:` mode
         // can be resolved against its currency unit here. A rule that declares
@@ -1278,7 +1337,7 @@ impl DerivedSpec {
         let wrapper = ExpressionSize::nodes(PIN_NODES) + ExpressionSize::literal(value);
         for semantics in self.all_semantics() {
             let original = Expression::Semantics(semantics);
-            (original.runtime_size(self.id.as_deref(), None)? + wrapper)
+            (original.runtime_size(self.id.as_deref(), None, None)? + wrapper)
                 .check(MAX_EXPRESSION_SIZE, || original.location(&self.name))?;
         }
         Ok(())
@@ -1531,14 +1590,26 @@ impl Expression<'_> {
         id: Option<&str>,
         bindings: Option<&HashMap<String, String>>,
     ) -> Result<(), SpecError> {
-        self.runtime_size(id, bindings)?
+        self.runtime_size(id, bindings, None)?
             .check(MAX_EXPRESSION_SIZE, || self.location(name))
+    }
+
+    /// Check every interval table operation against the table it reads.
+    fn check_interval_tables(
+        &self,
+        name: &str,
+        id: Option<&str>,
+        tables: &HashMap<String, IntervalTable>,
+    ) -> Result<(), SpecError> {
+        self.runtime_size(id, None, Some((name, tables)))
+            .map(|_| ())
     }
 
     fn runtime_size(
         &self,
         id: Option<&str>,
         bindings: Option<&HashMap<String, String>>,
+        tables: Option<(&str, &HashMap<String, IntervalTable>)>,
     ) -> Result<ExpressionSize, SpecError> {
         let mut names = Names {
             bindings,
@@ -1551,6 +1622,7 @@ impl Expression<'_> {
             },
             // A read declares an input even without an explicit inputs block.
             origin: id.and_then(crate::model::public_rule_target),
+            tables,
             valid: Ok(()),
         };
         let size = match self {
@@ -1571,6 +1643,9 @@ struct Names<'a> {
     module: Option<&'a str>,
     /// The module whose input ids an input slot must fit.
     origin: Option<&'a str>,
+    /// This expression's owner and the program's tables, to check the
+    /// expression's table reads against.
+    tables: Option<(&'a str, &'a HashMap<String, IntervalTable>)>,
     valid: Result<(), SpecError>,
 }
 
@@ -1581,6 +1656,7 @@ impl Default for Names<'_> {
             bindings: None,
             module: None,
             origin: None,
+            tables: None,
             valid: Ok(()),
         }
     }
@@ -1591,6 +1667,26 @@ impl Names<'_> {
         if self.valid.is_ok() {
             self.valid = check_input_slot(self.origin, slot);
         }
+        self.value(slot);
+    }
+
+    /// A name read as a value, which a table's is not.
+    fn value(&mut self, name: &str) {
+        if let Some((reader, tables)) = self.tables
+            && self.valid.is_ok()
+            && tables.contains_key(name)
+        {
+            self.valid = Err(name_read(reader, name).into());
+        }
+    }
+
+    fn table_operation(&mut self, table: &str, op: &IntervalTableOp) -> ExpressionSize {
+        if let Some((reader, tables)) = self.tables
+            && self.valid.is_ok()
+        {
+            self.valid = check_operation(tables, reader, table, op).map_err(SpecError::from);
+        }
+        ExpressionSize::text(table) + op.columns().map(ExpressionSize::text).sum()
     }
 
     fn relation(&self, relation: &str) -> ExpressionSize {
@@ -1751,6 +1847,12 @@ pub enum ScalarExprSpec {
     ParameterLookup {
         parameter: String,
         index: Box<ScalarExprSpec>,
+    },
+    /// An operation on the row of an interval table that covers `input`.
+    IntervalTable {
+        table: String,
+        op: IntervalTableOp,
+        input: Box<ScalarExprSpec>,
     },
     Add {
         items: Vec<ScalarExprSpec>,
@@ -2147,7 +2249,11 @@ impl ScalarExprSpec {
                 }
                 Self::PeriodStart | Self::PeriodEnd => Size::default(),
                 Self::ParameterLookup { parameter, index } => {
+                    names.value(parameter);
                     Size::text(parameter) + index.measure(names)
+                }
+                Self::IntervalTable { table, op, input } => {
+                    names.table_operation(table, op) + input.measure(names)
                 }
                 Self::Add { items } | Self::Max { items } | Self::Min { items } => {
                     sum(items, names)
@@ -2221,7 +2327,9 @@ impl ScalarExprSpec {
             | Self::RoleDerived { .. }
             | Self::PeriodStart
             | Self::PeriodEnd => false,
-            Self::ParameterLookup { index, .. } => index.deeper_than(below),
+            Self::ParameterLookup { index: item, .. } | Self::IntervalTable { input: item, .. } => {
+                item.deeper_than(below)
+            }
             Self::Add { items } | Self::Max { items } | Self::Min { items } => {
                 items.iter().any(|item| item.deeper_than(below))
             }
@@ -2277,6 +2385,11 @@ impl ScalarExprSpec {
             Self::ParameterLookup { parameter, index } => Ok(ScalarExpr::ParameterLookup {
                 parameter: parameter.clone(),
                 index: Box::new(index.to_model()?),
+            }),
+            Self::IntervalTable { table, op, input } => Ok(ScalarExpr::IntervalTable {
+                table: table.clone(),
+                op: op.clone(),
+                input: Box::new(input.to_model()?),
             }),
             Self::Add { items } => Ok(ScalarExpr::Add(
                 items
@@ -2819,6 +2932,14 @@ impl InputRecordSpec {
                         parameter: parameter.name.clone(),
                     };
                 }
+                if let Some(table) = program.interval_tables.values().find(|table| {
+                    table.name == self.name || table.id.as_deref() == Some(&self.name)
+                }) {
+                    return SpecError::IntervalTableDatasetInput {
+                        reference: self.name.clone(),
+                        table: table.name.clone(),
+                    };
+                }
                 SpecError::InvalidDatasetInputReference {
                     reference: self.name.clone(),
                 }
@@ -3034,7 +3155,7 @@ mod expression_depth_tests {
             vec![*first, *second]
         };
         let clause = |rng: &mut Rng| (rng.below(3) > 0).then(|| Box::new(judgment(rng, size - 1)));
-        match rng.below(22) {
+        match rng.below(23) {
             0 => ScalarExprSpec::ParameterLookup {
                 parameter: "p".into(),
                 index: deep(rng),
@@ -3118,6 +3239,11 @@ mod expression_depth_tests {
                 where_clause: clause(rng),
             },
             20 => ScalarExprSpec::CalendarYearsToMonths { years: deep(rng) },
+            21 => ScalarExprSpec::IntervalTable {
+                table: "t".into(),
+                op: IntervalTableOp::Marginal { column: "c".into() },
+                input: deep(rng),
+            },
             _ => scalar(rng, 0),
         }
     }
@@ -3200,7 +3326,8 @@ mod expression_depth_tests {
             | ScalarExprSpec::RoleDerived { .. }
             | ScalarExprSpec::PeriodStart
             | ScalarExprSpec::PeriodEnd => 0,
-            ScalarExprSpec::ParameterLookup { index, .. } => scalar_depth(index),
+            ScalarExprSpec::ParameterLookup { index, .. }
+            | ScalarExprSpec::IntervalTable { input: index, .. } => scalar_depth(index),
             ScalarExprSpec::Add { items }
             | ScalarExprSpec::Max { items }
             | ScalarExprSpec::Min { items } => deepest(&items.iter().collect::<Vec<_>>()),
@@ -3491,7 +3618,8 @@ mod expression_size_tests {
             | ScalarExpr::RoleDerived { .. }
             | ScalarExpr::PeriodStart
             | ScalarExpr::PeriodEnd => 0,
-            ScalarExpr::ParameterLookup { index, .. } => scalar_nodes(index),
+            ScalarExpr::ParameterLookup { index, .. }
+            | ScalarExpr::IntervalTable { input: index, .. } => scalar_nodes(index),
             ScalarExpr::Add(items) | ScalarExpr::Max(items) | ScalarExpr::Min(items) => {
                 items.iter().map(scalar_nodes).sum()
             }

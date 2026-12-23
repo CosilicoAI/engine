@@ -879,6 +879,17 @@ impl Number {
         }
     }
 
+    /// The number as an error message names it. A fraction says that it is
+    /// one, because its digits can be those of a bound it is not equal to.
+    pub(crate) fn described(&self) -> String {
+        let digits = self.written().normalize();
+        if self.held().is_some() {
+            digits.to_string()
+        } else {
+            format!("a fraction written as {digits}")
+        }
+    }
+
     #[inline]
     pub(crate) fn is_zero(&self) -> bool {
         match self {

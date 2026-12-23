@@ -26,6 +26,30 @@ processes queries and their outputs in request order.
   (`parameter_key_shape`). A parameter's name and public id must each be
   distinct from every derived rule's name and public id
   (`parameter_derived_collision`).
+- **An interval table operation reads one row.** It evaluates its input as a
+  number, takes the table version covering the period's start, as a parameter
+  lookup does, and then the row that covers the exact value. Compilation has
+  checked that no two rows cover one value. A value no row covers fails
+  naming the table and the value, and a period no version covers fails as it
+  does for a parameter. `band` yields an integer, `value` its column's dtype
+  (a whole number in a decimal column is a decimal), `lower` and `upper` the
+  type of the table's bounds, and `interpolate` and `marginal` decimals.
+  `interpolate` returns the row's own values at its ends and
+  `start + (end - start) * (x - lower) / (upper - lower)` between them. A row
+  of one value has one end, and gives its `start`.
+  `marginal` adds the lower rows' full slices, lowest first, and then the
+  covering row's rate times `x - lower`. Either can give an
+  [exact fraction](#exact-fractions): `interpolate` divides, and `marginal` keeps
+  one it is given. The trace lists each operation once for each exact value it
+  looked up, with the row it used, and for `marginal` the rows below it, under
+  `interval_table_reads`. It writes the value as a decimal. A table cannot be
+  queried as an output.
+  Dense `f64` mode compares the value and the bounds as `f64`, so an amount
+  within rounding of a bound can land on either side of it, as for every
+  comparison there. When two different bounds of a version become one `f64`,
+  that mode cannot say which of their rows a value is in. The first operation
+  that uses the version then fails, whatever the value is, and names the
+  table, the version and the two bounds. Decimal arithmetic reads the version.
 - **Member outputs are evaluated per instance.** When input records give the
   query id a single kind and a requested rule belongs to another entity kind,
   Explain tries each id the dataset identifies with the rule's kind.
@@ -168,9 +192,10 @@ processes queries and their outputs in request order.
   the final step to end at the candidate's kind
   (`tests/relation_paths_surface.rs`, `tests/relation_paths.rs`).
 - **An error fails the (query, output) it occurs in.** Division by zero, a
-  missing input, a missing parameter cell, a non-integral parameter key and a
-  type error are all errors of the evaluation that reaches them. Nothing that
-  evaluation does not reach can fail it.
+  missing input, a missing parameter cell, a non-integral parameter key, a
+  value no interval table row covers and a type error are all errors of the
+  evaluation that reaches them. Nothing that evaluation does not reach can
+  fail it.
 - **Once a request passes validation and dataset binding, it fails if and
   only if any of its (query, output) evaluations fails,** and the reported
   error is the first failure in query order, then output order. Validation
@@ -201,10 +226,11 @@ everything below holds in all three. `f64` dense stays inexact.
   hands on. `(2 / 3) * 300` is 200, whether `2 / 3` is written there or is its
   own rule.
 - **The exact value decides.** Comparisons, `min` and `max`, `floor` and `ceil`,
-  declared rounding, the zero-divisor check, table keys, and the counts of
-  `sum_top_n_over_periods` and `calendar_years_to_months` all read it. No
-  comparison has a tolerance.
-- **Only division makes a fraction.** Two values that decimals hold add, subtract
+  declared rounding, the zero-divisor check, table keys, the row of an interval
+  table, and the counts of `sum_top_n_over_periods` and
+  `calendar_years_to_months` all read it. No comparison has a tolerance.
+- **Only division makes a fraction,** the one inside an interval table's
+  `interpolate` included. Two values that decimals hold add, subtract
   and multiply as those decimals, however they were computed: a result that
   needs more than 28 digits is rounded, and the rounded value is the exact one
   from then on. A program that does not divide computes in decimals throughout.
@@ -228,13 +254,15 @@ everything below holds in all three. `f64` dense stays inexact.
     and is written as `0.1428571428571428571428571429`; its rounded quotients
     give a value near `-0.857`.
   - A comparison, a branch, a `min`, a `max`, a ranking, `floor`, `ceil`, declared
-    rounding, a table key and a count are decided on the exact value. Where that
-    gives another result than the rounded quotients did, the digits written are
-    those that follow from the new result. `ceil((2 / 3) * 300) / 7` is 200
-    sevenths, where the rounded quotients gave 201.
-- **A written value read back is a decimal.** Inputs, parameter values, literals
-  and pins are decimals. Passing a written fraction back as an input, or pinning
-  a rule to one, gives the 28 digits and not the fraction.
+    rounding, a table key, the row of an interval table and a count are decided on
+    the exact value. Where that gives another result than the rounded quotients
+    did, the digits written are those that follow from the new result.
+    `ceil((2 / 3) * 300) / 7` is 200 sevenths, where the rounded quotients gave
+    201.
+- **A written value read back is a decimal.** Inputs, parameter values, the bounds
+  and cells of interval tables, literals and pins are decimals. Passing a written
+  fraction back as an input, or pinning a rule to one, gives the 28 digits and not
+  the fraction.
 - **Size is bounded.** A result beyond the decimal range (about 7.9 * 10^28)
   fails with `ArithmeticOverflow`, as it does for decimals. A result whose
   denominator, in lowest terms, is longer than 4,096 bits is rounded to the
@@ -366,9 +394,9 @@ cannot change a result. It scans every branch, so a listed construct that only
 dead branches reach still runs on the fast path. It does not look inside
 relation aggregations (`count`, `sum`, `min`/`max`, `only`), which fast
 evaluates row by row on the explain interpreter; one that yields a date sends
-the request to explain. Date values are not listed either (date literals, date inputs
-and date-valued parameters), although fast declines them when a live row
-reaches them.
+the request to explain. Date values are not listed either (date literals,
+date inputs, and date-valued parameters and interval table columns), although
+fast declines them when a live row reaches them.
 
 ## Dense contract
 
@@ -505,7 +533,9 @@ example). Such an `n` has no per-period value, so it is evaluated once in the
 lifetime context with caches of its own: values inside its reductions keep each
 period, a bare input outside them must be period-invariant as for any lifetime
 value, and a parameter lookup outside them is made in every period and must
-agree, failing the row with `OverPeriodsTopNPeriodVarying` otherwise. In the
+agree, failing the row with `OverPeriodsTopNPeriodVarying` otherwise. An
+interval table operation outside them is made in every period and must agree
+in the same way. In the
 lifetime context, requested outputs and derived rules referenced outside a
 reduction are checked against the reference period's start: the chronologically
 last supplied period. A row that reaches a

@@ -47,8 +47,8 @@ rules:
 Rule records share these fields:
 
 - `name` — the identifier other formulas use to reference the rule.
-- `kind` — `parameter`, `derived`, `data_relation`, `derived_relation`, or
-  `source_relation`. [rulespec.md](rulespec.md) documents each kind's
+- `kind` — `parameter`, `interval_table`, `derived`, `data_relation`,
+  `derived_relation`, or `source_relation`. [rulespec.md](rulespec.md) documents each kind's
   semantics and required sub-blocks.
 - `entity` — the entity kind a `derived` rule is computed for (for example
   `Person`, `Household`, `TaxUnit`).
@@ -59,19 +59,24 @@ Rule records share these fields:
   [rulespec.md](rulespec.md) on source pinning).
 - `versions` — dated entries. Each version has `effective_from`, an optional
   inclusive `effective_to`, and either a `formula` (expression source) or,
-  for indexed parameters, a `values` table.
+  for indexed parameters and interval tables, `values`.
 
 The loader rejects YAML merge keys (`<<`) anywhere, including inside
 `metadata`. Write the supplied fields explicitly. With a non-empty `versions`
 list, put dates (`effective_from` or `from`, `effective_to` or `to`) and
 `formula` on the entries only. If any entry has `values`, every entry must
 have a non-empty `values` table and none may have a `formula`. An empty
-(null) field counts as absent.
+(null) field counts as absent. An `interval_table` rule is stricter: it takes no
+rule-level date and no `formula`, not even an empty one, and every entry must
+list its rows under `values`.
 
 Unknown rule and version keys produce an `unknown_rulespec_key` warning
-with the module, rule and key path. For example, use `effective_to` for
+with the module, rule and key path, except in an `interval_table` rule, which
+[refuses them](#interval-tables). For example, use `effective_to` for
 the end date. A misspelling such as `effective_until` has no effect. Put tool
-records such as `proof` inside rule `metadata`.
+records such as `proof` inside rule `metadata`. The keys that only an interval
+table takes (`input`, `boundary_dtype`, `rows`, `columns` and `allow_gaps`) are
+unknown on a rule of any other kind.
 
 A rule may fail to lower because it lacks something it must declare: its `kind`,
 a formula version, a start date, `indexed_by`, its relation block, or a field of
@@ -280,6 +285,174 @@ rules:
         formula: eitc_phase_in_rates[eitc_capped_child_count]
 ```
 
+## Interval tables
+
+An `interval_table` rule holds a table whose rows are ranges of a number: a
+tax rate schedule, or a percentage that depends on income. The bounds and the
+values stay data that a reform can change, and a formula asks the table for
+the row that covers a value. The numbers in this example are made up.
+
+```yaml
+format: rulespec/v1
+rules:
+  - name: levy_schedule
+    kind: interval_table
+    entity: Household
+    period: Year
+    input: taxable_income
+    boundary_dtype: Money
+    source: Example Levy Act, section 3
+    rows:
+      lower_inclusive: true
+      upper_inclusive: false
+    columns:
+      rate:
+        dtype: Rate
+      credit_at_start:
+        dtype: Money
+        unit: USD
+      credit_at_end:
+        dtype: Money
+        unit: USD
+    versions:
+      - effective_from: '2026-01-01'
+        values:
+          - key: 1
+            lower: 0
+            upper: 10000
+            values: { rate: 0.1, credit_at_start: 500, credit_at_end: 500 }
+          - key: 2
+            lower: 10000
+            upper: 40000
+            upper_inclusive: true
+            values: { rate: 0.2, credit_at_start: 500, credit_at_end: 0 }
+          - key: 3
+            lower: 40000
+            lower_inclusive: false
+            upper: 1000000
+            values: { rate: 0.3, credit_at_start: 0, credit_at_end: 0 }
+  - name: levy
+    kind: derived
+    entity: Household
+    dtype: Money
+    unit: USD
+    period: Year
+    versions:
+      - effective_from: '2026-01-01'
+        formula: levy_schedule.marginal(taxable_income, "rate")
+  - name: credit
+    kind: derived
+    entity: Household
+    dtype: Money
+    unit: USD
+    period: Year
+    versions:
+      - effective_from: '2026-01-01'
+        formula: levy_schedule.interpolate(taxable_income, "credit_at_start", "credit_at_end")
+```
+
+The rule's own keys are:
+
+- `input` (required): text that says what the bounds measure. It names no
+  input slot and restricts no formula; each operation says what it looks up.
+- `boundary_dtype` (required): `Integer` or a decimal dtype.
+- `rows`: which bounds a row includes unless it says otherwise. Without it a
+  row includes its lower bound and not its upper.
+- `columns`: each column's `dtype` (any but `Judgment`, and here a misspelt
+  dtype is an error) and optional `unit`. No column can be named
+  `corpus_citation_path`, `corpus_citation_paths`, `source_sha256` or
+  `source_verification` (`interval_table_reserved_column`). The engine checks
+  the first three as provenance wherever they stand in a module, and all four
+  wherever they stand in an artifact, so a column of that name would be read
+  as a citation.
+- `allow_gaps`: `true` when the law leaves values between two rows
+  uncovered.
+- `versions`: each with a list of rows under `values`. A row has a whole
+  number `key`, `lower`, `upper`, and one value for each column under
+  `values`. `lower: null` or `upper: null` is an open end; leaving the key
+  out is an error. `lower_inclusive` and `upper_inclusive` on a row replace
+  the table's setting for that row. Put a number of more than 15 digits in
+  quotes: YAML reads a bare one with a decimal point as a floating-point
+  number, here as under a parameter's `values`.
+
+The rule also takes the descriptive keys every kind has: `entity`, `period`,
+`label`, `description`, `status`, `source`, `source_url`, `sources`,
+`verification` and `metadata`, which holds proof atoms. `entity` and `period`
+restrict nothing.
+
+Every other kind warns about a key it does not know. This one refuses it
+(`interval_table_unknown_key`) in five places: the rule, `rows`, a column, a
+version and a row. What `sources`, `verification` and `metadata` hold is not
+checked for unknown keys, as in every other kind.
+
+Rows may be written in any order. Compilation refuses a version whose rows
+do not cover each value once, and names the table, the version and the rows:
+
+| Code | What is wrong |
+|---|---|
+| `interval_table_duplicate_key` | two rows have one key |
+| `interval_table_overlapping_rows` | two rows both cover some value |
+| `interval_table_shared_endpoint` | two adjacent rows both include the bound they share |
+| `interval_table_gap` | a value between two rows is in neither, and `allow_gaps` is not `true` |
+| `interval_table_inverted_bounds` | a row's lower bound is above its upper bound |
+| `interval_table_empty_row` | a row covers no value |
+| `interval_table_open_ends` | two rows leave the same side open |
+| `interval_table_bound_type` | a bound is not a number of the table's `boundary_dtype` |
+| `interval_table_missing_column`, `interval_table_extra_column` | a row's values are not the table's columns |
+| `interval_table_value_type` | a value is not of its column's dtype, or is a date outside 0000-01-01 to 9999-12-31 |
+
+Between the rows of an `Integer` table only whole numbers count, so 1 to 10
+and 11 to 20, each with both ends included, have no gap. A fractional value
+between them is in no row, so round the value first if the law does.
+
+A formula reads a table with these operations. The first argument is any
+scalar expression; column names are string literals.
+
+| Operation | Gives | Refused at compile time when |
+|---|---|---|
+| `table.band(x)` | the `key` of the row that covers `x` | |
+| `table.value(x, "column")` | that row's value | |
+| `table.interpolate(x, "start", "end")` | the row's `start` at its lower bound, its `end` at its upper bound, and the straight line between; a row of one value gives its `start` | any row has an open end |
+| `table.lower(x)`, `table.upper(x)` | that row's bound | any row leaves that side open |
+| `table.marginal(x, "rate")` | each row's rate times the part of `x` inside the row, added up from the lowest row | the lowest row has no lower bound, a row does not start where the one below it ends, or two rows meet at a bound that neither includes |
+
+`marginal` needs each row to start at the bound where the row below it ends, and
+one of the two to include that bound. Some tables compile without this: one with
+`allow_gaps: true`, and an `Integer` table whose rows run from 1 to 10 and from
+11 to 20. A formula that reads such a table with `marginal` is refused as
+`interval_table_marginal_gap`, because nothing gives a rate for what lies
+between the two rows. A table with a gap it does not declare is refused as
+`interval_table_gap`, whatever reads it.
+
+`interpolate`'s two columns and `marginal`'s column must hold numbers. Which
+row a value meets is known only when the formula runs, so one open row
+anywhere in a table refuses every `interpolate` of it: give the row the bound
+its source implies, such as 0 for a share of income, or keep the open row in
+a table of its own.
+
+The exact value of `x` picks the row. With a bound of
+`0.3333333333333333333333333333`, `1 / 3` is above it, though the two are written
+with the same digits. `interpolate` divides, so it can give a fraction, and
+`marginal` can give one when `x` is one. Both hand it on as an
+[exact fraction](execution-semantics.md#exact-fractions). The bounds and the
+numbers in the cells are never fractions, only decimals.
+
+A value no row covers, below the lowest row or above the highest included, is
+an error that names the table and the value, never zero: `levy` above fails
+for a negative income, so a formula that means "no tax below zero" says so
+with `levy_schedule.marginal(max(0, taxable_income), "rate")`. An operation
+is a value and not a judgment, so a `Bool` column is compared, as in
+`table.value(x, "exempt") == true`. A table's name is not a value, so a
+formula that reads it any other way does not compile, and a table shares its
+name with no parameter, rule or relation. In a program or an artifact that did
+not come from modules, one table's name could also be another's public id. A
+reference to it would name two tables, so such a program does not compile or
+load (`interval_table_ambiguous_reference`), whichever table comes first.
+
+`tests/interval_table.rs` and `tests/interval_table_properties.rs` check
+these rules. [Reforming an interval table](rulespec.md#reforming-an-interval-table)
+describes how to change one without editing its module.
+
 ## Operators
 
 Binary and unary operators, loosest-binding first (the parser's precedence
@@ -400,6 +573,7 @@ rules:
 | `min_where(relation, field, predicate_field)` | 3 | least `field` over related entities whose `predicate_field` holds; fails when there is none |
 | `max_where(relation, field, predicate_field)` | 3 | greatest `field` over related entities whose `predicate_field` holds; fails when there is none |
 | `only(relation.field)` | 1 | `field` of the one related entity; fails when there are none or several |
+| `table.band(x)`, `table.value(x, "column")`, ... | 1 to 3 | read an [interval table](#interval-tables) |
 | `sum_over_periods(x)` | 1 | sum `x` across the entity's own periods |
 | `max_over_periods(x)` | 1 | maximum of `x` across periods |
 | `count_over_periods(x)` | 1 | period count of `x` |
@@ -663,11 +837,11 @@ Every `effective_from` and `effective_to` a rule declares must lie between
 rule-level pair, which dates a rule that has no `versions:` list. A rule-level
 date beside such a list is an error, since the list gives the dates. The loader
 writes the version dates of a derived rule or a parameter into the formula
-source it generates, which spells a year in four digits. A table writes only
-its first version's `effective_from`, and a relation writes none. The engine
-checks every date anyway, so one rule holds for every kind. A date outside the
-range, such as `'+10000-01-01'`, fails with a date error, never a formula parse
-error:
+source it generates, which spells a year in four digits. A parameter table
+writes only its first version's `effective_from`, and an interval table and a
+relation write none. The engine checks every date anyway, so one rule holds for
+every kind. A date outside the range, such as `'+10000-01-01'`, fails with a
+date error, never a formula parse error:
 
 ```text
 RuleSpec file `<memory>` rule `subject` has effective_from +10000-01-01, outside the dates a RuleSpec version can take (0000-01-01 to 9999-12-31)
@@ -679,6 +853,16 @@ place each can hold a date. The loader does not check the range on a rule whose
 `kind` it does not support, so a date outside it does not hide that error.
 Another mistake in the rule can still come first, such as a rule-level date
 beside a `versions:` list.
+
+A date in a column of an interval table must lie in the same range, and so must
+the dates of a table's versions in an artifact or an override. One outside it
+fails as `interval_table_value_type` in a column and as
+`interval_table_version_dates` in a version.
+
+Python's own dates start in year 1, so the Python client cannot load an
+artifact whose interval table has a version dated in year 0, or name that
+version in an override. It also refuses a whole response when an explanation in
+it read such a version.
 
 ## Nesting depth and size
 
@@ -803,7 +987,7 @@ artifacts, the graph viewer, wasm hosts — actually traverse; the generated
 JSON Schemas give exact field shapes.
 
 Scalar kinds: `literal`, `input`, `input_for_year`, `derived`,
-`parameter_lookup`, `add`, `sub`, `mul`, `div`, `max`, `min`, `ceil`,
+`parameter_lookup`, `interval_table`, `add`, `sub`, `mul`, `div`, `max`, `min`, `ceil`,
 `floor`, `calendar_years_to_months`, `period_start`, `period_end`,
 `date_add_days`, `date_add_months`, `date_add_years`, `days_between`, `only_related`, `single_related`,
 `count_related`, `sum_related`, `extreme_related`, `if`, `no_match`,
@@ -817,6 +1001,11 @@ The wire schemas (execution requests, compiled artifacts) also admit
 `input_or_else`, an input read with a fallback value, for hand-built
 ProgramSpec programs. No RuleSpec construct lowers to it, and RuleSpec
 refuses rule-level defaults.
+
+An `interval_table` node has the `table`'s name, the `input` expression and an
+`op`, itself tagged with a `kind`: `band`, `value` (with `column`),
+`interpolate` (with `start` and `end`), `lower`, `upper` or `marginal` (with
+`column`).
 
 Literal values carry their own `kind`: `bool`, `integer`, `decimal`, `text`,
 or `date`.

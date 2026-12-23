@@ -26,6 +26,7 @@ use crate::engine::{
     relation_construct_outside_derived_relation, relation_member_outside_derived_relation,
     relation_role_outside_derived_relation,
 };
+use crate::interval_table::{IntervalTableOp, TableValue};
 use crate::lazy::{RowErrors, RowMask};
 use crate::model::{
     ComparisonOp, DataSet, DerivedSemantics, JudgmentExpr, JudgmentOutcome, Period, Program,
@@ -902,6 +903,9 @@ impl<'a> BulkEvaluator<'a> {
             ScalarExpr::ParameterLookup { parameter, index } => {
                 self.eval_parameter_lookup(parameter, index, mask)
             }
+            ScalarExpr::IntervalTable { table, op, input } => {
+                self.eval_interval_table(table, op, input, mask)
+            }
             ScalarExpr::Add(items) => {
                 let mut errors = RowErrors::new();
                 let mut live = mask.clone();
@@ -1171,6 +1175,35 @@ impl<'a> BulkEvaluator<'a> {
                 return Err(unsupported("date parameter values").into());
             }
             entries.push((row, value.clone()));
+        }
+        Ok((ScalarColumn::from_entries(self.len(), entries)?, errors))
+    }
+
+    fn eval_interval_table(
+        &mut self,
+        name: &str,
+        op: &IntervalTableOp,
+        input: &'a ScalarExpr,
+        mask: &RowMask,
+    ) -> Flow<Scalars> {
+        let mut errors = RowErrors::new();
+        let (values, live) = self.eval_number_operand(input, mask, &mut errors)?;
+        let table = self
+            .program
+            .interval_tables
+            .get(name)
+            .ok_or_else(|| EvalError::UnknownIntervalTable(name.to_string()))
+            .and_then(|table| table.prepare::<Number>(op, self.period.start));
+        let mut entries = Vec::with_capacity(live.count());
+        for row in live.rows() {
+            let read = table.as_ref().map_err(EvalError::clone);
+            match read.and_then(|table| table.read(&values.get(row))) {
+                Ok((_, TableValue::Date(_))) => {
+                    return Err(unsupported("date values").into());
+                }
+                Ok((_, value)) => entries.push((row, value.into())),
+                Err(error) => errors.record(row, error),
+            }
         }
         Ok((ScalarColumn::from_entries(self.len(), entries)?, errors))
     }

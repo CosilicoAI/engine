@@ -183,6 +183,229 @@ fn known_rule_kinds_validate() {
     }
 }
 
+/// An `interval_table` is the one kind whose keys are closed, so the schema
+/// closes them for that kind alone. A table whose rows are wrong together, by
+/// a gap or an overlap, still deserializes.
+#[test]
+fn an_interval_table_is_closed_at_every_level_and_only_there() {
+    let v = module_validator();
+    let good = "format: rulespec/v1\nrules:\n  - name: bands\n    kind: interval_table\n    input: x\n    boundary_dtype: Money\n    rows: { lower_inclusive: true }\n    columns:\n      rate: { dtype: Rate, unit: null }\n    versions:\n      - effective_from: '2020-01-01'\n        values:\n          - key: 1\n            lower: 0\n            upper: null\n            values: { rate: 0.1 }\n";
+    assert_agrees(&v, "good", good);
+    assert!(engine_deserializes(good));
+    let edits = [
+        ("columns:\n", "columsn: 1\n    columns:\n"),
+        ("columns:\n", "dtype: Rate\n    columns:\n"),
+        ("columns:\n", "allow_gaps: true\n    columns:\n"),
+        ("columns:\n", "allow_gaps: maybe\n    columns:\n"),
+        (
+            "columns:\n",
+            "source: here\n    metadata: { any: 1 }\n    columns:\n",
+        ),
+        ("    input: x\n", ""),
+        ("input: x", "input: 3"),
+        ("input: x", "input: ' '"),
+        ("Money", "Text"),
+        ("Money", "money"),
+        ("Money", "Integer"),
+        ("dtype: Rate", "dtype: Rates"),
+        ("dtype: Rate", "dtype: Judgment"),
+        ("dtype: Rate, ", ""),
+        ("unit: null", "units: USD"),
+        ("lower_inclusive: true", "lower_inclusive: 1"),
+        ("lower_inclusive: true", "inclusive: true"),
+        (
+            "        values:\n",
+            "        formula: '1'\n        values:\n",
+        ),
+        (
+            "        values:\n",
+            "        effective_to: null\n        values:\n",
+        ),
+        ("effective_from: '2020-01-01'", "effective_to: '2020-01-01'"),
+        ("key: 1", "key: one"),
+        ("key: 1", "key: 1.5"),
+        ("key: 1", "key: -1"),
+        ("key: 1", "key: 9223372036854775808"),
+        ("key: 1", "id: 1"),
+        ("            lower: 0\n", ""),
+        ("            upper: null\n", ""),
+        ("lower: 0", "lower: zero"),
+        ("lower: 0", "lower: '0'"),
+        ("lower: 0", "lower: true"),
+        ("lower: 0", "lower: -5.5"),
+        (
+            "            upper: null\n",
+            "            upper: null\n            upper_inclusive: null\n",
+        ),
+        (
+            "            upper: null\n",
+            "            upper: null\n            upper_inclusive: true\n",
+        ),
+        (
+            "            upper: null\n",
+            "            upper: null\n            inclusive: true\n",
+        ),
+        ("{ rate: 0.1 }", "{ rate: null }"),
+        ("{ rate: 0.1 }", "{ rate: high }"),
+        ("{ rate: 0.1 }", "{ rate: [0.1] }"),
+        ("{ rate: 0.1 }", "{}"),
+        ("{ rate: 0.1 }", "{ rate: 0.1, other: 1 }"),
+        ("{ rate: 0.1 }", "[]"),
+    ];
+    for (from, to) in edits {
+        assert!(good.contains(from), "`{from}` is in the module");
+        assert_agrees(&v, &format!("{from} -> {to}"), &good.replacen(from, to, 1));
+    }
+    // A list left empty reads as an empty one, for every kind. `serde_yaml`
+    // refuses a written `null` there, which the parsed document can't tell
+    // from an empty value.
+    let versions = &good[good.find("    versions:").expect("versions")..];
+    for to in [
+        "",
+        "    versions: []\n",
+        "    versions:\n",
+        "    versions: {}\n",
+    ] {
+        assert_agrees(&v, to, &good.replace(versions, to));
+    }
+
+    // Another kind still takes a key it does not read.
+    for extra in [
+        "input: 3",
+        "columns: x",
+        "rows: []",
+        "allow_gaps: maybe",
+        "colunms: 1",
+    ] {
+        for kind in ["parameter", "derived", "totally_new_kind"] {
+            assert_agrees(
+                &v,
+                extra,
+                &format!(
+                    "format: rulespec/v1\nrules:\n  - name: r\n    kind: {kind}\n    {extra}\n"
+                ),
+            );
+        }
+    }
+    for values in ["{ 0: 1 }", "[]", "[1]", "null", "3"] {
+        for kind in ["parameter", "derived"] {
+            assert_agrees(
+                &v,
+                values,
+                &format!(
+                    "format: rulespec/v1\nrules:\n  - name: r\n    kind: {kind}\n    versions:\n      - {{ effective_from: 2020-01-01, values: {values} }}\n"
+                ),
+            );
+        }
+    }
+}
+
+/// A compiled program is refused by the artifact and request schemas for the
+/// same table the loader refuses: a row key past 64 bits or of another type,
+/// bounds or cells of a type no table has, a list with nothing in it and a
+/// column named for provenance.
+#[test]
+fn the_compiled_schemas_check_an_interval_table_as_the_loader_does() {
+    use axiom_rules_engine::compile::CompiledProgramArtifact;
+    use serde_json::json;
+
+    let module = "format: rulespec/v1\nrules:\n  - name: bands\n    kind: interval_table\n    input: x\n    boundary_dtype: Money\n    columns: { rate: { dtype: Rate } }\n    versions:\n      - effective_from: '2020-01-01'\n        values:\n          - { key: 1, lower: 0, upper: null, values: { rate: 0.1 } }\n";
+    let artifact = CompiledProgramArtifact::from_rulespec_str(module).expect("it compiles");
+    let good = serde_json::to_value(artifact).unwrap();
+    let validators = |file: &str| {
+        let published = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("schemas")
+            .join(file);
+        let published = std::fs::read_to_string(published).expect("the schema is published");
+        let generated = all_schemas()
+            .into_iter()
+            .find(|named| named.file_name == file)
+            .expect("the schema is generated");
+        [
+            serde_json::from_str::<Value>(&published).expect("it is JSON"),
+            generated.schema,
+        ]
+        .map(|schema| jsonschema::draft7::new(&schema).expect("the schema compiles"))
+    };
+    let artifact_schemas = validators("compiled-artifact.v3.schema.json");
+    let request_schemas = validators("execution-request.v1.schema.json");
+    let check = |label: &str, artifact: &Value, expected: bool| {
+        assert_eq!(
+            CompiledProgramArtifact::from_json_str(&artifact.to_string()).is_ok(),
+            expected,
+            "loader: {label}"
+        );
+        let request = json!({
+            "mode": "explain", "program": artifact["program"],
+            "dataset": { "inputs": [], "relations": [] }, "queries": []
+        });
+        for schema in &artifact_schemas {
+            assert_eq!(schema.is_valid(artifact), expected, "artifact: {label}");
+        }
+        for schema in &request_schemas {
+            assert_eq!(schema.is_valid(&request), expected, "request: {label}");
+        }
+    };
+    check("as compiled", &good, true);
+    let reserved = |name: &str| json!({ name: { "dtype": "decimal" } });
+    for (path, bad) in [
+        (
+            "versions/0/values/0/key",
+            json!(9_223_372_036_854_775_808_u64),
+        ),
+        ("versions/0/values/0/key", json!("1")),
+        ("versions/0/values/0/key", json!(true)),
+        ("versions/0/values/0/key", json!(1.5)),
+        ("versions/0/values", json!([])),
+        ("versions", json!([])),
+        ("boundary_dtype", json!("text")),
+        ("boundary_dtype", json!("judgment")),
+        ("boundary_dtype", json!("bool")),
+        ("columns/rate/dtype", json!("judgment")),
+        ("columns/rate/dtype", json!("rates")),
+        ("columns", reserved("corpus_citation_path")),
+        ("columns", reserved("corpus_citation_paths")),
+        ("columns", reserved("source_sha256")),
+        ("columns", reserved("source_verification")),
+    ] {
+        let mut changed = good.clone();
+        let at = format!("/program/interval_tables/0/{path}");
+        *changed.pointer_mut(&at).expect("a place in the table") = bad.clone();
+        check(&format!("{path} = {bad}"), &changed, false);
+    }
+}
+
+/// The module schema and the engine refuse the same column names. The engine
+/// does so before it reads the rules, so not as a parse error.
+#[test]
+fn no_interval_table_column_is_named_for_provenance() {
+    let validator = module_validator();
+    let module = |column: &str| {
+        format!(
+            "format: rulespec/v1\nrules:\n  - name: bands\n    kind: interval_table\n    input: x\n    boundary_dtype: Money\n    columns: {{ {column}: {{ dtype: Rate }} }}\n    versions:\n      - effective_from: '2020-01-01'\n        values:\n          - {{ key: 1, lower: 0, upper: null, values: {{ {column}: 0.1 }} }}\n"
+        )
+    };
+    assert_agrees(&validator, "rate", &module("rate"));
+    assert!(schema_validates(&validator, &module("rate")));
+    for column in [
+        "corpus_citation_path",
+        "corpus_citation_paths",
+        "source_sha256",
+        "source_verification",
+    ] {
+        let module = module(column);
+        assert!(!schema_validates(&validator, &module), "schema: {column}");
+        let error = axiom_rules_engine::rulespec::lower_rulespec_str(&module)
+            .map(|_| ())
+            .expect_err("the engine refuses it")
+            .to_string();
+        assert!(
+            error.contains("[interval_table_reserved_column]"),
+            "engine: {error}"
+        );
+    }
+}
+
 #[test]
 fn bad_source_sha256_is_rejected_by_pattern() {
     // The engine rejects a non-64-hex sha256 in `validate_module_metadata`
