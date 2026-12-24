@@ -2199,14 +2199,14 @@ impl ExpressionSize {
     }
 }
 
-/// The nodes a [`ScalarExprSpec::Match`] adds to its parts: itself, and an `if`,
+/// The nodes a [`ScalarExprSpec::Match`] adds to itself and its parts: an `if`,
 /// a comparison and a read of the subject for each arm. Without a wildcard, the
 /// fallback and its read of the subject too, beside its copy of the patterns.
 pub(crate) fn match_nodes(arms: usize, fallback: bool) -> ExpressionSize {
     let arms = u64::try_from(arms).unwrap_or(u64::MAX);
     ExpressionSize::nodes(
         arms.saturating_mul(3)
-            .saturating_add(1 + 2 * u64::from(fallback)),
+            .saturating_add(2 * u64::from(fallback)),
     )
 }
 
@@ -2439,7 +2439,7 @@ impl ScalarExprSpec {
                 arms,
                 default,
             } => {
-                let mut left = levels;
+                let mut left = if arms.is_empty() { below } else { levels };
                 subject.deeper_than(below)
                     || arms.iter().any(|arm| {
                         left = left.saturating_sub(1);
@@ -3314,6 +3314,16 @@ mod expression_depth_tests {
                     else_expr: any(rng),
                 }
             }
+            16 if rng.below(2) == 0 => ScalarExprSpec::Match {
+                subject: any(rng),
+                arms: (0..=rng.below(3))
+                    .map(|_| MatchArmSpec {
+                        pattern: *any(rng),
+                        value: *any(rng),
+                    })
+                    .collect(),
+                default: (rng.below(2) == 0).then(|| any(rng)),
+            },
             16 => ScalarExprSpec::NoMatch {
                 subject: any(rng),
                 patterns: items(rng),
@@ -3451,6 +3461,22 @@ mod expression_depth_tests {
                 then_expr,
                 else_expr,
             } => judgment_depth(condition).max(deepest(&[then_expr, else_expr])),
+            // As `deeper_than` counts it: no level of its own, and one for
+            // each arm. This arm takes back the level `1 +` adds.
+            ScalarExprSpec::Match {
+                subject,
+                arms,
+                default,
+            } => {
+                let last = default.as_deref().map_or(2, scalar_depth) + arms.len();
+                let arms = arms.iter().enumerate().map(|(index, arm)| {
+                    index + 1 + scalar_depth(&arm.value).max(1 + scalar_depth(&arm.pattern))
+                });
+                (1 + scalar_depth(subject))
+                    .max(last)
+                    .max(arms.max().unwrap_or(0))
+                    - 1
+            }
             ScalarExprSpec::NoMatch { subject, patterns } => {
                 scalar_depth(subject).max(deepest(&patterns.iter().collect::<Vec<_>>()))
             }
@@ -3967,6 +3993,17 @@ mod expression_size_tests {
                 current_slot: 1,
                 related_slot: 0,
                 where_clause: Some(Box::new(judgment(rng, size - 1))),
+            },
+            5 if rng.below(2) == 0 => ScalarExprSpec::Match {
+                subject: Box::new(scalar(rng, size - 1)),
+                arms: vec![
+                    MatchArmSpec {
+                        pattern: lit(1),
+                        value: scalar(rng, size - 1)
+                    };
+                    2
+                ],
+                default: (rng.below(2) == 0).then(|| smaller(rng)),
             },
             5 => ScalarExprSpec::NoMatch {
                 subject: Box::new(scalar(rng, size - 1)),

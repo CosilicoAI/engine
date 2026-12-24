@@ -928,9 +928,11 @@ names and the stored UTF-8 strings of text and decimal literals and input
 defaults. Each term in a relation atom or an `exists` generator costs
 another 16 bytes.
 
-Before lowering a formula, the engine counts a copy of the `match` subject
-for each comparison. Without a wildcard the fallback also holds the
-subject and all the patterns. A wildcard-only match counts the subject
+Before lowering a formula, the engine counts each `match` as it will write it.
+A subject that is one node, such as a name, is copied into each comparison and,
+without a wildcard, into the fallback. A longer subject is held once by a
+`match` node wherever that is smaller. Without a wildcard the fallback also
+holds the patterns. A wildcard-only match counts the subject
 that lowering checks and discards.
 
 Before replacing any relation name, lowering measures each rule, dated
@@ -997,7 +999,7 @@ Scalar kinds: `literal`, `input`, `input_for_year`, `derived`,
 `parameter_lookup`, `interval_table`, `add`, `sub`, `mul`, `div`, `max`, `min`, `ceil`,
 `floor`, `calendar_years_to_months`, `period_start`, `period_end`,
 `date_add_days`, `date_add_months`, `date_add_years`, `days_between`, `only_related`, `single_related`,
-`count_related`, `sum_related`, `extreme_related`, `if`, `no_match`,
+`count_related`, `sum_related`, `extreme_related`, `if`, `match`, `no_match`,
 `over_periods`.
 
 Judgment kinds: `comparison` (with `op` one of `lt`, `lte`, `gt`, `gte`,
@@ -1017,9 +1019,12 @@ An `interval_table` node has the `table`'s name, the `input` expression and an
 Literal values carry their own `kind`: `bool`, `integer`, `decimal`, `text`,
 or `date`.
 
-Formula surface and lowered form do not map one-to-one: `match` lowers into
-nested `if` comparisons (a match without `_` ends in a `no_match` node carrying
-the subject and every pattern, which evaluates to an error), unary minus lowers into `0 - x`, chained `and`/`or`
+Formula surface and lowered form do not map one-to-one: `match` on a name lowers
+into nested `if` comparisons (a match without `_` ends in a `no_match` node
+carrying the subject and every pattern, which evaluates to an error), and `match`
+on a longer expression into one `match` node with a `subject`, `arms` of `pattern`
+and `value`, and an optional `default`, which gives the same results and evaluates
+the subject once (artifacts written before 2026-12-24 repeat it), unary minus lowers into `0 - x`, chained `and`/`or`
 operators nest as binary pairs while some sugar lowers n-ary, and Boolean
 facts lower into `== true` comparisons. Consumers should target this
 vocabulary, not the formula text. Dense execution accepts a `no_match` only as

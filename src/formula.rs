@@ -2157,7 +2157,8 @@ impl<'a> LoweringSize<'a> {
                         .as_deref()
                         .map(|default| self.scalar(default))
                         .unwrap_or_default();
-                    return subject
+                    return one
+                        + subject
                         + parts
                         + default_size
                         + match_nodes(cases.len(), default.is_none());

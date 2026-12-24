@@ -4,6 +4,21 @@ Short decision log for architecture choices. Publicly and internally, this is
 the Axiom Rules Engine; the Rust crate and executable are `axiom-rules-engine`. One
 entry per decision, most recent first.
 
+## 2026-12-24 — A `match` holds a long subject once
+
+**Decision.** `match` lowers to a new scalar node, `match`, when that is smaller
+than the `if` chain that repeats the subject. A subject that is one node keeps the
+chain, so a program that matches on a name compiles to the artifact it did.
+
+**Why.** Each arm copied the subject, and a `match` on a `match` multiplied the
+copies, so a nested one was refused for its size (#243). `exactly_one` lost its
+copies too (#244), without a change to the artifact.
+
+**Consequences.** `ScalarExprSpec` gains `Match`, and the runtime `ScalarExpr`
+gains `Match` and `MatchSubject`, so an exhaustive match needs arms for them. The
+artifact format number stays, as for earlier added kinds. An engine without the
+node refuses such an artifact when it reads the unknown `kind`.
+
 ## 2026-12-22 — RuleSpec reports the keys it does not know
 
 **Decision.** An unknown key in a rule or a version gives an

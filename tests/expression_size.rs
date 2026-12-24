@@ -1,5 +1,6 @@
 //! Check the per-expression node and payload limits before `match` lowering
-//! copies its operand. A wildcard-only match also counts the subject that lowering checks and discards. Dense reuses
+//! copies a one-node operand. A wildcard-only match also counts the subject that
+//! lowering checks and discards. Dense reuses
 //! the last arm of a match without a wildcard for its fallback.
 //!
 //! The expression cases run in child copies of this binary. The monitor
@@ -381,16 +382,13 @@ fn match_text() {
             "{error}"
         );
     };
-    // Each concrete arm copies the subject. The outer wildcard discards
+    // Each concrete arm copies a one-node subject. The outer wildcard discards
     // the entire expansion, so a check after lowering would miss it.
-    let mut subject = format!("'{}'", "x".repeat(1024 * 1024));
-    for _ in 0..11 {
-        subject = format!("(match {subject}: 'a' => 'a' 'b' => 'b' _ => '')");
-    }
+    let subject = format!("'{}'", "x".repeat(3_300_000));
     refused(
         "Integer",
-        &format!("match {subject}: _ => 0"),
-        "2,147,491,836",
+        &format!("match (match {subject}: 'a' => 'a' 'b' => 'b' _ => ''): _ => 0"),
+        "6,600,004",
     );
 
     // Without a wildcard both subject and pattern occur in the comparison
@@ -406,25 +404,29 @@ fn match_text() {
     refused("Judgment", &formula(4097), "6,400,001");
 }
 
-/// Each level has ten concrete arms and a wildcard. Lowering must refuse
-/// before copying the subject into the comparisons.
+/// Each level has ten concrete arms and a wildcard, and once multiplied its
+/// subject by ten. It now adds 52 nodes, and one evaluation.
 fn formula_match_subjects_nested() {
     let arms = (1..=10)
         .map(|arm| format!(" {arm} => {arm}"))
         .collect::<String>();
     let mut formula = "x".to_string();
-    for _ in 0..8 {
+    for _ in 0..60 {
         formula = format!("(match {formula}:{arms} _ => 0)");
     }
-    assert_refused_by_lowering(
-        "555,555,551",
-        CompiledProgramArtifact::from_rulespec_str(&rulespec("Integer", &formula))
-            .expect_err("refused"),
-    );
+    let artifact = CompiledProgramArtifact::from_rulespec_str(&rulespec("Integer", &formula))
+        .expect("compiles");
+    let program = serde_json::to_value(&artifact.program).expect("program serializes");
+    for mode in ["explain", "fast"] {
+        for (x, value) in [(7, 7), (11, 0)] {
+            let x = ("x", json!({"kind": "integer", "value": x}));
+            let expected = json!({"kind": "integer", "value": value});
+            assert_eq!(answer(mode, &program, x), Ok(expected), "{mode}");
+        }
+    }
 }
 
-/// The separate predicate lowering path must also name the relation and
-/// refuse the expansion before copying the subject.
+/// The separate predicate lowering path holds each subject once too.
 fn predicate_match_subjects_nested() {
     let arms = (1..=10)
         .map(|arm| format!(" {arm} => {arm}"))
@@ -458,15 +460,7 @@ rules:
         formula: len(snap_unit)
 "#
     );
-    let error = CompiledProgramArtifact::from_rulespec_str(&module)
-        .expect_err("refused")
-        .to_string();
-    assert!(
-        error.contains(
-            "the formula of `snap_unit` expands to 555,555,553 nodes; the limit is 99,995"
-        ),
-        "expected the lowering to refuse the predicate, got: {error}"
-    );
+    CompiledProgramArtifact::from_rulespec_str(&module).expect("compiles");
 }
 
 /// `max(x, x, ...)` of `n` operands is `n + 1` nodes: at the formula bound
@@ -554,15 +548,11 @@ fn exactly_one_near_the_size_bound() {
     );
 }
 
-/// Every nested subject has two concrete arms and a wildcard. The outer
-/// wildcard keeps only its result, but lowering still checks its subject.
+/// The wildcard keeps only its result, but lowering still checks its subject.
 fn formula_match_with_only_a_wildcard() {
-    let mut subject = "x".to_string();
-    for _ in 0..40 {
-        subject = format!("(match {subject}: 0 => 0 1 => 0 _ => 0)");
-    }
+    let subject = format!("max({})", vec!["x"; 99_995].join(", "));
     assert_refused_by_lowering(
-        "10,995,116,277,752",
+        "99,997",
         CompiledProgramArtifact::from_rulespec_str(&rulespec(
             "Integer",
             &format!("match {subject}: _ => 0"),
@@ -770,12 +760,12 @@ fn match_counts_text_before_lowering_even_in_dropped_subjects() {
 }
 
 #[test]
-fn a_formula_of_nested_match_subjects_is_refused() {
+fn a_formula_of_nested_match_subjects_answers() {
     in_capped_child("formula_match_subjects_nested");
 }
 
 #[test]
-fn a_derived_relation_predicate_of_nested_match_subjects_is_refused() {
+fn a_derived_relation_predicate_of_nested_match_subjects_compiles() {
     in_capped_child("predicate_match_subjects_nested");
 }
 

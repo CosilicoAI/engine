@@ -1832,7 +1832,7 @@
               }
             }
           ],
-          "description": "Holds when exactly one item holds. First-class in the serialized\nsurface so artifacts and graph consumers see one n-input gate;\n`to_model` lowers it to the flat Or-of-And-of-Nots expansion the\nformula sugar produced before this variant existed, so evaluation,\nshort-circuit reads, missing-input faults, and trace text are\nunchanged. Outcomes and faults also match hand-written expansions\non every input; trace TEXT does not match those byte-for-byte,\nbecause hand-chained and/or nest as binary pairs while this\nlowering is flat n-ary. Expression-level, additive to the\nserialized surface — no artifact-format-version bump.",
+          "description": "Holds when exactly one item holds. One node here and at run time. It\nreads its items in order, once each, and stops at the second that\nholds, so outcomes, reads and missing-input faults are those of the\nor-of-ands an author would write instead, except that dense can refuse\na mixed-type `if` in an item (`docs/rulespec.md`). Trace text says\n`exactly_one(...)`.",
           "properties": {
             "items": {
               "items": {
@@ -1882,6 +1882,31 @@
           "type": "object"
         }
       ]
+    },
+    "MatchArmSpec": {
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "description": "One arm of a [`ScalarExprSpec::Match`].",
+      "properties": {
+        "pattern": {
+          "$ref": "#/$defs/ScalarExprSpec"
+        },
+        "value": {
+          "$ref": "#/$defs/ScalarExprSpec"
+        }
+      },
+      "required": [
+        "pattern",
+        "value"
+      ],
+      "type": "object"
     },
     "ModuleMetadata": {
       "allOf": [
@@ -3571,6 +3596,49 @@
             "condition",
             "then_expr",
             "else_expr"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "A `match` that evaluates its subject once: the value of the first arm\nwhose pattern equals the subject, or `default`, or without one the\nerror of a `no_match`. Lowering writes a `match` this way when that is\nsmaller than an `if` chain that repeats the subject, which it writes\notherwise. Additive to the serialized surface, so there is no\nartifact-format-version bump. An engine without it refuses the\nunknown `kind` on load.",
+          "properties": {
+            "arms": {
+              "items": {
+                "$ref": "#/$defs/MatchArmSpec"
+              },
+              "type": "array"
+            },
+            "default": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ScalarExprSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "const": "match",
+              "type": "string"
+            },
+            "subject": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "subject",
+            "arms"
           ],
           "type": "object"
         },
