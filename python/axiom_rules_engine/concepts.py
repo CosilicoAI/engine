@@ -540,13 +540,15 @@ def _discover_rulespec_files(root: Path, country: str) -> list[Path]:
 
 def _validate_root_programs(programs: Path) -> None:
     """Check a root-level `programs/` as the engine does: a real directory with
-    only real directories and regular files in it. Discovery reads none of it.
-    The caller refuses a symlink at the root."""
+    only real directories and regular files in it, all with UTF-8 names.
+    Discovery reads none of it. The caller refuses a symlink at the root."""
     if not programs.exists():
         return
     if not programs.is_dir():
         raise ValueError(f"program root must be a directory: {programs}")
     for path in programs.rglob("*"):
+        if any("\ud800" <= character <= "\udfff" for character in path.name):
+            raise ValueError(f"non-UTF-8 path is forbidden: {path!r}")
         if path.is_symlink():
             raise ValueError(f"symlink is forbidden: {path}")
         if not path.is_dir() and not path.is_file():

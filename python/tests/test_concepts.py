@@ -1536,6 +1536,21 @@ IMPORTED_RULES: list[dict[str, object]] = [
         "versions": [{"effective_from": "2026-01-01", "values": {1: 10, 2: 20}}],
     },
     {
+        "name": "bands",
+        "kind": "interval_table",
+        "input": "income",
+        "boundary_dtype": "Money",
+        "columns": {"share": {"dtype": "Rate"}},
+        "versions": [
+            {
+                "effective_from": "2026-01-01",
+                "values": [
+                    {"key": 1, "lower": 0, "upper": None, "values": {"share": 0.1}}
+                ],
+            }
+        ],
+    },
+    {
         "name": "cites",
         "kind": "source_relation",
         "source_relation": {"type": "cites", "target": "us:policies/leaf"},
@@ -1552,6 +1567,7 @@ IMPORTED_RULES: list[dict[str, object]] = [
         (["us:policies/leaf#base"], "base * rate + wages", {"wages"}),
         (["us:policies/leaf"], "amounts[household_size]", {"household_size"}),
         (["us:policies/leaf"], "len(members) * wages", {"wages"}),
+        (["us:policies/leaf"], 'bands.marginal(pay, "share") + wages', {"pay", "wages"}),
         # An import brings what it imports.
         (["us:policies/middle"], "half + base + wages", {"wages"}),
         # The imported module's inputs aren't declared names: this module reads
@@ -1582,13 +1598,7 @@ def test_a_name_an_import_declares_is_not_an_input(
 
 def test_a_refused_formula_does_not_count_an_imported_name(tmp_path: Path) -> None:
     root = canonical_root(tmp_path)
-    band = {"key": 1, "lower": None, "upper": None}
-    table = {
-        "name": "bands",
-        "kind": "interval_table",
-        "versions": [{"effective_from": "2026-01-01", "values": [band]}],
-    }
-    write_module(root, "leaf", {"base": "1 + earnings"}, rules=[*IMPORTED_RULES, table])
+    write_module(root, "leaf", {"base": "1 + earnings"}, rules=IMPORTED_RULES)
     write_module(
         root,
         "top",
@@ -1802,7 +1812,7 @@ def test_concepts_skip_a_root_level_programs_folder(tmp_path: Path) -> None:
 
 
 @needs_binary
-@pytest.mark.parametrize("case", ["file", "symlink", "nested symlink", "fifo", "case"])
+@pytest.mark.parametrize("case", ["file", "symlink", "nested symlink", "fifo", "name", "case"])
 def test_concepts_refuse_the_programs_folder_the_engine_refuses(
     tmp_path: Path, case: str
 ) -> None:
@@ -1822,6 +1832,12 @@ def test_concepts_refuse_the_programs_folder_the_engine_refuses(
         case "fifo":
             programs.mkdir()
             os.mkfifo(programs / "pipe")
+        case "name":
+            programs.mkdir()
+            try:
+                (programs / os.fsdecode(b"x\xff.yaml")).write_text("")
+            except OSError:
+                pytest.skip("this file system holds only UTF-8 names")
         case "case":
             (root / "Programs").mkdir()
 
