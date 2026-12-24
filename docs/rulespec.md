@@ -93,7 +93,12 @@ date and chooses the latest version whose complete range contains that date.
 After a bounded version expires, it does not remain as a fallback: a gap before
 the next version produces the ordinary missing-parameter or missing-derived-
 version error. An `effective_to` before its `effective_from` is rejected when
-the program is compiled or a compiled artifact is loaded.
+the program is compiled or a compiled artifact is loaded. So are two versions of
+one rule that claim the same date: they start together, or one's `effective_to`
+is on or after the other's later start. A later version takes over from one
+without `effective_to`, so that is no overlap; if the later one has an end, the
+open one applies again after it. Declarations of one parameter that the compiler
+merges may overlap where they hold the same values.
 
 Explain and bulk-fast execution honor bounded derived versions directly. The
 standalone `DenseCompiledProgram` compiler continues to reject every versioned

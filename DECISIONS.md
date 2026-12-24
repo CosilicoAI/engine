@@ -4,6 +4,24 @@ Short decision log for architecture choices. Publicly and internally, this is
 the Axiom Rules Engine; the Rust crate and executable are `axiom-rules-engine`. One
 entry per decision, most recent first.
 
+## 2026-12-24 — Two versions of a rule cannot claim the same date
+
+**Decision.** A parameter or derived rule is refused when two versions start on
+the same date, or when one states an `effective_to` on or after a later
+version's start. Compiling, loading an artifact and running a request's own
+program all check it. A later version still takes over from one with no end, and
+the open one applies again after a bounded later one ends.
+
+**Why.** The last version listed won an equal start in silence, so its order
+changed a result (#124). The RuleSpec loader has refused both since #130, but a
+stored artifact or a program supplied directly was not checked. Interval tables
+already had this rule.
+
+**Consequences.** `SpecError` gains `OverlappingVersions`, so an exhaustive
+match needs an arm for it. An artifact that holds such versions no longer loads,
+in format 2 either; no module in `rulespec-us` has any. Merged declarations of a
+parameter may overlap where they hold the same values, as before.
+
 ## 2026-12-22 — RuleSpec reports the keys it does not know
 
 **Decision.** An unknown key in a rule or a version gives an
