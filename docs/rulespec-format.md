@@ -291,6 +291,15 @@ rules:
         formula: eitc_phase_in_rates[eitc_capped_child_count]
 ```
 
+A quoted cell with an exponent follows the rule's `dtype`: in a `Text` table
+`'1E2'` is a code and stays text, and in any other table it is the number 100.
+Write every code in quotes. YAML reads a cell without them as a number before
+the engine sees it, so a bare `1E2` is the number 100 in a `Text` table too, and
+a bare number that YAML itself spells with an exponent, such as `1e-7`, is
+refused there. Quoted digits without an exponent (`'100'`) are still a number in
+a `Text` table
+([#341](https://github.com/TheAxiomFoundation/axiom-rules-engine/issues/341)).
+
 ## Interval tables
 
 An `interval_table` rule holds a table whose rows are ranges of a number: a
@@ -1015,7 +1024,12 @@ An `interval_table` node has the `table`'s name, the `input` expression and an
 `column`).
 
 Literal values carry their own `kind`: `bool`, `integer`, `decimal`, `text`,
-or `date`.
+or `date`. A `decimal` holds text: plain digits, or digits with an exponent
+(`-7.6e-13`), which mean the same number written out. That holds in a dataset, a
+pin and a lifetime column, and in the `values` of a parameter or an interval
+table unless their `dtype` is `Text`. A `formula` may be one such number, unless
+its rule is `Text`; a longer formula takes no exponent. A whole number in a
+formula must fit in 64 bits, so `formula: 1e19` is refused.
 
 Formula surface and lowered form do not map one-to-one: `match` lowers into
 nested `if` comparisons (a match without `_` ends in a `no_match` node carrying

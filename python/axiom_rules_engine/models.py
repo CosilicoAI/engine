@@ -46,8 +46,11 @@ def _version_date(value: Any) -> Any:
     raise ValueError("a version's date is a date or its text, YYYY-MM-DD")
 
 
-# Decimal text as the engine reads it: no exponent, space, infinity or NaN.
-_DECIMAL = re.compile(r"[+-]?(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*)")
+# Decimal text as the engine reads it: no space, infinity or NaN. A number with
+# an exponent has digits on both sides of any point, and no underscore.
+_DECIMAL = re.compile(
+    r"[+-]?(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*|[0-9]+(?:\.[0-9]+)?[eE][+-]?[0-9]+)"
+)
 
 
 def _is_date(text: str) -> bool:

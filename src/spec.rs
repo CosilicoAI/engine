@@ -4,10 +4,8 @@
 //! is not part of the compiled program.
 
 use std::collections::{BTreeMap, HashMap};
-use std::str::FromStr;
 
 use chrono::NaiveDate;
-use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -22,6 +20,7 @@ use crate::model::{
     RelationPathStep, RelationRecord, RelationSchema, Rounding, RoundingMode, ScalarExpr,
     ScalarValue, Term, UnitDef, UnitKind,
 };
+use crate::number::read_decimal;
 
 #[derive(Debug, Error)]
 pub enum SpecError {
@@ -1860,7 +1859,7 @@ impl ScalarValueSpec {
     /// [`Self::check_literal`] without building an error.
     pub(crate) fn converts(&self) -> bool {
         match self {
-            Self::Decimal { value } => Decimal::from_str(value).is_ok(),
+            Self::Decimal { value } => read_decimal(value).is_some(),
             _ => true,
         }
     }
@@ -1869,8 +1868,8 @@ impl ScalarValueSpec {
         match self {
             Self::Bool { value } => Ok(ScalarValue::Bool(*value)),
             Self::Integer { value } => Ok(ScalarValue::Integer(*value)),
-            Self::Decimal { value } => Ok(ScalarValue::Decimal(Decimal::from_str(value).map_err(
-                |_| SpecError::InvalidDecimal {
+            Self::Decimal { value } => Ok(ScalarValue::Decimal(read_decimal(value).ok_or_else(
+                || SpecError::InvalidDecimal {
                     literal: bounded_for_error(value),
                 },
             )?)),

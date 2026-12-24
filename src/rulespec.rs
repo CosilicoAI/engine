@@ -13,9 +13,11 @@ pub use crate::formula::MAX_FORMULA_DEPTH;
 use crate::interval_table::{IntervalTableError, IntervalTableSpec};
 use crate::source::ModuleSource;
 
+use crate::formula::dtype_named;
+use crate::number::read_decimal;
 use crate::spec::{
-    DerivedSemanticsSpec, Expression, IndexedParameterSpec, InputDeclarationSpec, InputElection,
-    JudgmentExprSpec, ParameterVersionSpec, ProgramSpec, RelationDerivationSpec,
+    DTypeSpec, DerivedSemanticsSpec, Expression, IndexedParameterSpec, InputDeclarationSpec,
+    InputElection, JudgmentExprSpec, ParameterVersionSpec, ProgramSpec, RelationDerivationSpec,
     RelationPathStepSpec, RelationSpec, ScalarExprSpec, ScalarValueSpec, UnitSpec,
     bounded_for_error, check_input_slot, check_name,
 };
@@ -1508,6 +1510,7 @@ impl<'de> Deserialize<'de> for RuleDefinition {
         rule.keys = keys;
         rule.read_interval_table()
             .map_err(serde::de::Error::custom)?;
+        rule.read_exponents().map_err(serde::de::Error::custom)?;
         Ok(rule)
     }
 }
@@ -1528,6 +1531,53 @@ impl RuleDefinition {
                     ""
                 }
             ));
+        }
+        Ok(())
+    }
+
+    /// Read a number with an exponent (#42) by the rule's `dtype`, which its
+    /// cells and formulas were read without. In a `Text` rule the cell
+    /// `'1E2'` is a code and stays text. In any other rule it is the number
+    /// 100, as `'100'` is, and so is a formula that is only that number.
+    fn read_exponents(&mut self) -> Result<(), String> {
+        let text = self.dtype.as_deref().and_then(dtype_named) == Some(DTypeSpec::Text);
+        for version in &mut self.versions {
+            for (key, cell) in &mut version.values {
+                match cell {
+                    ScalarValueSpec::Text { value }
+                        if !text && read_decimal(value.as_str()).is_some() =>
+                    {
+                        let value = std::mem::take(value);
+                        *cell = ScalarValueSpec::Decimal { value };
+                    }
+                    // Only a cell without quotes gets here. YAML read it as a
+                    // number and spelled that its own way, so what the author
+                    // wrote is lost.
+                    ScalarValueSpec::Decimal { value } if text && value.contains('e') => {
+                        return Err(format!(
+                            "rule `{}` is `Text`, but YAML reads its cell {key} as the number {value}; put the cell in quotes",
+                            bounded_for_error(&self.name)
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !text {
+            let formulas = self
+                .versions
+                .iter_mut()
+                .map(|version| &mut version.formula)
+                .chain([&mut self.formula]);
+            for formula in formulas.flatten() {
+                // The formula reader takes no exponent. The plain digits are
+                // the same number.
+                if formula.contains(['e', 'E'])
+                    && let Some(number) = read_decimal(formula.trim())
+                {
+                    *formula = number.to_string();
+                }
+            }
         }
         Ok(())
     }
@@ -6172,7 +6222,9 @@ fn scalar_value_from_yaml<E: serde::de::Error>(
         serde_yaml::Value::String(value) => {
             if let Ok(parsed) = value.parse::<i64>() {
                 Ok(ScalarValueSpec::Integer { value: parsed })
-            } else if value.parse::<rust_decimal::Decimal>().is_ok() {
+            } else if !value.contains(['e', 'E']) && read_decimal(&value).is_some() {
+                // One with an exponent stays text until the rule's `dtype` is
+                // known (`RuleDefinition::read_exponents`).
                 Ok(ScalarValueSpec::Decimal { value })
             } else if let Ok(parsed) = NaiveDate::parse_from_str(&value, "%Y-%m-%d") {
                 Ok(ScalarValueSpec::Date { value: parsed })
