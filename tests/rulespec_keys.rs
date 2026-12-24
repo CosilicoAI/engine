@@ -547,7 +547,7 @@ fn an_interval_tables_sources_are_checked() {
     exercise(
         "format: rulespec/v1
 rules:
-  - {name: p, kind: interval_table, input: income, boundary_dtype: Integer, columns: {rate: {dtype: Decimal}}, sources: [{citation: c, page: 3}], versions: [{from: 2025-01-01, values: [{key: 1, lower: 0, values: {rate: 1}}]}]}
+  - {name: p, kind: interval_table, input: income, boundary_dtype: Integer, columns: {rate: {dtype: Decimal}}, sources: [{citation: c, page: 3}], versions: [{from: 2025-01-01, values: [{key: 1, lower: 0, upper: ~, values: {rate: 1}}]}]}
 ",
         None,
         &["unknown key \"rules[0].sources[0].page\""],
