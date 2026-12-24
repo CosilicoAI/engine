@@ -203,3 +203,24 @@ rules:
         );
     }
 }
+
+/// A misspelt `imports` may be why a rule fails, whichever error it gives.
+#[test]
+fn a_rules_error_prints_the_modules_own_keys() {
+    let stderr = stderr_for("a_rules_error_prints_the_modules_own_keys", || {
+        for rule in [
+            "{name: p, knd: parameter, from: 2024-01-01, formula: '1'}",
+            "{name: p, kind: parameter, from: 2024-01-01, formula: '1 +'}",
+        ] {
+            let source = format!("format: rulespec/v1\nimport: []\nrules: [{rule}]");
+            lower_rulespec_str(&source).unwrap_err();
+        }
+    });
+    if let Some(stderr) = stderr {
+        assert_eq!(
+            stderr.matches("unknown key \"import\"").count(),
+            2,
+            "{stderr}"
+        );
+    }
+}
