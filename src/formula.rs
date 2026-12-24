@@ -24,9 +24,10 @@ use thiserror::Error;
 use crate::interval_table::IntervalTableOp;
 use crate::spec::{
     ComparisonOpSpec, DTypeSpec, DerivedSemanticsSpec, DerivedSpec, DerivedVersionSpec,
-    ExpressionSize, ExtremeSpec, IndexedParameterSpec, JudgmentExprSpec, OverPeriodsKindSpec,
-    ParameterVersionSpec, ProgramSpec, RelatedValueRefSpec, RelationSpec, ScalarExprSpec,
-    ScalarValueSpec, TermSpec, UnitKindSpec, UnitSpec,
+    ExpressionSize, ExtremeSpec, IndexedParameterSpec, JudgmentExprSpec, MatchArmSpec,
+    OverPeriodsKindSpec, ParameterVersionSpec, ProgramSpec, RelatedValueRefSpec, RelationSpec,
+    ScalarExprSpec, ScalarValueSpec, TermSpec, UnitKindSpec, UnitSpec, match_nodes,
+    shares_match_subject,
 };
 
 #[derive(Debug, Error)]
@@ -2128,8 +2129,9 @@ impl<'a> LoweringSize<'a> {
                 then_expr,
                 else_expr,
             } => one + self.judgment(condition) + self.scalar(then_expr) + self.scalar(else_expr),
-            // Each arm is an `if` comparing a copy of the subject with the
-            // arm's pattern. After the last arm comes the wildcard's result
+            // As lowering writes it: a node that holds the subject once, or,
+            // where that is no smaller, a chain of `if`s. Each arm there is an
+            // `if` comparing a copy of the subject with the arm's pattern. After the last arm comes the wildcard's result
             // or, without one, the node holding one more copy of the subject
             // and every pattern. With no arm and a wildcard, the subject is
             // lowered and dropped.
@@ -2139,6 +2141,28 @@ impl<'a> LoweringSize<'a> {
                 default,
             } => {
                 let subject = self.scalar(subject);
+                let copies = cases.len() + usize::from(default.is_none());
+                if shares_match_subject(subject, copies) {
+                    let parts = cases.iter().map(|(pattern, result)| {
+                        let pattern = self.scalar(pattern);
+                        let fallback = if default.is_none() {
+                            pattern
+                        } else {
+                            Size::default()
+                        };
+                        pattern + fallback + self.scalar(result)
+                    });
+                    let parts = parts.sum::<Size>();
+                    let default_size = default
+                        .as_deref()
+                        .map(|default| self.scalar(default))
+                        .unwrap_or_default();
+                    return one
+                        + subject
+                        + parts
+                        + default_size
+                        + match_nodes(cases.len(), default.is_none());
+                }
                 let fallback = match default {
                     Some(default) => self.scalar(default),
                     None => cases.iter().fold(one + subject, |total, (pattern, _)| {
@@ -2230,8 +2254,7 @@ impl<'a> LoweringSize<'a> {
             Expr::Call { func, args } if func == "exactly_one" => args
                 .iter()
                 .map(|arg| self.judgment(arg))
-                .sum::<Size>()
-                .exactly_one(args.len()),
+                .fold(one, |total, arg| total + arg),
             _ => Size::default(),
         }
     }
@@ -2793,8 +2816,26 @@ fn lower_to_scalar(e: &Expr, ctx: &LowerCtx) -> Result<ScalarExprSpec, FormulaEr
             // match with only `_` takes none: its subject is lowered to check
             // it and dropped (see `LoweringSize`).
             let subject = lower_to_scalar(subject, ctx)?;
-            let mut copies =
-                std::iter::repeat_n(subject, cases.len() + usize::from(default.is_none()));
+            let copies = cases.len() + usize::from(default.is_none());
+            if shares_match_subject(subject.runtime_size(), copies) {
+                return Ok(ScalarExprSpec::Match {
+                    subject: Box::new(subject),
+                    arms: cases
+                        .iter()
+                        .map(|(pattern, value)| {
+                            Ok(MatchArmSpec {
+                                pattern: lower_to_scalar(pattern, ctx)?,
+                                value: lower_to_scalar(value, ctx)?,
+                            })
+                        })
+                        .collect::<Result<_, FormulaError>>()?,
+                    default: match default {
+                        Some(default) => Some(Box::new(lower_to_scalar(default, ctx)?)),
+                        None => None,
+                    },
+                });
+            }
+            let mut copies = std::iter::repeat_n(subject, copies);
             let mut expr = match default {
                 Some(default) => lower_to_scalar(default, ctx)?,
                 None => ScalarExprSpec::NoMatch {
@@ -2962,6 +3003,15 @@ fn promote_ints_to_decimal(expr: &mut ScalarExprSpec) {
         } => {
             promote_ints_to_decimal(then_expr);
             promote_ints_to_decimal(else_expr);
+        }
+        // As the `if` chain it stands for: its values, not what it compares.
+        ScalarExprSpec::Match { arms, default, .. } => {
+            for arm in arms {
+                promote_ints_to_decimal(&mut arm.value);
+            }
+            if let Some(default) = default {
+                promote_ints_to_decimal(default);
+            }
         }
         // A Sum / Max / SumTopN reduction is Decimal-typed, so promote integer
         // literals in its inner value to keep it Decimal. `n` (SumTopN count) is
@@ -3183,16 +3233,8 @@ fn lower_to_judgment(e: &Expr, ctx: &LowerCtx) -> Result<JudgmentExprSpec, Formu
                 ));
             }
         },
-        // `exactly_one(a, b, ...)` lowers to a first-class spec node, so
-        // artifacts and graph consumers carry one n-input gate instead of the
-        // ~n² expansion. The spec's `to_model` performs the same flat
-        // Or-of-And-of-Nots lowering this arm used to do inline, so
-        // evaluation, short-circuit reads, missing-input faults, and trace
-        // text are unchanged from the pre-first-class sugar. Outcomes and
-        // faults also match hand-written expansions on every input (the
-        // exactly_one integration tests check exactly that); trace text does
-        // not match the manual form byte-for-byte, because hand-chained
-        // and/or nest binary while this lowering is flat n-ary.
+        // `exactly_one(a, b, ...)` lowers to one node, which evaluates as the
+        // or-of-ands it stands for (see `model::Gate`).
         Expr::Call { func, args } => match func.as_str() {
             "exists" => ctx.lower_exists(args)?,
             "exactly_one" => {
@@ -4160,9 +4202,22 @@ mod depth_tests {
     }
 
     /// How deep a serialized expression nests, in objects: one per node of
-    /// the lowered tree, plus one for a literal's value.
+    /// the lowered tree, plus one for a literal's value. A `match` node counts
+    /// as the `if` chain that runs: one level per arm, and none of its own.
     fn object_depth(value: &serde_json::Value) -> usize {
         match value {
+            serde_json::Value::Object(fields) if fields.get("kind") == Some(&"match".into()) => {
+                let arms = fields["arms"].as_array().expect("arms");
+                let default = fields.get("default").map_or(2, object_depth);
+                let arm = |(index, arm): (usize, &serde_json::Value)| {
+                    let compared = 1 + object_depth(&arm["pattern"]);
+                    index + 1 + compared.max(object_depth(&arm["value"]))
+                };
+                let deepest = arms.iter().enumerate().map(arm).max().unwrap_or(0);
+                (1 + object_depth(&fields["subject"]))
+                    .max(deepest)
+                    .max(arms.len() + default)
+            }
             serde_json::Value::Object(fields) => {
                 1 + fields.values().map(object_depth).max().unwrap_or(0)
             }
@@ -4517,7 +4572,7 @@ mod depth_tests {
             assert!(lowered, "`{}` lowers in no context", fixed[index].0);
         }
         assert!(
-            checked > 2_500 && largest > 1_000 && largest < 100_000 && dropping > 300,
+            checked > 2_500 && largest > 600 && largest < 100_000 && dropping > 300,
             "{checked} checked, the largest {largest} nodes, {dropping} dropping a subject"
         );
     }
@@ -4525,9 +4580,8 @@ mod depth_tests {
     /// A `match` with only `_` lowers its subject and drops it, so the
     /// subject counts toward the size bound: exactly, and before anything is
     /// built. `max` of `n` names is `n + 1` nodes, and the wildcard's `0` one.
-    /// The review's formula, whose subject is forty `match`es each the subject
-    /// of the next with two concrete arms and a wildcard, would keep one
-    /// node and drop `10 × 2^40 − 9`. Only count it here.
+    /// Forty `match`es, each the subject of the next, once dropped about
+    /// 10 × 2^40 nodes. Each now adds one, and its two arms and wildcard eleven.
     #[test]
     fn a_dropped_subject_counts_toward_the_size_bound() {
         let ctx = LowerCtx {
@@ -4562,14 +4616,9 @@ mod depth_tests {
             parse_at(&format!("match {subject}: _ => 0"), MAX_FORMULA_DEPTH).expect("parses");
         let mut size = LoweringSize::new(&ctx);
         assert_eq!(size.scalar(&parsed).nodes, 1);
-        // `S(k + 1) = 2 S(k) + 9` from `S(0) = 1`: two arms each copy it.
-        assert_eq!(size.dropped.nodes, 10 * (1 << 40) - 9);
-        assert_eq!(
-            check_lowered_size(&parsed, &ctx, false, "f")
-                .expect_err("refused")
-                .to_string(),
-            "formula lower error: the formula of `f` expands to 10,995,116,277,752 nodes; the limit is 99,995; split it into named rules"
-        );
+        // The innermost repeats `x`: two arms of 5 nodes and the wildcard's.
+        assert_eq!(size.dropped.nodes, 11 + 39 * 12);
+        assert!(check_lowered_size(&parsed, &ctx, false, "f").is_ok());
     }
 
     /// A `match` is as deep as the `elif` chain that does the same thing.

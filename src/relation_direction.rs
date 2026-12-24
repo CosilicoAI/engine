@@ -23,7 +23,9 @@
 //! Relations with no declared kinds keep the legacy slots here; the
 //! mandatory typing check (`relation_typing`) rejects executing them.
 use crate::relation_typing::ChainStep;
-use crate::spec::{DerivedSemanticsSpec, JudgmentExprSpec, ProgramSpec, ScalarExprSpec};
+use crate::spec::{
+    DerivedSemanticsSpec, JudgmentExprSpec, ProgramSpec, ScalarExprSpec, match_parts_mut,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// A direction lowering cannot read from declared kinds.
@@ -460,6 +462,15 @@ impl Resolver<'_> {
                 self.judgment(condition, entity, membership)?;
                 self.scalar(then_expr, entity, membership)?;
                 self.scalar(else_expr, entity, membership)?;
+            }
+            ScalarExprSpec::Match {
+                subject,
+                arms,
+                default,
+            } => {
+                for expr in match_parts_mut(subject, arms, default) {
+                    self.scalar(expr, entity, membership)?;
+                }
             }
             ScalarExprSpec::NoMatch { subject, patterns } => {
                 self.scalar(subject, entity, membership)?;

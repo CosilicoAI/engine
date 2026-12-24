@@ -22,7 +22,7 @@ use crate::lazy::{
     row_buffer, share_quoted,
 };
 use crate::model::{
-    ComparisonOp, DType, Derived, DerivedSemantics, Extreme, IndexedParameter, JudgmentExpr,
+    ComparisonOp, DType, Derived, DerivedSemantics, Extreme, Gate, IndexedParameter, JudgmentExpr,
     JudgmentOutcome, OverPeriodsKind, Period, Program, RelatedValueRef, Rounding, RoundingMode,
     SCALAR_ENTITY, ScalarExpr, ScalarValue, Term,
 };
@@ -990,6 +990,14 @@ enum Else<E> {
     },
 }
 
+/// Which rules, and which scalar bodies inlined on root rows, hold an
+/// over-periods reduction. A body is answered once, however many read it.
+#[derive(Default)]
+struct Reductions {
+    rules: Vec<bool>,
+    inlined: std::cell::RefCell<HashMap<usize, bool>>,
+}
+
 /// How a failed `match` names its rule, subject and arms, rendered at compile
 /// time from the model expressions the dense plan does not keep.
 #[derive(Clone, Debug)]
@@ -1106,6 +1114,7 @@ enum CompiledRelatedJudgmentExpr {
     },
     And(Vec<CompiledRelatedJudgmentExpr>),
     Or(Vec<CompiledRelatedJudgmentExpr>),
+    ExactlyOne(Vec<CompiledRelatedJudgmentExpr>),
     Not(Box<CompiledRelatedJudgmentExpr>),
 }
 
@@ -1125,6 +1134,7 @@ enum CompiledJudgmentExpr {
     },
     And(Vec<CompiledJudgmentExpr>),
     Or(Vec<CompiledJudgmentExpr>),
+    ExactlyOne(Vec<CompiledJudgmentExpr>),
     Not(Box<CompiledJudgmentExpr>),
 }
 
@@ -1920,7 +1930,7 @@ impl DenseCompiledProgram {
             let Some(&derived_index) = self.derived_index.get(output) else {
                 return Err(EvalError::UnknownDerived(output.clone()));
             };
-            if !reduces[derived_index] {
+            if !reduces.rules[derived_index] {
                 return Err(EvalError::LifetimeOutputWithoutReduction(output.clone()));
             }
         }
@@ -1966,8 +1976,8 @@ impl DenseCompiledProgram {
     /// lifetime execution to reduction outputs only. A rule is compiled after
     /// every rule it reads, so one pass in index order sees each dependency's
     /// answer before it is needed, however long the chain.
-    fn rules_reducing_over_periods(&self) -> Vec<bool> {
-        let mut reduces = Vec::with_capacity(self.derived.len());
+    fn rules_reducing_over_periods(&self) -> Reductions {
+        let mut reduces = Reductions::default();
         for derived in &self.derived {
             let reduction = match &derived.semantics {
                 CompiledSemantics::Scalar(expr) => self.scalar_reduces_over_periods(expr, &reduces),
@@ -1975,12 +1985,12 @@ impl DenseCompiledProgram {
                     self.judgment_reduces_over_periods(expr, &reduces)
                 }
             };
-            reduces.push(reduction);
+            reduces.rules.push(reduction);
         }
         reduces
     }
 
-    fn scalar_reduces_over_periods(&self, expr: &CompiledScalarExpr, reduces: &[bool]) -> bool {
+    fn scalar_reduces_over_periods(&self, expr: &CompiledScalarExpr, reduces: &Reductions) -> bool {
         match expr {
             CompiledScalarExpr::OverPeriods { .. } => true,
             CompiledScalarExpr::Literal(_)
@@ -1991,13 +2001,21 @@ impl DenseCompiledProgram {
             CompiledScalarExpr::Derived(index) => {
                 // Earlier in index order, so already decided: a rule is
                 // compiled after every rule it reads.
-                debug_assert!(*index < reduces.len(), "a rule reads a later rule");
-                reduces.get(*index).copied().unwrap_or(false)
+                debug_assert!(*index < reduces.rules.len(), "a rule reads a later rule");
+                reduces.rules.get(*index).copied().unwrap_or(false)
             }
-            // A body inlined on root rows compiles as a current-entity
-            // expression, which refuses an over-periods reduction, and only an
-            // aggregation or a relation's predicate reads one.
-            CompiledScalarExpr::Inline(_) => false,
+            // The subject of a `match`, or a rule inlined on root rows. The
+            // latter never reduces: it compiles as a current-entity
+            // expression, which refuses that.
+            CompiledScalarExpr::Inline(index) => {
+                if let Some(&reduction) = reduces.inlined.borrow().get(index) {
+                    return reduction;
+                }
+                let body = &self.inline_scalars[*index].body;
+                let reduction = self.scalar_reduces_over_periods(body, reduces);
+                reduces.inlined.borrow_mut().insert(*index, reduction);
+                reduction
+            }
             CompiledScalarExpr::ParameterLookup { index, .. }
             | CompiledScalarExpr::IntervalTable { input: index, .. } => {
                 self.scalar_reduces_over_periods(index, reduces)
@@ -2060,7 +2078,11 @@ impl DenseCompiledProgram {
         }
     }
 
-    fn judgment_reduces_over_periods(&self, expr: &CompiledJudgmentExpr, reduces: &[bool]) -> bool {
+    fn judgment_reduces_over_periods(
+        &self,
+        expr: &CompiledJudgmentExpr,
+        reduces: &Reductions,
+    ) -> bool {
         match expr {
             CompiledJudgmentExpr::Comparison { left, right, .. } => {
                 self.scalar_reduces_over_periods(left, reduces)
@@ -2069,12 +2091,14 @@ impl DenseCompiledProgram {
             CompiledJudgmentExpr::Derived(index) => {
                 // Earlier in index order, so already decided: a rule is
                 // compiled after every rule it reads.
-                debug_assert!(*index < reduces.len(), "a rule reads a later rule");
-                reduces.get(*index).copied().unwrap_or(false)
+                debug_assert!(*index < reduces.rules.len(), "a rule reads a later rule");
+                reduces.rules.get(*index).copied().unwrap_or(false)
             }
-            // See `scalar_reduces_over_periods`.
+            // Only a rule inlined on root rows, as above.
             CompiledJudgmentExpr::Inline(_) => false,
-            CompiledJudgmentExpr::And(items) | CompiledJudgmentExpr::Or(items) => items
+            CompiledJudgmentExpr::And(items)
+            | CompiledJudgmentExpr::Or(items)
+            | CompiledJudgmentExpr::ExactlyOne(items) => items
                 .iter()
                 .any(|item| self.judgment_reduces_over_periods(item, reduces)),
             CompiledJudgmentExpr::Not(item)
@@ -2579,6 +2603,8 @@ struct DenseCompiler<'a> {
     related_inline_judgments: Vec<InlineBody<CompiledRelatedJudgmentExpr>>,
     /// Each inlined body's index in the table its site and kind select.
     inline_index: HashMap<InlineSite, usize>,
+    /// The inlined subject of each `match` being compiled, innermost last.
+    match_subjects: Vec<usize>,
     /// The reads of inlined bodies (each a `references` increment) made by
     /// rules, bodies and derived relations' predicates still compiling. A
     /// rule that finishes keeps its reads. So does a body once it is
@@ -2659,6 +2685,7 @@ impl<'a> DenseCompiler<'a> {
             related_inline_scalars: Vec::new(),
             related_inline_judgments: Vec::new(),
             inline_index: HashMap::new(),
+            match_subjects: Vec::new(),
             inline_reads: Vec::new(),
             pending_fallback_reads: Vec::new(),
             #[cfg(test)]
@@ -3084,6 +3111,37 @@ impl<'a> DenseCompiler<'a> {
         Ok(index)
     }
 
+    /// Compile a `match`'s arms, which read its compiled `subject` as a body
+    /// inlined at each read: once per row, however many arms compare it.
+    fn with_match_subject<E, T>(
+        &mut self,
+        bodies: fn(&mut Self) -> &mut Vec<InlineBody<E>>,
+        subject: E,
+        arms: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let table = bodies(self);
+        let index = table.len();
+        table.push(InlineBody {
+            body: subject,
+            references: 0,
+            height: 0,
+        });
+        self.match_subjects.push(index);
+        let arms = arms(self);
+        self.match_subjects.pop();
+        arms
+    }
+
+    /// A read of the innermost `match`'s subject, which is in `table`: a
+    /// `match` around an aggregation is not innermost inside it.
+    fn read_match_subject(&mut self, table: InlineTable) -> Result<usize, DenseCompileError> {
+        let index = *self.match_subjects.last().ok_or_else(|| {
+            DenseCompileError::Unsupported(crate::engine::OUTSIDE_MATCH.to_string())
+        })?;
+        self.read_inline(table, index);
+        Ok(index)
+    }
+
     /// `rule`'s scalar body on root rows, compiled once.
     fn inline_current_scalar(
         &mut self,
@@ -3436,6 +3494,17 @@ impl<'a> DenseCompiler<'a> {
                     else_expr => Else::Expr(self.compile_scalar_expr(derived_name, else_expr)?),
                 }),
             }),
+            ScalarExpr::Match { subject, arms } => {
+                let subject = self.compile_scalar_expr(derived_name, subject)?;
+                self.with_match_subject(
+                    |compiler| &mut compiler.inline_scalars,
+                    subject,
+                    |compiler| compiler.compile_scalar_expr(derived_name, arms),
+                )
+            }
+            ScalarExpr::MatchSubject => Ok(CompiledScalarExpr::Inline(
+                self.read_match_subject(InlineTable::Scalars)?,
+            )),
             ScalarExpr::NoMatch { .. } => {
                 Err(DenseCompileError::Unsupported(NO_MATCH_OUTSIDE_IF.to_string()).into())
             }
@@ -3448,7 +3517,7 @@ impl<'a> DenseCompiler<'a> {
                 // The value is evaluated per observation and cannot itself
                 // consume the period axis. The top-N count is different: it can
                 // use a lifetime reduction to choose how many observations to keep.
-                if let Some(inner) = nested_over_periods_kind(&value) {
+                if let Some(inner) = nested_over_periods_kind(&value, &self.inline_scalars) {
                     return Err(DenseCompileError::NestedOverPeriods {
                         outer: kind.as_call_name(),
                         inner: inner.as_call_name(),
@@ -3519,6 +3588,12 @@ impl<'a> DenseCompiler<'a> {
                     .collect::<Compiling<Vec<CompiledJudgmentExpr>>>()?,
             )),
             JudgmentExpr::Or(items) => Ok(CompiledJudgmentExpr::Or(
+                items
+                    .iter()
+                    .map(|item| self.compile_judgment_expr(derived_name, item))
+                    .collect::<Compiling<Vec<CompiledJudgmentExpr>>>()?,
+            )),
+            JudgmentExpr::ExactlyOne(items) => Ok(CompiledJudgmentExpr::ExactlyOne(
                 items
                     .iter()
                     .map(|item| self.compile_judgment_expr(derived_name, item))
@@ -3632,6 +3707,12 @@ impl<'a> DenseCompiler<'a> {
                     .collect::<Result<Vec<_>, DenseCompileError>>()?,
             )),
             JudgmentExpr::Or(items) => Ok(CompiledRelatedJudgmentExpr::Or(
+                items
+                    .iter()
+                    .map(|item| self.compile_related_predicate(relation_index, item))
+                    .collect::<Result<Vec<_>, DenseCompileError>>()?,
+            )),
+            JudgmentExpr::ExactlyOne(items) => Ok(CompiledRelatedJudgmentExpr::ExactlyOne(
                 items
                     .iter()
                     .map(|item| self.compile_related_predicate(relation_index, item))
@@ -3851,6 +3932,17 @@ impl<'a> DenseCompiler<'a> {
                     }
                 }),
             }),
+            ScalarExpr::Match { subject, arms } => {
+                let subject = self.compile_related_scalar(relation_index, subject)?;
+                self.with_match_subject(
+                    |compiler| &mut compiler.related_inline_scalars,
+                    subject,
+                    |compiler| compiler.compile_related_scalar(relation_index, arms),
+                )
+            }
+            ScalarExpr::MatchSubject => Ok(CompiledRelatedScalarExpr::Inline(
+                self.read_match_subject(InlineTable::RelatedScalars)?,
+            )),
             ScalarExpr::NoMatch { .. } => Err(DenseCompileError::Unsupported(
                 NO_MATCH_OUTSIDE_IF.to_string(),
             )),
@@ -4069,6 +4161,17 @@ impl<'a> DenseCompiler<'a> {
                     )?),
                 }),
             }),
+            ScalarExpr::Match { subject, arms } => {
+                let subject = self.compile_current_scalar_expr(derived_name, entity, subject)?;
+                self.with_match_subject(
+                    |compiler| &mut compiler.inline_scalars,
+                    subject,
+                    |compiler| compiler.compile_current_scalar_expr(derived_name, entity, arms),
+                )
+            }
+            ScalarExpr::MatchSubject => Ok(CompiledScalarExpr::Inline(
+                self.read_match_subject(InlineTable::Scalars)?,
+            )),
             ScalarExpr::NoMatch { .. } => Err(DenseCompileError::Unsupported(
                 NO_MATCH_OUTSIDE_IF.to_string(),
             )),
@@ -4169,6 +4272,12 @@ impl<'a> DenseCompiler<'a> {
                     .collect::<Result<Vec<_>, DenseCompileError>>()?,
             )),
             JudgmentExpr::Or(items) => Ok(CompiledJudgmentExpr::Or(
+                items
+                    .iter()
+                    .map(|item| self.compile_current_judgment_expr(derived_name, entity, item))
+                    .collect::<Result<Vec<_>, DenseCompileError>>()?,
+            )),
+            JudgmentExpr::ExactlyOne(items) => Ok(CompiledJudgmentExpr::ExactlyOne(
                 items
                     .iter()
                     .map(|item| self.compile_current_judgment_expr(derived_name, entity, item))
@@ -5164,21 +5273,15 @@ fn eval_days_between<N: DenseNum, E, A: ColumnAxis<N, E>>(
     Ok((DenseColumn::Integer(days), errors))
 }
 
-/// `and` (`decisive` = not_holds) or `or` (`decisive` = holds): each item is
-/// evaluated only for the rows no earlier item decided. A row with an
-/// undetermined item and no decisive one is undetermined.
-fn eval_short_circuit<A: JudgmentAxis>(
+/// Each item is evaluated only for the rows no earlier item settled.
+fn eval_gate<A: JudgmentAxis>(
     axis: &mut A,
+    gate: Gate,
     items: &[CompiledJudgmentExpr],
     mask: &RowMask,
-    decisive: JudgmentOutcome,
 ) -> Flow<JudgmentEval> {
-    let exhausted = match decisive {
-        JudgmentOutcome::NotHolds => JudgmentOutcome::Holds,
-        _ => JudgmentOutcome::NotHolds,
-    };
     let len = axis.judgment_len();
-    let mut outcomes = filled_rows(len, exhausted)?;
+    let mut outcomes = filled_rows(len, JudgmentOutcome::from(gate.start()))?;
     let mut undetermined = filled_rows(len, false)?;
     let mut errors = RowErrors::new();
     let mut pending = mask.clone();
@@ -5190,16 +5293,14 @@ fn eval_short_circuit<A: JudgmentAxis>(
         let live = pending.without(&item_errors)?;
         errors.absorb(item_errors);
         pending = live.filter(|row| {
-            let value = values[row];
-            if value == decisive {
-                outcomes[row] = decisive;
-                false
-            } else {
-                if value == JudgmentOutcome::Undetermined {
-                    undetermined[row] = true;
-                }
-                true
+            if values[row] == JudgmentOutcome::Undetermined {
+                undetermined[row] = true;
+                return true;
             }
+            let mut holds = outcomes[row].is_holds();
+            let admits = gate.admits(&mut holds, values[row].is_holds());
+            outcomes[row] = holds.into();
+            admits
         })?;
     }
     for row in pending.rows() {
@@ -6302,31 +6403,14 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
                 errors.record_all(mask, &relation_member_outside_derived_relation(name));
                 Ok((placeholder, errors))
             }
-            CompiledRelatedJudgmentExpr::And(items) | CompiledRelatedJudgmentExpr::Or(items) => {
-                // Short-circuit per related row: `and` stops at the first
-                // false item, `or` at the first true one.
-                let decisive = matches!(expr, CompiledRelatedJudgmentExpr::Or(_));
-                let mut result = filled_rows(length, !decisive)?;
-                let mut errors = RowErrors::new();
-                let mut pending = mask.clone();
-                for item in items {
-                    if pending.is_empty() {
-                        break;
-                    }
-                    let (values, item_errors) =
-                        self.eval_related_predicate(relation, item, &pending)?;
-                    let live = pending.without(&item_errors)?;
-                    errors.absorb(item_errors);
-                    pending = live.filter(|related| {
-                        if values[related] == decisive {
-                            result[related] = decisive;
-                            false
-                        } else {
-                            true
-                        }
-                    })?;
-                }
-                Ok((result, errors))
+            CompiledRelatedJudgmentExpr::And(items) => {
+                self.eval_related_gate(relation, Gate::And, items, mask)
+            }
+            CompiledRelatedJudgmentExpr::Or(items) => {
+                self.eval_related_gate(relation, Gate::Or, items, mask)
+            }
+            CompiledRelatedJudgmentExpr::ExactlyOne(items) => {
+                self.eval_related_gate(relation, Gate::ExactlyOne, items, mask)
             }
             CompiledRelatedJudgmentExpr::Not(item) => {
                 let (mut values, errors) = self.eval_related_predicate(relation, item, mask)?;
@@ -6336,6 +6420,30 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
                 Ok((values, errors))
             }
         }
+    }
+
+    /// Each item is evaluated only for the related rows no earlier item
+    /// settled.
+    fn eval_related_gate(
+        &mut self,
+        relation: usize,
+        gate: Gate,
+        items: &[CompiledRelatedJudgmentExpr],
+        mask: &RowMask,
+    ) -> Flow<(Vec<bool>, RowErrors)> {
+        let mut result = filled_rows(mask.len(), gate.start())?;
+        let mut errors = RowErrors::new();
+        let mut pending = mask.clone();
+        for item in items {
+            if pending.is_empty() {
+                break;
+            }
+            let (values, item_errors) = self.eval_related_predicate(relation, item, &pending)?;
+            let live = pending.without(&item_errors)?;
+            errors.absorb(item_errors);
+            pending = live.filter(|related| gate.admits(&mut result[related], values[related]))?;
+        }
+        Ok((result, errors))
     }
 
     fn resolve_related_scalar(
@@ -6652,11 +6760,10 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
                 errors.absorb(formula_errors);
                 Ok((values, errors))
             }
-            CompiledJudgmentExpr::And(items) => {
-                eval_short_circuit(self, items, mask, JudgmentOutcome::NotHolds)
-            }
-            CompiledJudgmentExpr::Or(items) => {
-                eval_short_circuit(self, items, mask, JudgmentOutcome::Holds)
+            CompiledJudgmentExpr::And(items) => eval_gate(self, Gate::And, items, mask),
+            CompiledJudgmentExpr::Or(items) => eval_gate(self, Gate::Or, items, mask),
+            CompiledJudgmentExpr::ExactlyOne(items) => {
+                eval_gate(self, Gate::ExactlyOne, items, mask)
             }
             CompiledJudgmentExpr::Not(item) => {
                 let (values, errors) = self.eval_judgment_expr(item, mask)?;
@@ -6717,7 +6824,7 @@ struct LifetimeExecutor<'a, N: DenseNum> {
     invariant_count_context: bool,
     /// For each compiled rule, whether it reduces over periods, so a top-N
     /// count can tell whether it has a per-period value.
-    reducing_rules: Vec<bool>,
+    reducing_rules: Reductions,
 }
 
 impl<N: DenseNum> Deferring for LifetimeExecutor<'_, N> {
@@ -7575,11 +7682,10 @@ impl<'a, N: DenseNum> LifetimeExecutor<'a, N> {
                 errors.absorb(formula_errors);
                 Ok((values, errors))
             }
-            CompiledJudgmentExpr::And(items) => {
-                eval_short_circuit(self, items, mask, JudgmentOutcome::NotHolds)
-            }
-            CompiledJudgmentExpr::Or(items) => {
-                eval_short_circuit(self, items, mask, JudgmentOutcome::Holds)
+            CompiledJudgmentExpr::And(items) => eval_gate(self, Gate::And, items, mask),
+            CompiledJudgmentExpr::Or(items) => eval_gate(self, Gate::Or, items, mask),
+            CompiledJudgmentExpr::ExactlyOne(items) => {
+                eval_gate(self, Gate::ExactlyOne, items, mask)
             }
             CompiledJudgmentExpr::Not(item) => {
                 let (values, errors) = self.eval_judgment(item, mask)?;
@@ -7707,7 +7813,12 @@ fn dense_value_label(column: &DenseColumn, row: usize) -> String {
 /// the compiled tree structurally; a reduction reached only through a `Derived`
 /// reference is not flagged here (it still errors safely at run time), because
 /// that transitive check needs the whole compiled program, not one expression.
-fn nested_over_periods_kind(expr: &CompiledScalarExpr) -> Option<OverPeriodsKind> {
+fn nested_over_periods_kind(
+    expr: &CompiledScalarExpr,
+    inlined: &[InlineBody<CompiledScalarExpr>],
+) -> Option<OverPeriodsKind> {
+    let nested = |expr: &CompiledScalarExpr| nested_over_periods_kind(expr, inlined);
+
     match expr {
         CompiledScalarExpr::OverPeriods { kind, .. } => Some(*kind),
         CompiledScalarExpr::Literal(_)
@@ -7723,39 +7834,36 @@ fn nested_over_periods_kind(expr: &CompiledScalarExpr) -> Option<OverPeriodsKind
         | CompiledScalarExpr::ExtremeRelated { .. }
         | CompiledScalarExpr::SingleRelated { .. } => None,
         CompiledScalarExpr::ParameterLookup { index, .. }
-        | CompiledScalarExpr::IntervalTable { input: index, .. } => nested_over_periods_kind(index),
+        | CompiledScalarExpr::IntervalTable { input: index, .. } => nested(index),
         CompiledScalarExpr::Add(items)
         | CompiledScalarExpr::Max(items)
-        | CompiledScalarExpr::Min(items) => items.iter().find_map(nested_over_periods_kind),
+        | CompiledScalarExpr::Min(items) => items.iter().find_map(nested),
         CompiledScalarExpr::Sub(left, right)
         | CompiledScalarExpr::Mul(left, right)
-        | CompiledScalarExpr::Div(left, right) => {
-            nested_over_periods_kind(left).or_else(|| nested_over_periods_kind(right))
-        }
+        | CompiledScalarExpr::Div(left, right) => nested(left).or_else(|| nested(right)),
         CompiledScalarExpr::Ceil(value)
         | CompiledScalarExpr::Floor(value)
         | CompiledScalarExpr::CalendarYearsToMonths { years: value }
         | CompiledScalarExpr::Commenced { value, .. }
-        | CompiledScalarExpr::Round { value, .. } => nested_over_periods_kind(value),
-        CompiledScalarExpr::DateAddDays { date, days } => {
-            nested_over_periods_kind(date).or_else(|| nested_over_periods_kind(days))
-        }
+        | CompiledScalarExpr::Round { value, .. } => nested(value),
+        CompiledScalarExpr::DateAddDays { date, days } => nested(date).or_else(|| nested(days)),
         CompiledScalarExpr::DateAddMonths { date, months } => {
-            nested_over_periods_kind(date).or_else(|| nested_over_periods_kind(months))
+            nested(date).or_else(|| nested(months))
         }
-        CompiledScalarExpr::DateAddYears { date, years } => {
-            nested_over_periods_kind(date).or_else(|| nested_over_periods_kind(years))
-        }
-        CompiledScalarExpr::DaysBetween { from, to } => {
-            nested_over_periods_kind(from).or_else(|| nested_over_periods_kind(to))
-        }
+        CompiledScalarExpr::DateAddYears { date, years } => nested(date).or_else(|| nested(years)),
+        CompiledScalarExpr::DaysBetween { from, to } => nested(from).or_else(|| nested(to)),
         CompiledScalarExpr::If {
             then_expr,
             else_expr,
             ..
-        } => nested_over_periods_kind(then_expr).or_else(|| match else_expr.as_ref() {
-            Else::Expr(else_expr) => nested_over_periods_kind(else_expr),
-            Else::NoMatch { subject, .. } => nested_over_periods_kind(subject),
+        } => nested(then_expr).or_else(|| match else_expr.as_ref() {
+            Else::Expr(else_expr) => nested(else_expr),
+            // A `match` holds its subject in a body of its own.
+            Else::NoMatch {
+                subject: CompiledScalarExpr::Inline(index),
+                ..
+            } => nested(&inlined[*index].body),
+            Else::NoMatch { subject, .. } => nested(subject),
         }),
     }
 }

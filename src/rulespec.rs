@@ -17,7 +17,7 @@ use crate::spec::{
     DerivedSemanticsSpec, Expression, IndexedParameterSpec, InputDeclarationSpec, InputElection,
     JudgmentExprSpec, ParameterVersionSpec, ProgramSpec, RelationDerivationSpec,
     RelationPathStepSpec, RelationSpec, ScalarExprSpec, ScalarValueSpec, UnitSpec,
-    bounded_for_error, check_input_slot, check_name,
+    bounded_for_error, check_input_slot, check_name, match_parts, match_parts_mut,
 };
 
 /// The only content roots admitted directly below a jurisdiction directory.
@@ -5846,6 +5846,15 @@ fn collect_scalar_relation_names(expr: &ScalarExprSpec, names: &mut HashSet<Stri
             collect_scalar_relation_names(then_expr, names);
             collect_scalar_relation_names(else_expr, names);
         }
+        ScalarExprSpec::Match {
+            subject,
+            arms,
+            default,
+        } => {
+            for expr in match_parts(subject, arms, default) {
+                collect_scalar_relation_names(expr, names);
+            }
+        }
         ScalarExprSpec::NoMatch { subject, patterns } => {
             collect_scalar_relation_names(subject, names);
             for pattern in patterns {
@@ -5977,6 +5986,15 @@ fn visit_scalar_relations(
             visit_judgment_relations(condition, visit);
             visit_scalar_relations(then_expr, visit);
             visit_scalar_relations(else_expr, visit);
+        }
+        ScalarExprSpec::Match {
+            subject,
+            arms,
+            default,
+        } => {
+            for expr in match_parts_mut(subject, arms, default) {
+                visit_scalar_relations(expr, visit);
+            }
         }
         ScalarExprSpec::NoMatch { subject, patterns } => {
             visit_scalar_relations(subject, visit);
@@ -6345,15 +6363,14 @@ mod set_tests {
         }
     }
 
-    // Exactly 6,400,000 payload bytes after expansion, with only 100
-    // stored leaves. Adding any read forces the checker to report its size.
+    // Exactly 6,400,000 payload bytes. Adding any read forces the checker to report its size.
     fn full_payload() -> JudgmentExprSpec {
         JudgmentExprSpec::ExactlyOne {
             items: vec![
                 JudgmentExprSpec::Derived {
                     name: "x".repeat(640)
                 };
-                100
+                10_000
             ],
         }
     }
@@ -6427,9 +6444,9 @@ mod set_tests {
         let mut declarations = [declaration(&imported), declaration(&local)];
         let scope = RelationScope::new(&doc, &declarations);
         let mut program = set_program(root, 1);
-        // One hundred copies of one hundred reads at 640 bytes each.
+        // Ten thousand reads at 640 bytes each.
         let full = JudgmentExprSpec::ExactlyOne {
-            items: vec![member("r"); 100],
+            items: vec![member("r"); 10_000],
         };
         with_large(&mut program, sum_where(member("r")));
         let small = program.derived[2].semantics.clone();

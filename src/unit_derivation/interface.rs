@@ -282,6 +282,12 @@ impl<'a> PhaseTwoEngine<'a> {
                     self.collect_scalar_reduction_reasons(n, entity_id, period, visiting, reasons);
                 }
             }
+            ScalarExpr::Match { subject, arms } => {
+                self.collect_scalar_reduction_reasons(
+                    subject, entity_id, period, visiting, reasons,
+                );
+                self.collect_scalar_reduction_reasons(arms, entity_id, period, visiting, reasons);
+            }
             ScalarExpr::NoMatch { subject, patterns } => {
                 self.collect_scalar_reduction_reasons(
                     subject, entity_id, period, visiting, reasons,
@@ -297,6 +303,7 @@ impl<'a> PhaseTwoEngine<'a> {
             | ScalarExpr::Input(_)
             | ScalarExpr::InputOrElse { .. }
             | ScalarExpr::RoleInput { .. }
+            | ScalarExpr::MatchSubject
             | ScalarExpr::PeriodStart
             | ScalarExpr::PeriodEnd => {}
         }
@@ -332,7 +339,9 @@ impl<'a> PhaseTwoEngine<'a> {
             JudgmentExpr::Derived(name) | JudgmentExpr::RoleDerived { name, .. } => {
                 self.collect_derived_reduction_reasons(name, entity_id, period, visiting, reasons)
             }
-            JudgmentExpr::And(items) | JudgmentExpr::Or(items) => {
+            JudgmentExpr::And(items)
+            | JudgmentExpr::Or(items)
+            | JudgmentExpr::ExactlyOne(items) => {
                 for item in items {
                     self.collect_judgment_reduction_reasons(
                         item, entity_id, period, visiting, reasons,

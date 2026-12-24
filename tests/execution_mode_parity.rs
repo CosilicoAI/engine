@@ -2340,6 +2340,20 @@ fn walk_scalar(expr: &ScalarExprSpec, visit: &mut dyn FnMut(Ref<'_>)) {
         ScalarExprSpec::Ceil { value }
         | ScalarExprSpec::Floor { value }
         | ScalarExprSpec::CalendarYearsToMonths { years: value } => walk_scalar(value, visit),
+        ScalarExprSpec::Match {
+            subject,
+            arms,
+            default,
+        } => {
+            walk_scalar(subject, visit);
+            for arm in arms {
+                walk_scalar(&arm.pattern, visit);
+                walk_scalar(&arm.value, visit);
+            }
+            if let Some(default) = default {
+                walk_scalar(default, visit);
+            }
+        }
         ScalarExprSpec::NoMatch { subject, patterns } => {
             walk_scalar(subject, visit);
             for pattern in patterns {
@@ -4525,6 +4539,10 @@ fn retired_sums_in_scalar(expr: &ScalarExprSpec) -> usize {
                 + retired_sums_in_scalar(then_expr)
                 + retired_sums_in_scalar(else_expr)
         }
+        ScalarExprSpec::Match { subject, arms, default } => {
+ let arms = arms.iter().map(|arm| retired_sums_in_scalar(&arm.pattern) + retired_sums_in_scalar(&arm.value));
+ retired_sums_in_scalar(subject) + arms.sum::<usize>() + default.as_deref().map_or(0, retired_sums_in_scalar)
+ }
         ScalarExprSpec::NoMatch { subject, patterns } => {
             retired_sums_in_scalar(subject)
                 + patterns.iter().map(retired_sums_in_scalar).sum::<usize>()

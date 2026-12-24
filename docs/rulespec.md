@@ -1038,13 +1038,18 @@ Judgment formulas accept `exactly_one(a, b, ...)` (two or more arguments,
 each any judgment-position expression: a fact reference, a comparison, a
 negation). It holds when exactly one argument holds. It serialises as a
 first-class `exactly_one` node in specs and compiled artifacts, so graph
-consumers see one n-input gate instead of the ~n² expansion. Conversion to
-the runtime program lowers the node to the flat Or-of-And-of-Nots expansion — branch *i*
-asserts argument *i* and negates the rest — so outcomes, short-circuit
-reads, and missing-input faults match hand-written expansions on every
-input. Trace text renders the flat lowering, which is shallower than the
-binary nesting hand-chained `and`/`or` produce. Prefer it wherever a rule validates a choose-one set, such as filing
-statuses:
+consumers see one n-input gate instead of the ~n² expansion an author would
+write by hand: an `or` whose branch *i* asserts argument *i* and negates the
+rest. The engine evaluates it as one node. It reads the arguments in order,
+once each, and stops at the second that holds. The expansion's first reads
+are the same, so outcomes and missing-input faults match it. One case differs, in
+dense batches only: an argument is evaluated for all its rows at once, where the
+expansion split them by the argument that held. So an `if` inside it whose
+branches differ in type can be refused as
+[mixed](execution-semantics.md#dense-contract) where the split hid that.
+Trace text writes `exactly_one(...)`; until 2026-12-24 it wrote the expansion,
+and the trace could list an argument both as read and as skipped.
+Prefer it wherever a rule validates a choose-one set, such as filing statuses:
 
 ```yaml
 versions:
@@ -1055,11 +1060,9 @@ versions:
 replaces the four-branch expansion whose leaf-reference count grows with the
 square of the option count.
 
-`exactly_one` of `n` arguments adds `1 + n²` nodes to `n` copies of the
-arguments. The [expression limits](rulespec-format.md#nesting-depth-and-size)
-include the nodes and payload bytes in every copy. For example,
-`exactly_one` on 158 bare Boolean inputs takes 99,857 nodes. Adding one
-more input puts it over the formula limit.
+`exactly_one` adds one node to its arguments, so its size against the
+[expression limits](rulespec-format.md#nesting-depth-and-size) grows with their
+number, not its square.
 
 #### Migrating expanded formulas
 

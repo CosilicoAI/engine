@@ -29,7 +29,7 @@ use crate::engine::{
 use crate::interval_table::{IntervalTableOp, TableValue};
 use crate::lazy::{RowErrors, RowMask};
 use crate::model::{
-    ComparisonOp, DataSet, DerivedSemantics, JudgmentExpr, JudgmentOutcome, Period, Program,
+    ComparisonOp, DataSet, DerivedSemantics, Gate, JudgmentExpr, JudgmentOutcome, Period, Program,
     ScalarExpr, ScalarValue,
 };
 use crate::number::{ExactColumn, Number};
@@ -529,6 +529,8 @@ struct BulkEvaluator<'a> {
     /// The reference interpreter, built on first use, for per-entity relation
     /// aggregation.
     engine: Option<Engine<'a>>,
+    /// The subject's column of each `match` under evaluation, innermost last.
+    match_subjects: Vec<ScalarColumn>,
     /// Expression levels on the stack since the driver's current task began.
     depth: usize,
     /// The level at which a rule's pending rows are deferred to the driver
@@ -598,6 +600,7 @@ impl<'a> BulkEvaluator<'a> {
             scalar_cache: HashMap::new(),
             judgment_cache: HashMap::new(),
             engine: None,
+            match_subjects: Vec::new(),
             depth: 0,
             suspend_depth: crate::depth::suspend_depth(),
             visits: 0,
@@ -979,6 +982,22 @@ impl<'a> BulkEvaluator<'a> {
             // The fallback of a `match` without `_`: every row that reaches it
             // fails with explain's error, and any failure sends the request to
             // explain, which names the rule.
+            ScalarExpr::Match { subject, arms } => {
+                let (values, mut errors) = self.eval_scalar_expr(subject, mask)?;
+                let live = mask.without(&errors)?;
+                self.match_subjects.push(values);
+                let result = self.eval_scalar_expr(arms, &live);
+                self.match_subjects.pop();
+                let (values, arm_errors) = result?;
+                errors.absorb(arm_errors);
+                Ok((values, errors))
+            }
+            ScalarExpr::MatchSubject => match self.match_subjects.last() {
+                Some(values) => Ok((values.clone(), RowErrors::new())),
+                None => {
+                    Err(EvalError::TypeMismatch(crate::engine::OUTSIDE_MATCH.to_string()).into())
+                }
+            },
             ScalarExpr::NoMatch { subject, patterns } => {
                 let (values, mut errors) = self.eval_scalar_expr(subject, mask)?;
                 for row in mask.without(&errors)?.rows() {
@@ -1264,10 +1283,9 @@ impl<'a> BulkEvaluator<'a> {
                 let (_, errors) = self.fail_all(mask, outside_derived_relation(expr));
                 Ok((vec![JudgmentOutcome::NotHolds; len], errors))
             }
-            JudgmentExpr::And(items) => {
-                self.eval_short_circuit(items, mask, JudgmentOutcome::NotHolds)
-            }
-            JudgmentExpr::Or(items) => self.eval_short_circuit(items, mask, JudgmentOutcome::Holds),
+            JudgmentExpr::And(items) => self.eval_gate(Gate::And, items, mask),
+            JudgmentExpr::Or(items) => self.eval_gate(Gate::Or, items, mask),
+            JudgmentExpr::ExactlyOne(items) => self.eval_gate(Gate::ExactlyOne, items, mask),
             JudgmentExpr::Not(item) => {
                 let (values, errors) = self.eval_judgment_expr(item, mask)?;
                 Ok((
@@ -1285,21 +1303,15 @@ impl<'a> BulkEvaluator<'a> {
         }
     }
 
-    /// `and` (`decisive` = not_holds) or `or` (`decisive` = holds): each item
-    /// is evaluated only for the rows no earlier item decided. A row with an
-    /// undetermined item and no decisive one is undetermined.
-    fn eval_short_circuit(
+    /// Each item is evaluated only for the rows no earlier item settled.
+    fn eval_gate(
         &mut self,
+        gate: Gate,
         items: &'a [JudgmentExpr],
         mask: &RowMask,
-        decisive: JudgmentOutcome,
     ) -> Flow<Judgments> {
-        let exhausted = match decisive {
-            JudgmentOutcome::NotHolds => JudgmentOutcome::Holds,
-            _ => JudgmentOutcome::NotHolds,
-        };
         let len = self.len();
-        let mut outcomes = vec![exhausted; len];
+        let mut outcomes = vec![JudgmentOutcome::from(gate.start()); len];
         let mut undetermined = vec![false; len];
         let mut errors = RowErrors::new();
         let mut pending = mask.clone();
@@ -1311,16 +1323,14 @@ impl<'a> BulkEvaluator<'a> {
             let live = pending.without(&item_errors)?;
             errors.absorb(item_errors);
             pending = live.filter(|row| {
-                let value = values[row];
-                if value == decisive {
-                    outcomes[row] = decisive;
-                    false
-                } else {
-                    if value == JudgmentOutcome::Undetermined {
-                        undetermined[row] = true;
-                    }
-                    true
+                if values[row] == JudgmentOutcome::Undetermined {
+                    undetermined[row] = true;
+                    return true;
                 }
+                let mut holds = outcomes[row].is_holds();
+                let admits = gate.admits(&mut holds, values[row].is_holds());
+                outcomes[row] = holds.into();
+                admits
             })?;
         }
         for row in pending.rows() {

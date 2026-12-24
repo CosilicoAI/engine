@@ -1,6 +1,6 @@
 //! Check the per-expression node and payload limits before `match` lowering
-//! and `exactly_one` conversion copy their operands. A wildcard-only match
-//! also counts the subject that lowering checks and discards. Dense reuses
+//! copies a one-node operand. A wildcard-only match also counts the subject that
+//! lowering checks and discards. Dense reuses
 //! the last arm of a match without a wildcard for its fallback.
 //!
 //! The expression cases run in child copies of this binary. The monitor
@@ -196,15 +196,6 @@ fn rulespec(dtype: &str, formula: &str) -> String {
     )
 }
 
-fn assert_too_large(error: impl std::fmt::Display, context: &str) {
-    let message = error.to_string();
-    assert!(
-        message
-            .contains("expands to at least 18,446,744,073,709,551,615 nodes; the limit is 100,000"),
-        "{context}: expected the size error, got: {message}"
-    );
-}
-
 /// Require the error from formula lowering, before conversion sees the tree.
 fn assert_refused_by_lowering(nodes: &str, error: impl std::fmt::Display) {
     let message = error.to_string();
@@ -301,22 +292,24 @@ fn answer(mode: &str, program: &Value, input: (&str, Value)) -> Result<Value, St
         .expect("a value or an outcome"))
 }
 
-/// Each binary `exactly_one` copies the preceding expression twice. A
-/// chain can pass the depth check and still exceed the node budget.
+/// Nested `exactly_one`s once doubled at each level. Forty now take 1 + 4
+/// nodes each, and answer: true, then "exactly one of it and true" forty times.
 fn formula_exactly_one_40_deep() {
     let mut formula = "flag".to_string();
     for _ in 0..40 {
         formula = format!("exactly_one({formula}, flag)");
     }
-    assert_refused_by_lowering(
-        "15,393,162,788,853",
-        CompiledProgramArtifact::from_rulespec_str(&rulespec("Judgment", &formula))
-            .expect_err("refused"),
-    );
+    let artifact = CompiledProgramArtifact::from_rulespec_str(&rulespec("Judgment", &formula))
+        .expect("compiles");
+    let program = serde_json::to_value(&artifact.program).expect("program serializes");
+    for mode in ["explain", "fast"] {
+        let flag = ("flag", json!({"kind": "bool", "value": true}));
+        assert_eq!(answer(mode, &program, flag), Ok(json!("holds")), "{mode}");
+    }
 }
 
 /// Binary `exactly_one` wrappers around a reference at the JSON program's
-/// expression depth limit. Refuse expansion at each entry point below.
+/// expression depth limit, at each entry point below.
 fn json_exactly_one_131_deep() {
     let leaf = json!({"kind": "derived", "name": "x"});
     let mut expr = leaf.clone();
@@ -333,34 +326,17 @@ fn json_exactly_one_131_deep() {
                  "right": {"kind": "literal", "value": {"kind": "bool", "value": true}}},
     }]});
     for mode in ["explain", "fast"] {
-        assert_too_large(
-            answer(
-                mode,
-                &program,
-                ("flag", json!({"kind": "bool", "value": true})),
-            )
-            .expect_err("refused"),
-            mode,
-        );
+        let flag = ("flag", json!({"kind": "bool", "value": true}));
+        assert_eq!(answer(mode, &program, flag), Ok(json!("holds")), "{mode}");
     }
-    let spec: ProgramSpec = serde_json::from_value(program.clone()).expect("program deserializes");
-    assert_too_large(spec.to_program().expect_err("refused"), "to_program");
-    assert_too_large(
-        CompiledProgramArtifact::compile(spec).expect_err("refused"),
-        "compile",
-    );
-    let base = CompiledProgramArtifact::from_rulespec_str(&rulespec("Judgment", "flag"))
-        .expect("the base artifact compiles");
-    let mut artifact = serde_json::to_value(&base).expect("artifact serializes");
-    artifact["program"]["derived"] = program["derived"].clone();
-    assert_too_large(
-        CompiledProgramArtifact::from_json_str(&artifact.to_string()).expect_err("refused"),
-        "artifact",
-    );
+    let spec: ProgramSpec = serde_json::from_value(program).expect("program deserializes");
+    let artifact = CompiledProgramArtifact::compile(spec).expect("compiles");
+    let stored = serde_json::to_string(&artifact).expect("artifact serializes");
+    CompiledProgramArtifact::from_json_str(&stored).expect("loads");
 }
 
-// Eleven binary gates copy the first comparison 2,048 times. Keep a final
-// comparison outside the gates to vary the total by a single UTF-8 byte.
+// An `exactly_one` counts its text once. A comparison outside it varies the
+// total by a single UTF-8 byte.
 fn expanded_text() {
     let comparison = |text: &str| {
         json!({
@@ -370,10 +346,7 @@ fn expanded_text() {
         })
     };
     let program = |text: &str, tail: usize| -> ProgramSpec {
-        let mut expr = comparison(text);
-        for _ in 0..11 {
-            expr = json!({"kind": "exactly_one", "items": [expr, comparison("")]});
-        }
+        let expr = json!({"kind": "exactly_one", "items": [comparison(text), comparison("")]});
         serde_json::from_value(json!({"derived": [{
             "name": "deep", "entity": "Household", "dtype": "judgment",
             "semantics": "judgment", "expr": {
@@ -391,10 +364,8 @@ fn expanded_text() {
             )
         );
     };
-    // Expanding this one literal would exceed the RSS threshold.
-    refused(program(&"x".repeat(1024 * 1024), 0), "2,147,483,648");
-    let text = "é".repeat(1562);
-    assert_eq!(text.len() * 2048 + 2048, 6_400_000);
+    let text = "é".repeat(3_198_976);
+    assert_eq!(text.len() + 2048, 6_400_000);
     for tail in [2047, 2048] {
         CompiledProgramArtifact::compile(program(&text, tail)).expect("within the byte limit");
     }
@@ -411,53 +382,52 @@ fn match_text() {
             "{error}"
         );
     };
-    // Each concrete arm copies the subject. The outer wildcard discards
+    // Each concrete arm copies a one-node subject. The outer wildcard discards
     // the entire expansion, so a check after lowering would miss it.
-    let mut subject = format!("'{}'", "x".repeat(1024 * 1024));
-    for _ in 0..11 {
-        subject = format!("(match {subject}: 'a' => 'a' 'b' => 'b' _ => '')");
-    }
+    let subject = format!("'{}'", "x".repeat(3_300_000));
     refused(
         "Integer",
-        &format!("match {subject}: _ => 0"),
-        "2,147,491,836",
+        &format!("match (match {subject}: 'a' => 'a' 'b' => 'b' _ => ''): _ => 0"),
+        "6,600,004",
     );
 
     // Without a wildcard both subject and pattern occur in the comparison
-    // and fallback. Use binary gates to reach the limit from a short formula.
-    let pattern = "é".repeat(1561);
-    let mut gate = format!("(match 'xx': '{pattern}' => 1) == 1");
-    for _ in 0..10 {
-        gate = format!("exactly_one({gate}, false)");
-    }
-    assert_eq!(2 * (2 + pattern.len()) * 1024 + 2048, 6_400_000);
+    // and fallback.
+    let pattern = "é".repeat(1_598_975);
+    let gate = format!("exactly_one((match 'xx': '{pattern}' => 1) == 1, false)");
+    assert_eq!(2 * (2 + pattern.len()) + 4096, 6_400_000);
     let formula = |tail| format!("{gate} and '{}' == ''", "x".repeat(tail));
-    for tail in [2047, 2048] {
+    for tail in [4095, 4096] {
         CompiledProgramArtifact::from_rulespec_str(&rulespec("Judgment", &formula(tail)))
             .expect("within the byte limit");
     }
-    refused("Judgment", &formula(2049), "6,400,001");
+    refused("Judgment", &formula(4097), "6,400,001");
 }
 
-/// Each level has ten concrete arms and a wildcard. Lowering must refuse
-/// before copying the subject into the comparisons.
+/// Each level has ten concrete arms and a wildcard, and once multiplied its
+/// subject by ten. It now adds 52 nodes, and one evaluation. The depth limit
+/// admits eleven.
 fn formula_match_subjects_nested() {
     let arms = (1..=10)
         .map(|arm| format!(" {arm} => {arm}"))
         .collect::<String>();
     let mut formula = "x".to_string();
-    for _ in 0..8 {
+    for _ in 0..11 {
         formula = format!("(match {formula}:{arms} _ => 0)");
     }
-    assert_refused_by_lowering(
-        "555,555,551",
-        CompiledProgramArtifact::from_rulespec_str(&rulespec("Integer", &formula))
-            .expect_err("refused"),
-    );
+    let artifact = CompiledProgramArtifact::from_rulespec_str(&rulespec("Integer", &formula))
+        .expect("compiles");
+    let program = serde_json::to_value(&artifact.program).expect("program serializes");
+    for mode in ["explain", "fast"] {
+        for (x, value) in [(7, 7), (11, 0)] {
+            let x = ("x", json!({"kind": "integer", "value": x}));
+            let expected = json!({"kind": "integer", "value": value});
+            assert_eq!(answer(mode, &program, x), Ok(expected), "{mode}");
+        }
+    }
 }
 
-/// The separate predicate lowering path must also name the relation and
-/// refuse the expansion before copying the subject.
+/// The separate predicate lowering path holds each subject once too.
 fn predicate_match_subjects_nested() {
     let arms = (1..=10)
         .map(|arm| format!(" {arm} => {arm}"))
@@ -491,15 +461,7 @@ rules:
         formula: len(snap_unit)
 "#
     );
-    let error = CompiledProgramArtifact::from_rulespec_str(&module)
-        .expect_err("refused")
-        .to_string();
-    assert!(
-        error.contains(
-            "the formula of `snap_unit` expands to 555,555,553 nodes; the limit is 99,995"
-        ),
-        "expected the lowering to refuse the predicate, got: {error}"
-    );
+    CompiledProgramArtifact::from_rulespec_str(&module).expect("compiles");
 }
 
 /// `max(x, x, ...)` of `n` operands is `n + 1` nodes: at the formula bound
@@ -560,14 +522,14 @@ fn formula_at_the_size_bound() {
     );
 }
 
-/// `exactly_one` of `n` inputs is `1 + n² + 3n²` nodes once converted: 158
-/// operands are within the bound and answer, 159 are refused.
+/// `exactly_one` of `n` inputs is `1 + 3n` nodes: 33,331 operands are within
+/// the bound and answer, 33,332 are refused.
 fn exactly_one_near_the_size_bound() {
     let exactly_one =
         |operands: usize| format!("exactly_one({})", vec!["flag"; operands].join(", "));
     let within =
-        CompiledProgramArtifact::from_rulespec_str(&rulespec("Judgment", &exactly_one(158)))
-            .expect("158 operands compile");
+        CompiledProgramArtifact::from_rulespec_str(&rulespec("Judgment", &exactly_one(33_331)))
+            .expect("33,331 operands compile");
     let program = serde_json::to_value(&within.program).expect("program serializes");
     for mode in ["explain", "fast"] {
         assert_eq!(
@@ -581,21 +543,17 @@ fn exactly_one_near_the_size_bound() {
         );
     }
     assert_refused_by_lowering(
-        "101,125",
-        CompiledProgramArtifact::from_rulespec_str(&rulespec("Judgment", &exactly_one(159)))
-            .expect_err("159 operands are refused"),
+        "99,997",
+        CompiledProgramArtifact::from_rulespec_str(&rulespec("Judgment", &exactly_one(33_332)))
+            .expect_err("33,332 operands are refused"),
     );
 }
 
-/// Every nested subject has two concrete arms and a wildcard. The outer
-/// wildcard keeps only its result, but lowering still checks its subject.
+/// The wildcard keeps only its result, but lowering still checks its subject.
 fn formula_match_with_only_a_wildcard() {
-    let mut subject = "x".to_string();
-    for _ in 0..40 {
-        subject = format!("(match {subject}: 0 => 0 1 => 0 _ => 0)");
-    }
+    let subject = format!("max({})", vec!["x"; 99_995].join(", "));
     assert_refused_by_lowering(
-        "10,995,116,277,752",
+        "99,997",
         CompiledProgramArtifact::from_rulespec_str(&rulespec(
             "Integer",
             &format!("match {subject}: _ => 0"),
@@ -783,17 +741,17 @@ fn dense_match_fallbacks_in_last_arms() {
 }
 
 #[test]
-fn a_formula_of_nested_exactly_one_is_refused() {
+fn a_formula_of_nested_exactly_one_answers() {
     in_capped_child("formula_exactly_one_40_deep");
 }
 
 #[test]
-fn a_program_of_nested_exactly_one_is_refused_wherever_it_enters() {
+fn a_program_of_nested_exactly_one_answers_wherever_it_enters() {
     in_capped_child("json_exactly_one_131_deep");
 }
 
 #[test]
-fn exactly_one_counts_expanded_text_to_the_byte() {
+fn exactly_one_counts_text_to_the_byte() {
     in_capped_child("expanded_text");
 }
 
@@ -803,12 +761,12 @@ fn match_counts_text_before_lowering_even_in_dropped_subjects() {
 }
 
 #[test]
-fn a_formula_of_nested_match_subjects_is_refused() {
+fn a_formula_of_nested_match_subjects_answers() {
     in_capped_child("formula_match_subjects_nested");
 }
 
 #[test]
-fn a_derived_relation_predicate_of_nested_match_subjects_is_refused() {
+fn a_derived_relation_predicate_of_nested_match_subjects_compiles() {
     in_capped_child("predicate_match_subjects_nested");
 }
 

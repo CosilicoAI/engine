@@ -264,9 +264,23 @@ const SHAPES: &[Shape] = &[
         inputs: flag_input,
         answer: |_| json!("holds"),
     },
+    // A `match` in the wildcard of each `match`, all on `x + 0`, which each
+    // holds once. Two arms make two levels, so a sum fills up an odd one.
+    Shape {
+        name: "matches that hold their subject once",
+        dtype: "Integer",
+        formula: |depth| {
+            let sum = 3 + (depth - 3) % 2;
+            let mut formula = format!("x{}", " + 0".repeat(sum - 1));
+            for _ in 0..(depth - sum) / 2 {
+                formula = format!("(match x + 0: 0 => 9 500 => 9 _ => {formula})");
+            }
+            formula
+        },
+        inputs: last_branch_input,
+        answer: |depth| integer(signed(depth - 2)),
+    },
     // `exactly_one(not not flag, not flag)`: a call around a deep argument.
-    // The runtime program expands it to an or of ands of nots, which adds
-    // levels and copies the argument once per argument.
     Shape {
         name: "exactly one of a deep argument",
         dtype: "Judgment",
@@ -1100,6 +1114,8 @@ enum Kind {
     Div,
     If,
     NoMatch,
+    MatchSubject,
+    MatchArm,
     DateAddDays,
     DateAddMonths,
     DateAddYears,
@@ -1121,7 +1137,7 @@ enum Kind {
     Exists,
 }
 
-const KINDS: [Kind; 27] = [
+const KINDS: [Kind; 29] = [
     Kind::Ceil,
     Kind::Floor,
     Kind::CalendarYearsToMonths,
@@ -1133,6 +1149,8 @@ const KINDS: [Kind; 27] = [
     Kind::Div,
     Kind::If,
     Kind::NoMatch,
+    Kind::MatchSubject,
+    Kind::MatchArm,
     Kind::DateAddDays,
     Kind::DateAddMonths,
     Kind::DateAddYears,
@@ -1286,6 +1304,21 @@ fn deep_program(kind: Kind, depth: usize) -> Value {
         Kind::DaysBetween => {
             let from = date_chain(depth - 1, "date_add_days", "days");
             let expr = json!({"kind": "days_between", "from": from, "to": date_lit()});
+            ("scalar", "integer", expr)
+        }
+        Kind::MatchSubject | Kind::MatchArm => {
+            let expr = chain_of(depth, int_lit(0), 1, |inner, d| {
+                let (subject, value) = match kind {
+                    Kind::MatchSubject => (inner, int_lit(0)),
+                    _ => (int_lit(0), inner),
+                };
+                let arms = json!([{"pattern": int_lit(0), "value": value}]);
+                link(
+                    json!({"kind": "match", "subject": subject, "arms": arms, "default": int_lit(1)}),
+                    d,
+                    2,
+                )
+            });
             ("scalar", "integer", expr)
         }
         Kind::ParameterLookup => {
@@ -1597,7 +1630,8 @@ fn an_expression_as_deep_as_the_json_reader_admits_is_refused() {
                 if json_depth(&request) <= MAX_JSON_DEPTH {
                     break program;
                 }
-                depth -= 1 + (json_depth(&request) - MAX_JSON_DEPTH) / 2;
+                // A `match` arm takes three levels of JSON, and no kind more.
+                depth -= 1 + (json_depth(&request) - MAX_JSON_DEPTH) / 3;
             };
             assert!(
                 depth > 2 * MAX_EXPRESSION_DEPTH / 2,

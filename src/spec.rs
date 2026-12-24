@@ -265,8 +265,8 @@ pub const MAX_EXPRESSION_DEPTH: usize = crate::formula::MAX_FORMULA_DEPTH + 3;
 
 /// Maximum runtime nodes per rule, dated version or relation predicate.
 /// Lowering copies a `match` subject into each comparison and, without a
-/// wildcard, into the fallback. Conversion copies each `exactly_one` operand
-/// once per argument. Nesting either can multiply size within the depth limit.
+/// wildcard, into the fallback. Nesting matches in subjects can multiply size
+/// within the depth limit.
 pub const MAX_EXPRESSION_SIZE: u64 = 100_000;
 
 /// Bound the names that resolution can substitute after a formula was measured.
@@ -1959,6 +1959,19 @@ pub enum ScalarExprSpec {
         then_expr: Box<ScalarExprSpec>,
         else_expr: Box<ScalarExprSpec>,
     },
+    /// A `match` that evaluates its subject once: the value of the first arm
+    /// whose pattern equals the subject, or `default`, or without one the
+    /// error of a `no_match`. Lowering writes a `match` this way when that is
+    /// smaller than an `if` chain that repeats the subject, which it writes
+    /// otherwise. Additive to the serialized surface, so there is no
+    /// artifact-format-version bump. An engine without it refuses the
+    /// unknown `kind` on load.
+    Match {
+        subject: Box<ScalarExprSpec>,
+        arms: Vec<MatchArmSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default: Option<Box<ScalarExprSpec>>,
+    },
     /// The fallback of a `match` without a `_ =>` arm, reached only when the
     /// subject equals none of `patterns`; evaluating it is an error, never a
     /// value. It carries the subject and every listed pattern so evaluators
@@ -2184,17 +2197,25 @@ impl ExpressionSize {
             bytes: u64::try_from(arity).unwrap_or(u64::MAX).saturating_mul(16),
         }
     }
+}
 
-    /// One `or`, n `and`s and n(n-1) `not`s, plus n copies of each operand.
-    pub(crate) fn exactly_one(self, count: usize) -> Self {
-        let n = u64::try_from(count).unwrap_or(u64::MAX);
-        Self {
-            nodes: 1u64
-                .saturating_add(n.saturating_mul(n))
-                .saturating_add(n.saturating_mul(self.nodes)),
-            bytes: n.saturating_mul(self.bytes),
-        }
-    }
+/// The nodes a [`ScalarExprSpec::Match`] adds to itself and its parts: an `if`,
+/// a comparison and a read of the subject for each arm. Without a wildcard, the
+/// fallback and its read of the subject too, beside its copy of the patterns.
+pub(crate) fn match_nodes(arms: usize, fallback: bool) -> ExpressionSize {
+    let arms = u64::try_from(arms).unwrap_or(u64::MAX);
+    ExpressionSize::nodes(
+        arms.saturating_mul(3)
+            .saturating_add(2 * u64::from(fallback)),
+    )
+}
+
+/// Whether a `match` is smaller with its subject once than with `copies` of
+/// it: 1 + size + copies nodes, not size * copies. Never for a plain name.
+pub(crate) fn shares_match_subject(subject: ExpressionSize, copies: usize) -> bool {
+    let copies = u64::try_from(copies).unwrap_or(u64::MAX);
+    let extra = subject.nodes.saturating_sub(1);
+    extra.saturating_mul(copies.saturating_sub(1)) >= 2
 }
 
 impl std::ops::Add for ExpressionSize {
@@ -2214,10 +2235,42 @@ impl std::iter::Sum for ExpressionSize {
     }
 }
 
+/// One arm of a [`ScalarExprSpec::Match`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MatchArmSpec {
+    pub pattern: ScalarExprSpec,
+    pub value: ScalarExprSpec,
+}
+
+/// Every expression directly inside a [`ScalarExprSpec::Match`].
+pub(crate) fn match_parts<'a>(
+    subject: &'a ScalarExprSpec,
+    arms: &'a [MatchArmSpec],
+    default: &'a Option<Box<ScalarExprSpec>>,
+) -> impl Iterator<Item = &'a ScalarExprSpec> {
+    std::iter::once(subject)
+        .chain(arms.iter().flat_map(|arm| [&arm.pattern, &arm.value]))
+        .chain(default.as_deref())
+}
+
+/// [`match_parts`], to rewrite each in place.
+pub(crate) fn match_parts_mut<'a>(
+    subject: &'a mut ScalarExprSpec,
+    arms: &'a mut [MatchArmSpec],
+    default: &'a mut Option<Box<ScalarExprSpec>>,
+) -> impl Iterator<Item = &'a mut ScalarExprSpec> {
+    std::iter::once(subject)
+        .chain(
+            arms.iter_mut()
+                .flat_map(|arm| [&mut arm.pattern, &mut arm.value]),
+        )
+        .chain(default.as_deref_mut())
+}
+
 impl ScalarExprSpec {
     /// Size after conversion, including text in defaults and names as well
     /// as literals. Check depth before recursing through the expression.
-    #[cfg(test)]
     pub(crate) fn runtime_size(&self) -> ExpressionSize {
         self.measure(&mut Names::default())
     }
@@ -2303,6 +2356,26 @@ impl ScalarExprSpec {
                     then_expr,
                     else_expr,
                 } => condition.measure(names) + then_expr.measure(names) + else_expr.measure(names),
+                Self::Match {
+                    subject,
+                    arms,
+                    default,
+                } => {
+                    let mut size =
+                        subject.measure(names) + match_nodes(arms.len(), default.is_none());
+                    for arm in arms {
+                        // Measured once: a pattern can hold a `match` too.
+                        let pattern = arm.pattern.measure(names);
+                        size = size + pattern + arm.value.measure(names);
+                        if default.is_none() {
+                            size = size + pattern;
+                        }
+                    }
+                    match default {
+                        Some(default) => size + default.measure(names),
+                        None => size,
+                    }
+                }
                 Self::NoMatch { subject, patterns } => {
                     subject.measure(names) + sum(patterns, names)
                 }
@@ -2363,6 +2436,24 @@ impl ScalarExprSpec {
                 condition.deeper_than(below)
                     || then_expr.deeper_than(below)
                     || else_expr.deeper_than(below)
+            }
+            // As deep as the `if` chain it stands for. The node itself adds no
+            // level, so a formula within the bound stays within it.
+            Self::Match {
+                subject,
+                arms,
+                default,
+            } => {
+                let mut left = if arms.is_empty() { below } else { levels };
+                subject.deeper_than(below)
+                    || arms.iter().any(|arm| {
+                        left = left.saturating_sub(1);
+                        arm.pattern.deeper_than(left.saturating_sub(1))
+                            || arm.value.deeper_than(left)
+                    })
+                    || default
+                        .as_ref()
+                        .map_or(left < 2, |default| default.deeper_than(left))
             }
             Self::NoMatch { subject, patterns } => {
                 subject.deeper_than(below)
@@ -2531,6 +2622,37 @@ impl ScalarExprSpec {
                 then_expr: Box::new(then_expr.to_model()?),
                 else_expr: Box::new(else_expr.to_model()?),
             }),
+            Self::Match {
+                subject,
+                arms,
+                default,
+            } => {
+                let mut chain = match default {
+                    Some(default) => default.to_model()?,
+                    None => ScalarExpr::NoMatch {
+                        subject: Box::new(ScalarExpr::MatchSubject),
+                        patterns: arms
+                            .iter()
+                            .map(|arm| arm.pattern.to_model())
+                            .collect::<Result<_, _>>()?,
+                    },
+                };
+                for arm in arms.iter().rev() {
+                    chain = ScalarExpr::If {
+                        condition: Box::new(JudgmentExpr::Comparison {
+                            left: ScalarExpr::MatchSubject,
+                            op: ComparisonOp::Eq,
+                            right: arm.pattern.to_model()?,
+                        }),
+                        then_expr: Box::new(arm.value.to_model()?),
+                        else_expr: Box::new(chain),
+                    };
+                }
+                Ok(ScalarExpr::Match {
+                    subject: Box::new(subject.to_model()?),
+                    arms: Box::new(chain),
+                })
+            }
             Self::NoMatch { subject, patterns } => Ok(ScalarExpr::NoMatch {
                 subject: Box::new(subject.to_model()?),
                 patterns: patterns
@@ -2617,16 +2739,12 @@ pub enum JudgmentExprSpec {
     Not {
         item: Box<JudgmentExprSpec>,
     },
-    /// Holds when exactly one item holds. First-class in the serialized
-    /// surface so artifacts and graph consumers see one n-input gate;
-    /// `to_model` lowers it to the flat Or-of-And-of-Nots expansion the
-    /// formula sugar produced before this variant existed, so evaluation,
-    /// short-circuit reads, missing-input faults, and trace text are
-    /// unchanged. Outcomes and faults also match hand-written expansions
-    /// on every input; trace TEXT does not match those byte-for-byte,
-    /// because hand-chained and/or nest as binary pairs while this
-    /// lowering is flat n-ary. Expression-level, additive to the
-    /// serialized surface — no artifact-format-version bump.
+    /// Holds when exactly one item holds. One node here and at run time. It
+    /// reads its items in order, once each, and stops at the second that
+    /// holds, so outcomes, reads and missing-input faults are those of the
+    /// or-of-ands an author would write instead, except that dense can refuse
+    /// a mixed-type `if` in an item (`docs/rulespec.md`). Trace text says
+    /// `exactly_one(...)`.
     ExactlyOne {
         items: Vec<JudgmentExprSpec>,
     },
@@ -2667,9 +2785,10 @@ impl JudgmentExprSpec {
             Self::Comparison { left, right, .. } => {
                 one + left.measure(names) + right.measure(names)
             }
-            Self::And { items } | Self::Or { items } => one + sum(items, names),
+            Self::And { items } | Self::Or { items } | Self::ExactlyOne { items } => {
+                one + sum(items, names)
+            }
             Self::Not { item } => one + item.measure(names),
-            Self::ExactlyOne { items } => sum(items, names).exactly_one(items.len()),
         }
     }
 
@@ -2754,31 +2873,12 @@ impl JudgmentExprSpec {
                 term: term.to_model(),
                 name: name.clone(),
             }),
-            Self::ExactlyOne { items } => {
-                let lowered = items
+            Self::ExactlyOne { items } => Ok(JudgmentExpr::ExactlyOne(
+                items
                     .iter()
                     .map(JudgmentExprSpec::to_model)
-                    .collect::<Result<Vec<JudgmentExpr>, SpecError>>()?;
-                Ok(JudgmentExpr::Or(
-                    (0..lowered.len())
-                        .map(|holds| {
-                            JudgmentExpr::And(
-                                lowered
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(position, item)| {
-                                        if position == holds {
-                                            item.clone()
-                                        } else {
-                                            JudgmentExpr::Not(Box::new(item.clone()))
-                                        }
-                                    })
-                                    .collect(),
-                            )
-                        })
-                        .collect(),
-                ))
-            }
+                    .collect::<Result<Vec<JudgmentExpr>, SpecError>>()?,
+            )),
         }
     }
 }
@@ -3219,6 +3319,16 @@ mod expression_depth_tests {
                     else_expr: any(rng),
                 }
             }
+            16 if rng.below(2) == 0 => ScalarExprSpec::Match {
+                subject: any(rng),
+                arms: (0..=rng.below(3))
+                    .map(|_| MatchArmSpec {
+                        pattern: *any(rng),
+                        value: *any(rng),
+                    })
+                    .collect(),
+                default: (rng.below(2) == 0).then(|| any(rng)),
+            },
             16 => ScalarExprSpec::NoMatch {
                 subject: any(rng),
                 patterns: items(rng),
@@ -3356,6 +3466,22 @@ mod expression_depth_tests {
                 then_expr,
                 else_expr,
             } => judgment_depth(condition).max(deepest(&[then_expr, else_expr])),
+            // As `deeper_than` counts it: no level of its own, and one for
+            // each arm. This arm takes back the level `1 +` adds.
+            ScalarExprSpec::Match {
+                subject,
+                arms,
+                default,
+            } => {
+                let last = default.as_deref().map_or(2, scalar_depth) + arms.len();
+                let arms = arms.iter().enumerate().map(|(index, arm)| {
+                    index + 1 + scalar_depth(&arm.value).max(1 + scalar_depth(&arm.pattern))
+                });
+                (1 + scalar_depth(subject))
+                    .max(last)
+                    .max(arms.max().unwrap_or(0))
+                    - 1
+            }
             ScalarExprSpec::NoMatch { subject, patterns } => {
                 scalar_depth(subject).max(deepest(&patterns.iter().collect::<Vec<_>>()))
             }
@@ -3648,6 +3774,8 @@ mod expression_size_tests {
                 then_expr,
                 else_expr,
             } => judgment_nodes(condition) + scalar_nodes(then_expr) + scalar_nodes(else_expr),
+            ScalarExpr::MatchSubject => 0,
+            ScalarExpr::Match { subject, arms } => scalar_nodes(subject) + scalar_nodes(arms),
             ScalarExpr::NoMatch { subject, patterns } => {
                 scalar_nodes(subject) + patterns.iter().map(scalar_nodes).sum::<u64>()
             }
@@ -3668,9 +3796,9 @@ mod expression_size_tests {
             | JudgmentExpr::SameEntity { .. }
             | JudgmentExpr::RoleDerived { .. } => 0,
             JudgmentExpr::Exists { body, .. } => judgment_nodes(body),
-            JudgmentExpr::And(items) | JudgmentExpr::Or(items) => {
-                items.iter().map(judgment_nodes).sum()
-            }
+            JudgmentExpr::And(items)
+            | JudgmentExpr::Or(items)
+            | JudgmentExpr::ExactlyOne(items) => items.iter().map(judgment_nodes).sum(),
             JudgmentExpr::Not(item) => judgment_nodes(item),
         }
     }
@@ -3871,6 +3999,17 @@ mod expression_size_tests {
                 related_slot: 0,
                 where_clause: Some(Box::new(judgment(rng, size - 1))),
             },
+            5 if rng.below(2) == 0 => ScalarExprSpec::Match {
+                subject: Box::new(scalar(rng, size - 1)),
+                arms: vec![
+                    MatchArmSpec {
+                        pattern: lit(1),
+                        value: scalar(rng, size - 1)
+                    };
+                    2
+                ],
+                default: (rng.below(2) == 0).then(|| smaller(rng)),
+            },
             5 => ScalarExprSpec::NoMatch {
                 subject: Box::new(scalar(rng, size - 1)),
                 patterns: vec![lit(1), lit(2)],
@@ -3883,11 +4022,8 @@ mod expression_size_tests {
         }
     }
 
-    /// The count says how many nodes `to_model` builds, `exactly_one`
-    /// expansions included, on generated expressions. The expressions come
-    /// from fixed seeds and the largest converts to 815,713 nodes (pinned
-    /// below by what conversion built, not by the count), so whatever the
-    /// count says, this test builds nothing larger.
+    /// The count says how many nodes `to_model` builds, on generated
+    /// expressions from fixed seeds.
     #[test]
     fn the_count_is_the_number_of_nodes_conversion_builds() {
         let (mut checked, mut largest) = (0, 0);
@@ -3912,7 +4048,7 @@ mod expression_size_tests {
             largest = largest.max(built);
         }
         assert_eq!(checked, 4_000);
-        assert_eq!(largest, 815_713, "the generator changed");
+        assert_eq!(largest, 1_876, "the generator changed");
     }
 
     /// Include calendar conversion and the relation variants. The
@@ -3959,7 +4095,7 @@ mod expression_size_tests {
             }
         }
         assert_eq!(kinds.len(), 10, "only {kinds:?} were generated");
-        assert!(largest > 1_000, "the largest was {largest} nodes");
+        assert!(largest > 300, "the largest was {largest} nodes");
     }
 
     /// Check each wrapper below at the node limit and one node past it.
@@ -4035,21 +4171,7 @@ mod expression_size_tests {
         })]
 
         #[test]
-        fn size_errors_report_the_expanded_count(n in 225usize..400) {
-            let gate = JudgmentExprSpec::ExactlyOne {
-                items: vec![JudgmentExprSpec::Derived { name: "hidden_operand".into() }; n],
-            };
-            let spec: ProgramSpec = serde_json::from_value(serde_json::json!({
-                "derived": [{"name":"d", "entity":"Household", "dtype":"judgment",
-                    "semantics":"judgment", "expr":gate}]
-            })).unwrap();
-            let message = spec.check_expressions().unwrap_err().to_string();
-            let expected = format!("the expression of derived rule `d` expands to {} nodes; the limit is 100000", 1 + 2*n*n);
-            proptest::prop_assert_eq!(message.replace(',', ""), expected);
-        }
-
-        #[test]
-        fn expanded_payload_counts_utf8_bytes_and_input_defaults(
+        fn payload_counts_utf8_bytes_and_input_defaults(
             text in ".{0,64}", fallback in ".{0,64}", n in 2usize..9,
         ) {
             let item = JudgmentExprSpec::Comparison {
@@ -4064,10 +4186,10 @@ mod expression_size_tests {
             };
             let expr = JudgmentExprSpec::ExactlyOne { items: vec![item; n] };
             let size = expr.runtime_size();
-            let copies = u64::try_from(n * n).unwrap();
-            proptest::prop_assert_eq!(size.nodes, 1 + 4 * copies);
+            let items = u64::try_from(n).unwrap();
+            proptest::prop_assert_eq!(size.nodes, 1 + 3 * items);
             let bytes = u64::try_from(text.len() + fallback.len() + 1).unwrap();
-            proptest::prop_assert_eq!(size.bytes, copies * bytes);
+            proptest::prop_assert_eq!(size.bytes, items * bytes);
         }
 
         #[test]
@@ -4082,18 +4204,40 @@ mod expression_size_tests {
         }
     }
 
-    /// The count saturates instead of overflowing, so an expression that
-    /// would expand past `u64` is still refused.
+    #[test]
+    fn size_errors_report_the_count() {
+        for n in [100_000_usize, 123_456] {
+            let gate = JudgmentExprSpec::ExactlyOne {
+                items: vec![
+                    JudgmentExprSpec::Derived {
+                        name: "hidden_operand".into()
+                    };
+                    n
+                ],
+            };
+            let spec: ProgramSpec = serde_json::from_value(serde_json::json!({
+                "derived": [{"name":"d", "entity":"Household", "dtype":"judgment",
+                    "semantics":"judgment", "expr":gate}]
+            }))
+            .unwrap();
+            let message = spec.check_expressions().unwrap_err().to_string();
+            let expected = format!(
+                "the expression of derived rule `d` expands to {} nodes; the limit is 100000",
+                1 + n
+            );
+            assert_eq!(message.replace(',', ""), expected);
+        }
+    }
+
+    /// The count saturates instead of overflowing.
     #[test]
     fn the_count_saturates() {
-        let mut expr = JudgmentExprSpec::Derived { name: "j".into() };
-        for _ in 0..100 {
-            expr = JudgmentExprSpec::ExactlyOne {
-                items: vec![expr, JudgmentExprSpec::Derived { name: "j".into() }],
-            };
-        }
-        assert_eq!(expr.runtime_size().nodes, u64::MAX);
-        assert_eq!(expr.runtime_size().bytes, u64::MAX);
+        let most = ExpressionSize {
+            nodes: u64::MAX,
+            bytes: u64::MAX,
+        };
+        let size = most + ExpressionSize::nodes(1) + ExpressionSize::text("x");
+        assert_eq!((size.nodes, size.bytes), (u64::MAX, u64::MAX));
         assert_eq!(
             ExpressionSize {
                 nodes: 1,
@@ -4104,17 +4248,13 @@ mod expression_size_tests {
             .to_string(),
             "test expands to at least 18,446,744,073,709,551,615 payload bytes; the limit is 6,400,000"
         );
-        assert_eq!(
-            ExpressionSize::nodes(2).exactly_one(usize::MAX).nodes,
-            u64::MAX
-        );
     }
 
     /// A program is refused for an expression too large in a rule, a dated
     /// version, or a derived relation's predicate. The error names the owner.
     #[test]
     fn a_program_names_the_expression_that_is_too_large() {
-        // `exactly_one` of `n` comparisons of two literals: 1 + n² + 3n².
+        // `exactly_one` of `n` comparisons of two literals: 1 + 3n.
         let exactly_one = |n: usize| JudgmentExprSpec::ExactlyOne {
             items: (0..n)
                 .map(|_| JudgmentExprSpec::Comparison {
@@ -4124,8 +4264,8 @@ mod expression_size_tests {
                 })
                 .collect(),
         };
-        assert_eq!(exactly_one(158).runtime_size().nodes, 99_857);
-        assert_eq!(exactly_one(159).runtime_size().nodes, 101_125);
+        assert_eq!(exactly_one(33_333).runtime_size().nodes, 100_000);
+        assert_eq!(exactly_one(33_334).runtime_size().nodes, 100_003);
         let program = |rule: usize, version: usize, predicate: usize| {
             let spec: ProgramSpec = serde_json::from_value(serde_json::json!({
                 "relations": [{
@@ -4148,18 +4288,18 @@ mod expression_size_tests {
             spec.check_expressions().map_err(|error| error.to_string())
         };
         let message =
-            |location: &str| format!("{location} expands to 101,125 nodes; the limit is 100,000");
-        assert_eq!(program(158, 158, 158), Ok(()));
+            |location: &str| format!("{location} expands to 100,003 nodes; the limit is 100,000");
+        assert_eq!(program(33_333, 33_333, 33_333), Ok(()));
         assert_eq!(
-            program(159, 158, 158),
+            program(33_334, 33_333, 33_333),
             Err(message("the expression of derived rule `d`"))
         );
         assert_eq!(
-            program(158, 159, 158),
+            program(33_333, 33_334, 33_333),
             Err(message("the expression of derived rule `d`"))
         );
         assert_eq!(
-            program(158, 158, 159),
+            program(33_333, 33_333, 33_334),
             Err(message("the predicate of derived relation `r`"))
         );
     }

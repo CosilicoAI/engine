@@ -446,6 +446,7 @@ pub(crate) fn derive_from_model(
         references: Vec::new(),
         lookup_slots: BTreeMap::new(),
         inside_over_periods: false,
+        match_subjects: Vec::new(),
     };
     let mut rule_names = program.derived.keys().collect::<Vec<_>>();
     rule_names.sort();
@@ -803,6 +804,8 @@ struct Collector<'a> {
     references: Vec<(String, Flow)>,
     lookup_slots: BTreeMap<String, BTreeSet<usize>>,
     inside_over_periods: bool,
+    /// What the subject of each enclosing `match` demands of its patterns.
+    match_subjects: Vec<Demand>,
 }
 
 impl Collector<'_> {
@@ -1037,6 +1040,71 @@ impl Collector<'_> {
                 self.scalar(then_expr, flow, routing, Demand::None, None);
                 self.scalar(else_expr, flow, routing, Demand::None, None);
             }
+            ScalarExpr::Match { subject, arms } => {
+                // Each arm compares the subject with its pattern, and demands
+                // of it what a comparison does. Only a read passes a demand on,
+                // so walk any other subject, and any `where` clause, once.
+                let (mut demands, mut arm) = (Vec::new(), arms.as_ref());
+                while let ScalarExpr::If {
+                    condition,
+                    else_expr,
+                    ..
+                } = arm
+                    && let JudgmentExpr::Comparison {
+                        left: ScalarExpr::MatchSubject,
+                        op,
+                        right,
+                    } = condition.as_ref()
+                {
+                    demands.push(comparison_demand(*op, right));
+                    arm = else_expr;
+                }
+                if demands.is_empty() || matches!(arm, ScalarExpr::NoMatch { .. }) {
+                    demands.push(Demand::None);
+                }
+                demands.sort_unstable();
+                demands.dedup();
+                for (index, demand) in demands.into_iter().enumerate() {
+                    match subject.as_ref() {
+                        ScalarExpr::SingleRelated {
+                            relation,
+                            current_slot,
+                            related_slot,
+                            value,
+                            ..
+                        }
+                        | ScalarExpr::ExtremeRelated {
+                            relation,
+                            current_slot,
+                            related_slot,
+                            value,
+                            ..
+                        } if index > 0 => {
+                            let demand = match (subject.as_ref(), demand) {
+                                (ScalarExpr::ExtremeRelated { .. }, Demand::Integer) => {
+                                    Demand::Number
+                                }
+                                _ => demand,
+                            };
+                            let selection = (relation.as_str(), *current_slot, *related_slot);
+                            self.related_value(selection, value, None, demand);
+                        }
+                        ScalarExpr::Input(_)
+                        | ScalarExpr::InputForYear { .. }
+                        | ScalarExpr::InputOrElse { .. }
+                        | ScalarExpr::RoleInput { .. } => {
+                            self.scalar(subject, flow, routing, demand, None);
+                        }
+                        _ if index == 0 => self.scalar(subject, flow, routing, demand, None),
+                        _ => {}
+                    }
+                }
+                self.match_subjects
+                    .push(comparison_demand(ComparisonOp::Eq, subject));
+                self.scalar(arms, flow, routing, Demand::None, None);
+                self.match_subjects.pop();
+            }
+            ScalarExpr::MatchSubject => {}
             ScalarExpr::NoMatch { subject, patterns } => {
                 self.scalar(subject, flow, routing, Demand::None, None);
                 for pattern in patterns {
@@ -1074,7 +1142,11 @@ impl Collector<'_> {
         match expr {
             JudgmentExpr::Comparison { left, op, right } => {
                 self.scalar(left, flow, routing, comparison_demand(*op, right), None);
-                self.scalar(right, flow, routing, comparison_demand(*op, left), None);
+                let demand = match (left, self.match_subjects.last()) {
+                    (ScalarExpr::MatchSubject, Some(demand)) => *demand,
+                    _ => comparison_demand(*op, left),
+                };
+                self.scalar(right, flow, routing, demand, None);
             }
             JudgmentExpr::Derived(name) => self.reference(name, flow, routing),
             JudgmentExpr::RelationMember {
@@ -1134,7 +1206,9 @@ impl Collector<'_> {
                 }
                 self.judgment(body, flow, bound.as_ref());
             }
-            JudgmentExpr::And(items) | JudgmentExpr::Or(items) => {
+            JudgmentExpr::And(items)
+            | JudgmentExpr::Or(items)
+            | JudgmentExpr::ExactlyOne(items) => {
                 for item in items {
                     self.judgment(item, flow, routing);
                 }
@@ -1283,6 +1357,7 @@ fn collect_scalar_relations(expr: &ScalarExpr, relations: &mut BTreeSet<String>)
         | ScalarExpr::Derived(_)
         | ScalarExpr::RoleInput { .. }
         | ScalarExpr::RoleDerived { .. }
+        | ScalarExpr::MatchSubject
         | ScalarExpr::PeriodStart
         | ScalarExpr::PeriodEnd => {}
         ScalarExpr::ParameterLookup { index: value, .. }
@@ -1356,6 +1431,10 @@ fn collect_scalar_relations(expr: &ScalarExpr, relations: &mut BTreeSet<String>)
         ScalarExpr::OnlyRelated { relation, .. } => {
             relations.insert(relation.clone());
         }
+        ScalarExpr::Match { subject, arms } => {
+            collect_scalar_relations(subject, relations);
+            collect_scalar_relations(arms, relations);
+        }
         ScalarExpr::NoMatch { subject, patterns } => {
             collect_scalar_relations(subject, relations);
             for pattern in patterns {
@@ -1388,7 +1467,7 @@ fn collect_judgment_relations(expr: &JudgmentExpr, relations: &mut BTreeSet<Stri
             relations.insert(relation.clone());
             collect_judgment_relations(body, relations);
         }
-        JudgmentExpr::And(items) | JudgmentExpr::Or(items) => {
+        JudgmentExpr::And(items) | JudgmentExpr::Or(items) | JudgmentExpr::ExactlyOne(items) => {
             for item in items {
                 collect_judgment_relations(item, relations);
             }

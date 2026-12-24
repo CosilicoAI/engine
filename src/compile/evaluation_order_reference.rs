@@ -399,6 +399,20 @@ fn collect_scalar_dependencies(
             collect_scalar_dependencies(then_expr, dependencies, relation_dependencies);
             collect_scalar_dependencies(else_expr, dependencies, relation_dependencies);
         }
+        ScalarExprSpec::Match {
+            subject,
+            arms,
+            default,
+        } => {
+            collect_scalar_dependencies(subject, dependencies, relation_dependencies);
+            for arm in arms {
+                collect_scalar_dependencies(&arm.pattern, dependencies, relation_dependencies);
+                collect_scalar_dependencies(&arm.value, dependencies, relation_dependencies);
+            }
+            if let Some(default) = default {
+                collect_scalar_dependencies(default, dependencies, relation_dependencies);
+            }
+        }
         ScalarExprSpec::NoMatch { subject, patterns } => {
             collect_scalar_dependencies(subject, dependencies, relation_dependencies);
             for pattern in patterns {

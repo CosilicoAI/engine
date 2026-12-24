@@ -16,6 +16,7 @@ use crate::rulespec::ModuleMetadata;
 use crate::spec::{
     DerivedSemanticsSpec, DerivedSpec, IndexedParameterSpec, JudgmentExprSpec,
     ParameterVersionSpec, ProgramSpec, RelatedValueRefSpec, RelationSpec, ScalarExprSpec, UnitSpec,
+    match_parts,
 };
 
 #[derive(Debug, Error)]
@@ -2490,6 +2491,15 @@ fn collect_fast_blockers_from_scalar_expr(
             collect_fast_blockers_from_scalar_expr(derived_name, rules, then_expr, blockers);
             collect_fast_blockers_from_scalar_expr(derived_name, rules, else_expr, blockers);
         }
+        ScalarExprSpec::Match {
+            subject,
+            arms,
+            default,
+        } => {
+            for expr in match_parts(subject, arms, default) {
+                collect_fast_blockers_from_scalar_expr(derived_name, rules, expr, blockers);
+            }
+        }
         ScalarExprSpec::NoMatch { subject, patterns } => {
             collect_fast_blockers_from_scalar_expr(derived_name, rules, subject, blockers);
             for pattern in patterns {
@@ -2794,6 +2804,15 @@ fn collect_scalar_dependencies(
             collect_scalar_dependencies(then_expr, dependencies, aggregated_relations);
             collect_scalar_dependencies(else_expr, dependencies, aggregated_relations);
         }
+        ScalarExprSpec::Match {
+            subject,
+            arms,
+            default,
+        } => {
+            for expr in match_parts(subject, arms, default) {
+                collect_scalar_dependencies(expr, dependencies, aggregated_relations);
+            }
+        }
         ScalarExprSpec::NoMatch { subject, patterns } => {
             collect_scalar_dependencies(subject, dependencies, aggregated_relations);
             for pattern in patterns {
@@ -2935,6 +2954,15 @@ fn collect_relation_members_from_scalar(
             has_atom |= collect_relation_members_from_judgment(condition, relations);
             has_atom |= collect_relation_members_from_scalar(then_expr, relations);
             has_atom |= collect_relation_members_from_scalar(else_expr, relations);
+        }
+        ScalarExprSpec::Match {
+            subject,
+            arms,
+            default,
+        } => {
+            for expr in match_parts(subject, arms, default) {
+                has_atom |= collect_relation_members_from_scalar(expr, relations);
+            }
         }
         ScalarExprSpec::NoMatch { subject, patterns } => {
             has_atom |= collect_relation_members_from_scalar(subject, relations);

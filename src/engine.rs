@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crate::interval_table::IntervalTableOp;
 use crate::model::{
-    ComparisonOp, DType, DataSet, Derived, DerivedSemantics, Extreme, JudgmentExpr,
+    ComparisonOp, DType, DataSet, Derived, DerivedSemantics, Extreme, Gate, JudgmentExpr,
     JudgmentOutcome, Period, Program, RelatedValueRef, ScalarExpr, ScalarValue, Term,
 };
 use crate::number::{Number, RelatedSum};
@@ -415,6 +415,9 @@ pub(crate) fn relation_construct_outside_derived_relation(construct: &str) -> Ev
         "relation_role_outside_scope: {construct} can only be evaluated inside a derived relation's predicate, outside any aggregation's `where` clause or aggregated value"
     ))
 }
+
+/// Conversion never builds this; a `model::Program` built directly could.
+pub(crate) const OUTSIDE_MATCH: &str = "a match subject outside a match";
 
 pub(crate) fn describe_match_operand(expr: &ScalarExpr) -> String {
     match expr {
@@ -863,6 +866,8 @@ pub struct Engine<'a> {
     execution_trace: HashMap<CacheKey, NodeExecutionTrace>,
     trace_index: HashMap<CacheKey, NodeTraceIndex>,
     active_evaluations: Vec<CacheKey>,
+    /// The subject's value of each `match` under evaluation, innermost last.
+    match_subjects: Vec<ScalarValue>,
     /// Whether to record the per-node trace. The bulk evaluator borrows this
     /// interpreter for per-entity relation work and never reads a trace.
     tracing: bool,
@@ -1233,6 +1238,7 @@ impl<'a> Engine<'a> {
             execution_trace: HashMap::new(),
             trace_index: HashMap::new(),
             active_evaluations: Vec::new(),
+            match_subjects: Vec::new(),
             tracing,
             derived_members: HashMap::new(),
             pending_members: HashMap::new(),
@@ -2739,6 +2745,19 @@ impl<'a> Engine<'a> {
                     self.eval_scalar_expr_inner(else_expr, entity_id, period, relation_context)
                 }
             }
+            ScalarExpr::Match { subject, arms } => {
+                let value =
+                    self.eval_scalar_expr_inner(subject, entity_id, period, relation_context)?;
+                self.match_subjects.push(value);
+                let result = self.eval_scalar_expr_inner(arms, entity_id, period, relation_context);
+                self.match_subjects.pop();
+                result
+            }
+            ScalarExpr::MatchSubject => Ok(self
+                .match_subjects
+                .last()
+                .cloned()
+                .ok_or_else(|| EvalError::TypeMismatch(OUTSIDE_MATCH.to_string()))?),
             ScalarExpr::NoMatch { subject, patterns } => {
                 let value =
                     self.eval_scalar_expr_inner(subject, entity_id, period, relation_context)?;
@@ -2834,66 +2853,13 @@ impl<'a> Engine<'a> {
                 )
             }
             JudgmentExpr::And(items) => {
-                let mut saw_undetermined = false;
-                for (index, item) in items.iter().enumerate() {
-                    match self.eval_judgment_expr_inner(
-                        item,
-                        entity_id,
-                        period,
-                        relation_context,
-                    )? {
-                        JudgmentOutcome::Holds => {}
-                        JudgmentOutcome::NotHolds => {
-                            for skipped in &items[index + 1..] {
-                                self.record_skipped_judgment_dependencies(
-                                    skipped,
-                                    entity_id,
-                                    period,
-                                    relation_context,
-                                    TraceSkipReason::ShortCircuit,
-                                );
-                            }
-                            return Ok(JudgmentOutcome::NotHolds);
-                        }
-                        JudgmentOutcome::Undetermined => saw_undetermined = true,
-                    }
-                }
-                Ok(if saw_undetermined {
-                    JudgmentOutcome::Undetermined
-                } else {
-                    JudgmentOutcome::Holds
-                })
+                self.gate(Gate::And, items, entity_id, period, relation_context)
             }
             JudgmentExpr::Or(items) => {
-                let mut saw_undetermined = false;
-                for (index, item) in items.iter().enumerate() {
-                    match self.eval_judgment_expr_inner(
-                        item,
-                        entity_id,
-                        period,
-                        relation_context,
-                    )? {
-                        JudgmentOutcome::Holds => {
-                            for skipped in &items[index + 1..] {
-                                self.record_skipped_judgment_dependencies(
-                                    skipped,
-                                    entity_id,
-                                    period,
-                                    relation_context,
-                                    TraceSkipReason::ShortCircuit,
-                                );
-                            }
-                            return Ok(JudgmentOutcome::Holds);
-                        }
-                        JudgmentOutcome::NotHolds => {}
-                        JudgmentOutcome::Undetermined => saw_undetermined = true,
-                    }
-                }
-                Ok(if saw_undetermined {
-                    JudgmentOutcome::Undetermined
-                } else {
-                    JudgmentOutcome::NotHolds
-                })
+                self.gate(Gate::Or, items, entity_id, period, relation_context)
+            }
+            JudgmentExpr::ExactlyOne(items) => {
+                self.gate(Gate::ExactlyOne, items, entity_id, period, relation_context)
             }
             JudgmentExpr::Not(item) => Ok(
                 match self.eval_judgment_expr_inner(item, entity_id, period, relation_context)? {
@@ -2903,6 +2869,39 @@ impl<'a> Engine<'a> {
                 },
             ),
         }
+    }
+
+    fn gate(
+        &mut self,
+        gate: Gate,
+        items: &'a [JudgmentExpr],
+        entity_id: &str,
+        period: &Period,
+        relation_context: Option<RelationEvalContext<'_>>,
+    ) -> Eval<JudgmentOutcome> {
+        let (mut holds, mut undetermined) = (gate.start(), false);
+        for (index, item) in items.iter().enumerate() {
+            let item = self.eval_judgment_expr_inner(item, entity_id, period, relation_context)?;
+            if item == JudgmentOutcome::Undetermined {
+                undetermined = true;
+            } else if !gate.admits(&mut holds, item.is_holds()) {
+                for skipped in &items[index + 1..] {
+                    self.record_skipped_judgment_dependencies(
+                        skipped,
+                        entity_id,
+                        period,
+                        relation_context,
+                        TraceSkipReason::ShortCircuit,
+                    );
+                }
+                return Ok(holds.into());
+            }
+        }
+        Ok(if undetermined {
+            JudgmentOutcome::Undetermined
+        } else {
+            holds.into()
+        })
     }
 
     /// Walk the related entities of `entity_id` in order, and fold into
@@ -4100,6 +4099,7 @@ fn collect_scalar_trace_references(
         | ScalarExpr::Input(_)
         | ScalarExpr::InputOrElse { .. }
         | ScalarExpr::RoleInput { .. }
+        | ScalarExpr::MatchSubject
         | ScalarExpr::PeriodStart
         | ScalarExpr::PeriodEnd => {}
         ScalarExpr::Derived(name) => derived.push(TraceReference::Routed(name.clone())),
@@ -4184,6 +4184,10 @@ fn collect_scalar_trace_references(
             collect_scalar_trace_references(then_expr, derived, parameters);
             collect_scalar_trace_references(else_expr, derived, parameters);
         }
+        ScalarExpr::Match { subject, arms } => {
+            collect_scalar_trace_references(subject, derived, parameters);
+            collect_scalar_trace_references(arms, derived, parameters);
+        }
         ScalarExpr::NoMatch { subject, patterns } => {
             collect_scalar_trace_references(subject, derived, parameters);
             for pattern in patterns {
@@ -4235,7 +4239,7 @@ fn collect_judgment_trace_references(
         JudgmentExpr::RelationMember { .. }
         | JudgmentExpr::RelationAtom { .. }
         | JudgmentExpr::SameEntity { .. } => {}
-        JudgmentExpr::And(items) | JudgmentExpr::Or(items) => {
+        JudgmentExpr::And(items) | JudgmentExpr::Or(items) | JudgmentExpr::ExactlyOne(items) => {
             for item in items {
                 collect_judgment_trace_references(item, derived, parameters);
             }

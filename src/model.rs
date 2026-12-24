@@ -267,6 +267,55 @@ impl JudgmentOutcome {
     }
 }
 
+impl From<bool> for JudgmentOutcome {
+    fn from(holds: bool) -> Self {
+        if holds { Self::Holds } else { Self::NotHolds }
+    }
+}
+
+/// How `and`, `or` and `exactly_one` read their items: in order, stopping at
+/// the item that settles the outcome. Every evaluator folds a row with this.
+/// An undetermined item settles nothing. It leaves the row undetermined unless
+/// a later item settles it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Gate {
+    And,
+    Or,
+    /// Settled, as not held, by the second item that holds. This is what the
+    /// `or` of `n` `and`s gives that `exactly_one` stands for, branch `i`
+    /// asserting item `i` and denying the rest. Each branch reads a prefix of
+    /// the items, up to its first false term. So their first reads are in item
+    /// order, and they end where every branch has failed, at the second item
+    /// that holds, or at the last item.
+    ExactlyOne,
+}
+
+impl Gate {
+    /// Whether the gate holds before any item is read.
+    pub(crate) fn start(self) -> bool {
+        matches!(self, Self::And)
+    }
+
+    /// Fold in an item that holds or doesn't. False when that settles it.
+    pub(crate) fn admits(self, holds: &mut bool, item: bool) -> bool {
+        match self {
+            Self::And => {
+                *holds = item;
+                item
+            }
+            Self::Or => {
+                *holds = item;
+                !item
+            }
+            Self::ExactlyOne => {
+                let second = *holds && item;
+                *holds = (*holds || item) && !second;
+                !second
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComparisonOp {
     Lt,
@@ -482,6 +531,15 @@ pub enum ScalarExpr {
         then_expr: Box<ScalarExpr>,
         else_expr: Box<ScalarExpr>,
     },
+    /// A `match` that evaluates its subject once. `arms` is the chain of `if`s
+    /// that any other `match` is, with [`Self::MatchSubject`] where that one
+    /// repeats the subject.
+    Match {
+        subject: Box<ScalarExpr>,
+        arms: Box<ScalarExpr>,
+    },
+    /// The subject's value in the innermost enclosing [`Self::Match`].
+    MatchSubject,
     /// The fallback of a `match` without a `_ =>` arm: an error naming the
     /// subject's value and the arms. Lowering places it as the innermost
     /// `else` of the match's comparison chain, so an evaluation reaches it
@@ -550,6 +608,8 @@ pub enum JudgmentExpr {
     },
     And(Vec<JudgmentExpr>),
     Or(Vec<JudgmentExpr>),
+    /// Holds when exactly one item holds (see [`Gate::ExactlyOne`]).
+    ExactlyOne(Vec<JudgmentExpr>),
     Not(Box<JudgmentExpr>),
     /// `t.name` for a judgment derived rule, evaluated at the term's id. The
     /// same scope and kind rules as [`ScalarExpr::RoleDerived`] apply.
@@ -1054,6 +1114,7 @@ fn collect_input_slots_from_scalar_expr<'a>(expr: &'a ScalarExpr, slots: &mut Ha
     match expr {
         ScalarExpr::Literal(_)
         | ScalarExpr::Derived(_)
+        | ScalarExpr::MatchSubject
         | ScalarExpr::PeriodStart
         | ScalarExpr::PeriodEnd => {}
         ScalarExpr::InputForYear { input, .. } => {
@@ -1152,6 +1213,10 @@ fn collect_input_slots_from_scalar_expr<'a>(expr: &'a ScalarExpr, slots: &mut Ha
             collect_input_slots_from_scalar_expr(then_expr, slots);
             collect_input_slots_from_scalar_expr(else_expr, slots);
         }
+        ScalarExpr::Match { subject, arms } => {
+            collect_input_slots_from_scalar_expr(subject, slots);
+            collect_input_slots_from_scalar_expr(arms, slots);
+        }
         ScalarExpr::NoMatch { subject, patterns } => {
             collect_input_slots_from_scalar_expr(subject, slots);
             for pattern in patterns {
@@ -1181,9 +1246,11 @@ fn judgment_has_relation_construct(expr: &JudgmentExpr, atoms_only: bool) -> boo
             scalar_has_relation_construct(left, atoms_only)
                 || scalar_has_relation_construct(right, atoms_only)
         }
-        JudgmentExpr::And(items) | JudgmentExpr::Or(items) => items
-            .iter()
-            .any(|item| judgment_has_relation_construct(item, atoms_only)),
+        JudgmentExpr::And(items) | JudgmentExpr::Or(items) | JudgmentExpr::ExactlyOne(items) => {
+            items
+                .iter()
+                .any(|item| judgment_has_relation_construct(item, atoms_only))
+        }
         JudgmentExpr::Not(item) => judgment_has_relation_construct(item, atoms_only),
     }
 }
@@ -1197,6 +1264,7 @@ fn scalar_has_relation_construct(expr: &ScalarExpr, atoms_only: bool) -> bool {
         | ScalarExpr::InputOrElse { .. }
         | ScalarExpr::Derived(_)
         | ScalarExpr::InputForYear { .. }
+        | ScalarExpr::MatchSubject
         | ScalarExpr::PeriodStart
         | ScalarExpr::PeriodEnd
         | ScalarExpr::OnlyRelated { .. } => false,
@@ -1230,6 +1298,7 @@ fn scalar_has_relation_construct(expr: &ScalarExpr, atoms_only: bool) -> bool {
                 || scalar(then_expr)
                 || scalar(else_expr)
         }
+        ScalarExpr::Match { subject, arms } => scalar(subject) || scalar(arms),
         ScalarExpr::NoMatch { subject, patterns } => scalar(subject) || patterns.iter().any(scalar),
         ScalarExpr::OverPeriods { value, n, .. } => {
             scalar(value) || n.as_ref().is_some_and(|n| scalar(n))
@@ -1251,7 +1320,7 @@ fn collect_input_slots_from_judgment_expr<'a>(
         | JudgmentExpr::RelationMember { .. }
         | JudgmentExpr::RelationAtom { .. }
         | JudgmentExpr::SameEntity { .. } => {}
-        JudgmentExpr::And(items) | JudgmentExpr::Or(items) => {
+        JudgmentExpr::And(items) | JudgmentExpr::Or(items) | JudgmentExpr::ExactlyOne(items) => {
             for item in items {
                 collect_input_slots_from_judgment_expr(item, slots);
             }
@@ -1434,5 +1503,67 @@ mod rounding_tests {
         assert_eq!(RoundingMode::HalfEven.as_str(), "half_even");
         assert_eq!(RoundingMode::Floor.as_str(), "floor");
         assert_eq!(RoundingMode::Ceil.as_str(), "ceil");
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::{Gate, JudgmentOutcome};
+
+    /// Fold `items` as the evaluators do. `None` is an item that fails. Gives
+    /// the outcome, and how many items were read.
+    fn fold(
+        gate: Gate,
+        items: impl Iterator<Item = Option<JudgmentOutcome>>,
+    ) -> (Option<JudgmentOutcome>, usize) {
+        let (mut holds, mut undetermined, mut read) = (gate.start(), false, 0);
+        for item in items {
+            read += 1;
+            match item {
+                None => return (None, read),
+                Some(JudgmentOutcome::Undetermined) => undetermined = true,
+                Some(item) if !gate.admits(&mut holds, item.is_holds()) => {
+                    return (Some(holds.into()), read);
+                }
+                Some(_) => {}
+            }
+        }
+        let outcome = if undetermined {
+            JudgmentOutcome::Undetermined
+        } else {
+            holds.into()
+        };
+        (Some(outcome), read)
+    }
+
+    /// `exactly_one` gives what the `or` of `and`s gives on every list of up to
+    /// six items that hold, don't, are undetermined or fail, and reads as far.
+    #[test]
+    fn exactly_one_is_its_expansion() {
+        use JudgmentOutcome::{Holds, NotHolds, Undetermined};
+        for n in 0..=6_usize {
+            for case in 0..4_usize.pow(n as u32) {
+                let items = (0..n)
+                    .map(|i| {
+                        [Some(Holds), Some(NotHolds), Some(Undetermined), None]
+                            [case / 4_usize.pow(i as u32) % 4]
+                    })
+                    .collect::<Vec<_>>();
+                let furthest = std::cell::Cell::new(0);
+                let branch = |holds: usize| {
+                    let terms = items.iter().enumerate().map(|(position, item)| match item {
+                        Some(Holds) if position != holds => Some(NotHolds),
+                        Some(NotHolds) if position != holds => Some(Holds),
+                        item => *item,
+                    });
+                    let (outcome, read) = fold(Gate::And, terms);
+                    furthest.set(furthest.get().max(read));
+                    outcome
+                };
+                let (expansion, _) = fold(Gate::Or, (0..n).map(branch));
+                let node = fold(Gate::ExactlyOne, items.iter().copied());
+                assert_eq!(node, (expansion, furthest.get()), "{items:?}");
+            }
+        }
     }
 }
