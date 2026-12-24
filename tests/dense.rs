@@ -768,14 +768,10 @@ fn rulespec_limits_relation_rule_and_input_names_to_1024_bytes() {
         );
     }
 
-    // Four ten-arm matches copy the resolved name 10,000 times.
+    // Ten thousand reads of the resolved name.
     let mut doc = document();
     doc.rules[2].name = "x".repeat(641);
-    let arms = (1..=10).map(|i| format!(" {i} => {i}")).collect::<String>();
-    let mut formula = "len(members)".to_string();
-    for _ in 0..4 {
-        formula = format!("(match {formula}:{arms} _ => 0)");
-    }
+    let formula = format!("max({})", vec!["len(members)"; 10_000].join(", "));
     doc.rules[3].versions[0].formula = Some(formula);
     let error = doc.to_program_spec().unwrap_err().to_string();
     assert!(
