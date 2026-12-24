@@ -1953,7 +1953,10 @@ impl RulesDocument {
                 path: path.to_string(),
                 message: format!("rule {name:?}: {message}"),
             };
-            let mut inspect = |node: &serde_yaml::Value, prefix: String, fields: &[&str]| {
+            let inspect = |node: &serde_yaml::Value,
+                           prefix: &str,
+                           fields: &[&str],
+                           diagnostics: &mut Vec<RuleSpecDiagnostic>| {
                 let Some(map) = node.as_mapping() else {
                     return;
                 };
@@ -1969,7 +1972,7 @@ impl RulesDocument {
                     }
                     let hint = suggestion(&spelling, fields);
                     let key = format!("{prefix}.{}", bounded_for_error(&spelling));
-                    self.key_diagnostics.push(RuleSpecDiagnostic {
+                    diagnostics.push(RuleSpecDiagnostic {
                         code: RuleSpecDiagnosticCode::UnknownKey,
                         path: path.to_string(),
                         rule: rule.name.clone(),
@@ -1978,7 +1981,12 @@ impl RulesDocument {
                     });
                 }
             };
-            inspect(node, format!("rules[{i}]"), &rule_fields);
+            inspect(
+                node,
+                &format!("rules[{i}]"),
+                &rule_fields,
+                &mut self.key_diagnostics,
+            );
             if rule.versions.is_empty() {
                 continue;
             }
@@ -1994,10 +2002,20 @@ impl RulesDocument {
                 if table && has_value(&versions[j], "formula") {
                     return Err(invalid(format!("{prefix}.formula conflicts with values")));
                 }
+                let start = self.key_diagnostics.len();
+                inspect(
+                    &versions[j],
+                    &prefix,
+                    version_fields,
+                    &mut self.key_diagnostics,
+                );
                 if table && version.values.is_empty() {
-                    return Err(invalid(format!("{prefix} needs non-empty values")));
+                    let mut message = format!("{prefix} needs non-empty values");
+                    for diagnostic in &self.key_diagnostics[start..] {
+                        message.push_str(&format!("\n[{}] {diagnostic}", diagnostic.code.as_str()));
+                    }
+                    return Err(invalid(message));
                 }
-                inspect(&versions[j], prefix, version_fields);
             }
         }
         Ok(())
