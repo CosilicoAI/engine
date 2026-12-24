@@ -152,6 +152,18 @@ pub enum SpecError {
         effective_from: NaiveDate,
         effective_to: NaiveDate,
     },
+    /// Two versions of one rule claim the same date, and only their order in
+    /// the document, or an end date that was not meant, would choose (#124).
+    #[error(
+        "rule `{rule}` has two versions for {date}: one starts on {first_from}{}, another on {date}; end the first before the second starts, or remove one",
+        .first_to.map(|to| format!(" and ends on {to}")).unwrap_or_default()
+    )]
+    OverlappingVersions {
+        rule: String,
+        first_from: NaiveDate,
+        first_to: Option<NaiveDate>,
+        date: NaiveDate,
+    },
     /// `max()` or `min()` with no operand, which has no value. A
     /// `model::Program` built directly in Rust skips this check; explain, fast
     /// and dense then each fail with a type mismatch carrying this text.
@@ -525,6 +537,7 @@ impl ProgramSpec {
                     .versions
                     .iter()
                     .map(|version| (version.effective_from, version.effective_to)),
+                parameter.same_values(),
             )?;
         }
         for derived in &self.derived {
@@ -534,6 +547,7 @@ impl ProgramSpec {
                     .versions
                     .iter()
                     .map(|version| (version.effective_from, version.effective_to)),
+                |_, _| false,
             )?;
         }
         Ok(())
@@ -1231,12 +1245,20 @@ pub struct IndexedParameterSpec {
 }
 
 impl IndexedParameterSpec {
+    /// Whether two versions, by position, hold one table. Merging compatible
+    /// declarations of a parameter can leave such versions overlapping, and
+    /// then either gives the same value.
+    fn same_values(&self) -> impl Fn(usize, usize) -> bool + '_ {
+        |left, right| self.versions[left].values == self.versions[right].values
+    }
+
     fn to_model(&self) -> Result<IndexedParameter, SpecError> {
         validate_effective_ranges(
             &self.name,
             self.versions
                 .iter()
                 .map(|version| (version.effective_from, version.effective_to)),
+            self.same_values(),
         )?;
         Ok(IndexedParameter {
             id: self.id.clone(),
@@ -1357,6 +1379,7 @@ impl DerivedSpec {
             self.versions
                 .iter()
                 .map(|version| (version.effective_from, version.effective_to)),
+            |_, _| false,
         )?;
         check_rule(&self.name)?;
         Ok(Derived {
@@ -1407,11 +1430,18 @@ impl DerivedSpec {
     }
 }
 
+/// Refuse a version that ends before it starts, and two that both claim a date:
+/// they start together, or one states an end on or after the other's start. A
+/// version without an end runs until the next one starts, so a later version
+/// never overlaps it. `same` tells whether two versions, by position, say the
+/// same, which leaves nothing to choose.
 fn validate_effective_ranges(
     rule: &str,
     versions: impl IntoIterator<Item = (NaiveDate, Option<NaiveDate>)>,
+    same: impl Fn(usize, usize) -> bool,
 ) -> Result<(), SpecError> {
-    for (effective_from, effective_to) in versions {
+    let mut ranges = Vec::new();
+    for (position, (effective_from, effective_to)) in versions.into_iter().enumerate() {
         if let Some(effective_to) = effective_to
             && effective_to < effective_from
         {
@@ -1419,6 +1449,23 @@ fn validate_effective_ranges(
                 rule: rule.to_string(),
                 effective_from,
                 effective_to,
+            });
+        }
+        ranges.push((effective_from, effective_to, position));
+    }
+    ranges.sort_unstable();
+    for (index, &(first_from, first_to, first)) in ranges.iter().enumerate() {
+        let claimed = first_to.unwrap_or(first_from);
+        let overlap = ranges[index + 1..]
+            .iter()
+            .take_while(|(from, ..)| *from <= claimed)
+            .find(|(.., second)| !same(first, *second));
+        if let Some(&(date, ..)) = overlap {
+            return Err(SpecError::OverlappingVersions {
+                rule: rule.to_string(),
+                first_from,
+                first_to,
+                date,
             });
         }
     }

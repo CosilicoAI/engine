@@ -609,8 +609,9 @@ impl Derived {
             .map(|(_, version)| &version.semantics)
     }
 
-    /// Original version index and applicable semantics; equal-start ties retain
-    /// the existing last-in-document selector behavior.
+    /// Original version index and applicable semantics. `ProgramSpec` refuses
+    /// versions that start together; in a `Program` built directly, the last
+    /// of them wins.
     pub fn version_at(&self, date: NaiveDate) -> Option<(usize, &DerivedVersion)> {
         self.versions
             .iter()

@@ -2,7 +2,7 @@
 //! No statutory model or external population is read by these tests.
 use std::collections::HashMap;
 
-use axiom_rules_engine::compile::CompiledProgramArtifact;
+use axiom_rules_engine::compile::{CompileError, CompiledProgramArtifact};
 use axiom_rules_engine::dense::{
     CalculationLifetimePlan, DenseBatchSpec, DenseColumn, DenseCompileError, DenseCompiledProgram,
     DenseOutputValue, DenseRelationBatchSpec, DenseRelationKey, SelectedVersion,
@@ -12,7 +12,7 @@ use axiom_rules_engine::lifetime_api::{
     execute_lifetime_wire_request, parse_lifetime_request, parse_lifetime_wire_request,
 };
 use axiom_rules_engine::model::{Period, PeriodKind};
-use axiom_rules_engine::spec::{DerivedSemanticsSpec, ScalarExprSpec, ScalarValueSpec};
+use axiom_rules_engine::spec::{DerivedSemanticsSpec, ScalarExprSpec, ScalarValueSpec, SpecError};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
@@ -232,27 +232,22 @@ fn missing_parameter_version_is_distinct_from_a_missing_key() {
 }
 
 #[test]
-fn overlapping_equal_start_versions_preserve_existing_last_document_selection() {
-    let mut program = fixture().program;
-    let mut extra = program.derived[0].versions[1].clone();
-    extra.semantics = program.derived[0].versions[0].semantics.clone();
-    program.derived[0].versions.push(extra);
-    let mut extra = program.parameters[0].versions[1].clone();
-    extra.values = program.parameters[0].versions[0].values.clone();
-    program.parameters[0].versions.push(extra);
-    let artifact = CompiledProgramArtifact::compile(program).unwrap();
-    let plan = CalculationLifetimePlan::from_artifact(&artifact, "Worker", year(2026)).unwrap();
-    assert_eq!(numeric(&plan)[0], Decimal::new(125, 1));
-    assert!(plan.selected_versions().iter().all(|s| matches!(
-        s,
-        SelectedVersion::Derived {
-            version_index: 2,
-            ..
-        } | SelectedVersion::Parameter {
-            version_index: 2,
-            ..
-        }
-    )));
+fn versions_that_start_together_are_refused_not_settled_by_document_order() {
+    let base = fixture().program;
+    let mut derived = base.clone();
+    let mut extra = derived.derived[0].versions[1].clone();
+    extra.semantics = derived.derived[0].versions[0].semantics.clone();
+    derived.derived[0].versions.push(extra);
+    let mut parameter = base;
+    let mut extra = parameter.parameters[0].versions[1].clone();
+    extra.values = parameter.parameters[0].versions[0].values.clone();
+    parameter.parameters[0].versions.push(extra);
+    for program in [derived, parameter] {
+        assert!(matches!(
+            CompiledProgramArtifact::compile(program),
+            Err(CompileError::Spec(SpecError::OverlappingVersions { .. }))
+        ));
+    }
 }
 
 #[test]

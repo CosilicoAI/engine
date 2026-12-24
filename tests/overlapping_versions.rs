@@ -1,0 +1,159 @@
+//! Two versions of one rule never both claim a date (#124). Before, the last in
+//! the document won, so its order decided the result.
+
+use axiom_rules_engine::api::{ExecutionRequest, execute_request};
+use axiom_rules_engine::compile::{CompileError, CompiledProgramArtifact};
+use axiom_rules_engine::spec::{ProgramSpec, SpecError};
+use proptest::prelude::*;
+use serde_json::{Value, json};
+
+type Dates<'a> = (&'a str, Option<&'a str>);
+
+/// A program whose rule `amount` is of `kind`, and whose version `i` holds
+/// `i + 1`. A module can't state such dates: its loader refuses them first.
+fn program(kind: &str, versions: &[Dates<'_>]) -> ProgramSpec {
+    let number = |index: usize| json!({"kind": "integer", "value": index + 1});
+    let versions = versions
+        .iter()
+        .enumerate()
+        .map(|(index, (from, to))| match kind {
+            "parameters" => {
+                json!({"effective_from": from, "effective_to": to, "values": {"0": number(index)}})
+            }
+            _ => json!({"effective_from": from, "effective_to": to, "semantics": "scalar",
+                "expr": {"kind": "literal", "value": number(index)}}),
+        })
+        .collect::<Vec<_>>();
+    let rule = match kind {
+        "parameters" => json!({"name": "amount", "unit": null, "versions": versions}),
+        _ => json!({"name": "amount", "entity": "Person", "dtype": "integer", "unit": null,
+            "semantics": "scalar", "expr": {"kind": "literal", "value": number(99)}, "versions": versions}),
+    };
+    serde_json::from_value(json!({ kind: [rule] })).unwrap()
+}
+
+fn compile(kind: &str, versions: &[Dates<'_>]) -> Result<CompiledProgramArtifact, CompileError> {
+    CompiledProgramArtifact::compile(program(kind, versions))
+}
+
+fn overlap(kind: &str, versions: &[Dates<'_>]) -> String {
+    match compile(kind, versions) {
+        Err(CompileError::Spec(error @ SpecError::OverlappingVersions { .. })) => error.to_string(),
+        other => panic!("{kind} {versions:?}: {other:?}"),
+    }
+}
+
+#[test]
+fn versions_that_claim_one_date_are_refused_in_either_order() {
+    for kind in ["parameters", "derived"] {
+        for (first, second, claim) in [
+            (
+                ("2026-01-01", None),
+                ("2026-01-01", None),
+                "starts on 2026-01-01, another on 2026-01-01",
+            ),
+            (
+                ("2026-01-01", None),
+                ("2026-01-01", Some("2026-06-30")),
+                "another on 2026-01-01",
+            ),
+            (
+                ("2026-01-01", Some("2026-06-30")),
+                ("2026-06-30", None),
+                "starts on 2026-01-01 and ends on 2026-06-30, another on 2026-06-30",
+            ),
+        ] {
+            for versions in [[first, second], [second, first]] {
+                let error = overlap(kind, &versions);
+                assert!(
+                    error.contains("rule `amount`") && error.contains(claim),
+                    "{error}"
+                );
+            }
+        }
+        // The later start is not beside the version it overlaps.
+        overlap(
+            kind,
+            &[
+                ("2026-01-01", Some("2026-12-31")),
+                ("2025-01-01", None),
+                ("2026-03-01", None),
+            ],
+        );
+    }
+}
+
+fn request(program: &Value, date: &str) -> ExecutionRequest {
+    serde_json::from_value(json!({
+        "mode": "explain", "program": program, "dataset": {},
+        "queries": [{"entity_id": "p", "outputs": ["amount"],
+            "period": {"period_kind": "tax_year", "start": date, "end": date}}],
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_stored_artifact_and_a_requests_program_are_checked() {
+    let artifact = compile("derived", &[("2025-01-01", None), ("2026-01-01", None)]).unwrap();
+    let mut stored = serde_json::to_value(&artifact).unwrap();
+    stored["program"]["derived"][0]["versions"][1]["effective_from"] = json!("2025-01-01");
+    let error = CompiledProgramArtifact::from_json_str(&stored.to_string()).unwrap_err();
+    assert!(
+        error.to_string().contains("two versions for 2025-01-01"),
+        "{error}"
+    );
+    let error = execute_request(request(&stored["program"], "2026-01-01")).unwrap_err();
+    assert!(
+        error.to_string().contains("two versions for 2025-01-01"),
+        "{error}"
+    );
+}
+
+#[test]
+fn merged_parameters_may_still_repeat_the_same_values() {
+    let artifact = compile("parameters", &[("2025-01-01", None)]).unwrap();
+    let mut program = artifact.program;
+    let mut again = program.parameters[0].clone();
+    again.versions[0].effective_to = Some("2025-12-31".parse().unwrap());
+    program.parameters.push(again);
+    let artifact = CompiledProgramArtifact::compile(program).unwrap();
+    assert_eq!(artifact.program.parameters[0].versions.len(), 2);
+    let stored = serde_json::to_string(&artifact).unwrap();
+    CompiledProgramArtifact::from_json_str(&stored).unwrap();
+}
+
+proptest! {
+    /// Refused exactly when two versions start together or a stated end
+    /// reaches a later start. Otherwise the document's order says nothing.
+    #[test]
+    fn order_never_decides(ranges in prop::collection::vec((1u32..13, prop::option::of(0u32..6)), 1..5)) {
+        let dates = ranges.iter()
+            .map(|(from, length)| (*from, length.map(|length| (from + length).min(12))))
+            .collect::<Vec<_>>();
+        let text = dates.iter()
+            .map(|(from, to)| (format!("2026-{from:02}-01"), to.map(|to| format!("2026-{to:02}-01"))))
+            .collect::<Vec<_>>();
+        let versions = text.iter().map(|(from, to)| (from.as_str(), to.as_deref())).collect::<Vec<_>>();
+        let clash = dates.iter().enumerate().any(|(i, a)| dates.iter().enumerate().any(|(j, b)| {
+            i != j && (a.0 == b.0 || (a.0 < b.0 && a.1.is_some_and(|end| end >= b.0)))
+        }));
+        prop_assert_eq!(matches!(
+            compile("parameters", &versions), Err(CompileError::Spec(SpecError::OverlappingVersions { .. }))
+        ), clash);
+        let Ok(artifact) = compile("derived", &versions) else {
+            prop_assert!(clash);
+            return Ok(());
+        };
+        prop_assert!(!clash);
+        let program = serde_json::to_value(&artifact.program).unwrap();
+        let mut reversed = program.clone();
+        reversed["derived"][0]["versions"].as_array_mut().unwrap().reverse();
+        for month in 1..13 {
+            let date = format!("2026-{month:02}-01");
+            let run = |program| execute_request(request(program, &date))
+                .map(|response| serde_json::to_value(&response.results[0].outputs["amount"]).unwrap()["value"].clone())
+                .map_err(|error| error.to_string());
+            prop_assert_eq!(run(&program), run(&reversed), "{}", date);
+        }
+    }
+}
