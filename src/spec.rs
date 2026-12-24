@@ -2624,7 +2624,7 @@ pub enum JudgmentExprSpec {
 }
 
 impl JudgmentExprSpec {
-    /// Size after conversion, including the full `exactly_one` expansion.
+    /// Size after conversion to the runtime program.
     #[cfg(test)]
     pub(crate) fn runtime_size(&self) -> ExpressionSize {
         self.measure(&mut Names::default())

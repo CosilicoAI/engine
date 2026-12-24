@@ -75,7 +75,9 @@ processes queries and their outputs in request order.
 - **Boolean operators short-circuit.** `and(x1, ..., xn)` evaluates its items
   left to right and stops at the first `not_holds`; it is `undetermined` if an
   evaluated item was undetermined and none failed, else `holds`. `or` stops at
-  the first `holds` and is symmetric.
+  the first `holds` and is symmetric. `exactly_one` stops at the second item
+  that holds, which makes it `not_holds`; otherwise it is `undetermined` if an
+  item was, else it holds when one item held.
 - **Every other node evaluates all of its operands, left to right,** with one
   exception: division evaluates its divisor first, fails on a zero divisor, and
   only then evaluates the dividend.
