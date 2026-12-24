@@ -229,3 +229,46 @@ fn one_node_gives_what_the_expansion_gives() {
         );
     }
 }
+
+/// The documented exception. Two rows give an argument's `if` a number and a
+/// text. The expansion evaluated them in separate branches, because the first
+/// argument holds for one row only. One node evaluates them together, which
+/// dense refuses for any `if`. Explain, a row at a time, answers.
+#[test]
+fn dense_refuses_a_mixed_if_that_the_expansion_split() {
+    let text = json!({"kind": "literal", "value": {"kind": "text", "value": "x"}});
+    let number = json!({"kind": "literal", "value": {"kind": "integer", "value": 1}});
+    let mixed =
+        json!({"kind": "if", "condition": is_true("a1"), "then_expr": number, "else_expr": text});
+    let same = json!({"kind": "comparison", "op": "eq", "left": mixed, "right": mixed});
+    let [node, expansion] = [true, false].map(|one_node| {
+        let mut program = program(2, one_node);
+        let mut rule = program["derived"][2].take();
+        rule["expr"] = gate(&[is_true("a0"), same.clone()], one_node);
+        program["derived"] = json!([rule]);
+        let artifact =
+            CompiledProgramArtifact::compile(serde_json::from_value(program).unwrap()).unwrap();
+        let program = DenseCompiledProgram::from_artifact(&artifact, Some("Household")).unwrap();
+        let year = Period {
+            kind: PeriodKind::TaxYear,
+            start: "2026-01-01".parse().unwrap(),
+            end: "2026-12-31".parse().unwrap(),
+        };
+        let rows = || DenseColumn::Bool(vec![true, false]);
+        let batch = DenseBatchSpec {
+            row_count: 2,
+            inputs: HashMap::from([("a0".into(), rows()), ("a1".into(), rows())]),
+            relations: HashMap::new(),
+        };
+        let result = program.execute(&year, batch, &["gate".to_string()]);
+        result
+            .map(|r| format!("{:?}", r.outputs["gate"]))
+            .map_err(|e| e.to_string())
+    });
+    assert!(expansion.unwrap().contains("[NotHolds, Holds]"));
+    let error = node.unwrap_err();
+    assert!(
+        error.contains("branches must have the same dtype"),
+        "{error}"
+    );
+}
