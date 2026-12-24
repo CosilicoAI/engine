@@ -78,10 +78,45 @@ records such as `proof` inside rule `metadata`. The keys that only an interval
 table takes (`input`, `boundary_dtype`, `rows`, `columns` and `allow_gaps`) are
 unknown on a rule of any other kind.
 
+The same warning names an unknown key at the document root and in `module`,
+`module.validation[]`, `units[]`, `sources[]`, `data_relation` and its
+`arguments[]`, `derived_relation`, and `source_relation` with its `basis` and
+`amendment`. In `module`, `proof_validation` and `deferred_outputs` are records
+that tools keep, and give no warning. The warning also names a field that the
+rule's kind does not read: a date on a `data_relation` or `source_relation`,
+`formula` or `versions` on a `data_relation`, an end date on a
+`derived_relation`, a `dtype`, `period`, `unit` or `indexed_by` on either of
+those two, a `data_relation` or `derived_relation` block on another kind, and a
+`source_relation` block on another kind unless its type is `sets`. A derived
+relation holds at every date, so its start date has no effect either; that is
+not reported, because every such rule states one. Nor is the `period` of a
+parameter table, which many tables state, or the `indexed_by` of a derived rule
+with an entity. A rule whose kind is misspelt gets no such warning: the kind
+itself is the error.
+
+What `metadata` and `verification` hold is not checked. An entry under `inputs`
+may describe its input under any key, so it gives the warning in one case: a
+mapping or a list under a key within two letters of `election`, such as
+`elecion`, which would otherwise leave the input a fact.
+
+A name in a formula that no rule declares becomes an input. The two compile
+commands print each such input that no `inputs:` block in the program lists, as
+`inferred_input_001` and so on, and their count as `inferred_inputs`. The output
+is sorted as text, so the count follows the lines. Each line gives the names a
+dataset can use for the input. For a name of four to seven letters, the line
+asks whether a declared rule or input that is one letter away was meant, and for
+a longer name one that is up to two letters away; two swapped letters count as
+two. A shorter name gets no suggestion. The line also says when a rule has the
+name but the formula reads an input there, as `sum(members.rate)` does with a
+parameter `rate`. To declare an input, list it under `inputs:` with its `name`.
+One entry covers every module of the program, because a program has one input
+slot per name.
+
 When lowering fails, a missing declaration error that carries unknown keys
 lists them for that rule in that module. Other lowering failures print the
 keys to standard error and keep their original Rust error variant. A failure
-while lowering a single rule reports that rule's keys. A failure involving
+while lowering a single rule reports that rule's keys, and prints the module's
+own keys, those outside `rules`, to standard error. A failure involving
 the merged program, such as a `sets` mismatch, can report keys from several
 modules. Strict validation includes the keys in its diagnostic report.
 If a table version lacks values, the error also names unknown keys in that
@@ -95,10 +130,25 @@ succeeds. A module that lowers and then fails to compile gives only the compile
 error. For example, when a rule that sums over a relation misspells `entity`, the
 error says that the rule has no entity and does not name the key. Rust callers
 get the warning in `diagnostics` or on standard error. The Python wrapper, the
-dense extension and the WebAssembly build do not show it. Only Rust code can turn
-these warnings into errors, with `RuleSpecLoweringOptions::strict()`, which
-covers imports too. The loader still drops unknown keys in `derived_relation`,
-`source_relation` and `data_relation` without a warning.
+dense extension and the WebAssembly build do not show it.
+
+Three options of either command make what it prints an error, for the module and
+its imports. Rust callers have a `CompileOptions` constructor for each.
+
+| Option | Rust | Refuses |
+|---|---|---|
+| `--strict-keys` | `CompileOptions::strict_keys()` | every compile warning but one, whether or not it is about a key |
+| `--strict-inputs` | `CompileOptions::strict_inputs()` | every inferred input |
+| `--strict` | `CompileOptions::strict()` | both |
+
+The exception is `unknown_relation_argument_entity`, which stays a warning
+because a correct relation can name a kind that no rule uses. Most modules of
+`rulespec-us` read an input that nothing declares, so `--strict-keys` checks the
+warnings alone. `--strict` checks the warnings first: a module with both
+faults is refused for its warnings, and its inferred inputs show once those are
+repaired. A compile with none of the options prints both lists. Rust callers that
+only lower use `RuleSpecLoweringOptions::strict()`, which refuses
+`unknown_relation_argument_entity` too and does not look at inputs.
 
 ## Interpretations
 
@@ -249,9 +299,10 @@ relation ([declaration names](rulespec.md#declaration-names)), so this order
 never chooses between two declarations.
 
 Undeclared names are not an error at lowering time — a typo becomes an input
-the engine then reports as missing. Compile queries can surface the
-resulting input catalog; `metadata.input_catalog` on compiled artifacts
-lists every owner.
+the engine then reports as missing. The compile commands list each input that
+no `inputs:` block declares in an [`inferred_input_` line](#module-shape), which
+asks about a declared name close to it, and `--strict-inputs` refuses them.
+`metadata.input_catalog` on compiled artifacts lists every owner of every input.
 
 Format-3 compiled artifacts also publish `program.interface.inputs` for
 slots expressions actually read. Each entry uses its catalog canonical
@@ -397,8 +448,8 @@ restrict nothing.
 
 Every other kind warns about a key it does not know. This one refuses it
 (`interval_table_unknown_key`) in five places: the rule, `rows`, a column, a
-version and a row. What `sources`, `verification` and `metadata` hold is not
-checked for unknown keys, as in every other kind.
+version and a row. As in every other kind, an unknown key in `sources` gives a
+warning, and what `verification` and `metadata` hold is not checked.
 
 Rows may be written in any order. Compilation refuses a version whose rows
 do not cover each value once, and names the table, the version and the rows:

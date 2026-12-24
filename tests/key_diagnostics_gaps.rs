@@ -203,3 +203,47 @@ rules:
         );
     }
 }
+
+/// A misspelt `imports` may be why a rule fails, whichever error it gives.
+#[test]
+fn a_rules_error_prints_the_modules_own_keys() {
+    let stderr = stderr_for("a_rules_error_prints_the_modules_own_keys", || {
+        for rule in [
+            "{name: p, knd: parameter, from: 2024-01-01, formula: '1'}",
+            "{name: p, kind: parameter, from: 2024-01-01, formula: '1 +'}",
+        ] {
+            let source = format!("format: rulespec/v1\nimport: []\nrules: [{rule}]");
+            lower_rulespec_str(&source).unwrap_err();
+        }
+    });
+    if let Some(stderr) = stderr {
+        assert_eq!(
+            stderr.matches("unknown key \"import\"").count(),
+            2,
+            "{stderr}"
+        );
+    }
+}
+
+/// A misspelt kind does not tell which fields the rule reads, so the kind is
+/// all that is reported, and not the block that belongs to it.
+#[test]
+fn a_misspelt_kind_gives_one_message() {
+    let stderr = stderr_for("a_misspelt_kind_gives_one_message", || {
+        for rule in [
+            "{name: p, kind: data_relatoin, data_relation: {arity: 2}}",
+            "{name: p, kind: derived_relatoin, from: 2025-01-01, formula: '1', derived_relation: {arity: 2}}",
+            "{name: p, kind: source_relatoin, source_relation: {type: cites, target: 'us:policies/z'}}",
+        ] {
+            let source = format!("format: rulespec/v1\nrules: [{rule}]");
+            let error = lower_rulespec_str(&source).unwrap_err();
+            assert!(
+                matches!(error, RuleSpecError::UnsupportedRuleKind { .. }),
+                "{error}"
+            );
+        }
+    });
+    if let Some(stderr) = stderr {
+        assert!(!stderr.contains("warning["), "{stderr}");
+    }
+}
