@@ -2609,7 +2609,8 @@ pub enum JudgmentExprSpec {
     /// Holds when exactly one item holds. One node here and at run time. It
     /// reads its items in order, once each, and stops at the second that
     /// holds, so outcomes, reads and missing-input faults are those of the
-    /// or-of-ands an author would write instead. Trace text says
+    /// or-of-ands an author would write instead, except that dense can refuse
+    /// a mixed-type `if` in an item (`docs/rulespec.md`). Trace text says
     /// `exactly_one(...)`.
     ExactlyOne {
         items: Vec<JudgmentExprSpec>,

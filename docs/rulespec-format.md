@@ -780,7 +780,8 @@ A `dtype: Judgment` formula composes:
 - `exactly_one(a, b, ...)` — two or more judgment-position arguments; holds
   when exactly one holds. Serialises as a first-class `exactly_one` node
   (one n-input gate in artifacts and graphs) and evaluates with the outcomes,
-  reads and missing-input faults of the hand-written or-of-ands — see the
+  reads and missing-input faults of the hand-written or-of-ands, with one
+  exception in dense batches — see the
   mutual-exclusivity section of [rulespec.md](rulespec.md).
 
 Scalar constructs (`if`, `match`, arithmetic, the function table above) are

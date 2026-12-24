@@ -1042,7 +1042,11 @@ consumers see one n-input gate instead of the ~n² expansion an author would
 write by hand: an `or` whose branch *i* asserts argument *i* and negates the
 rest. The engine evaluates it as one node. It reads the arguments in order,
 once each, and stops at the second that holds. The expansion's first reads
-are the same, so outcomes and missing-input faults match it on every input.
+are the same, so outcomes and missing-input faults match it. One case differs, in
+dense batches only: an argument is evaluated for all its rows at once, where the
+expansion split them by the argument that held. So an `if` inside it whose
+branches differ in type can be refused as
+[mixed](execution-semantics.md#dense-contract) where the split hid that.
 Trace text writes `exactly_one(...)`; until 2026-12-24 it wrote the expansion,
 and the trace could list an argument both as read and as skipped.
 Prefer it wherever a rule validates a choose-one set, such as filing statuses:
