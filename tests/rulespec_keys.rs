@@ -1,3 +1,4 @@
+use axiom_rules_engine::compile::{CompileError, CompileOptions, CompiledProgramArtifact};
 use axiom_rules_engine::rulespec::*;
 use axiom_rules_engine::source::{ModuleSource, SourceError};
 
@@ -537,6 +538,7 @@ fn a_field_the_kind_does_not_read_is_reported() {
     for (rule, key) in [
         (format!("{relation}, formulla: x"), "formulla"),
         (format!("{relation}, effective_form: x"), "effective_form"),
+        (format!("{relation}, indexd_by: x"), "indexd_by"),
     ] {
         exercise(
             &module(&rule),
@@ -549,6 +551,34 @@ fn a_field_the_kind_does_not_read_is_reported() {
         );
         let message = warning.unwrap().diagnostics[0].message.clone();
         assert!(message.ends_with(&format!("rules[0].{key}\"")), "{message}");
+    }
+}
+
+/// A relation has no type, period, unit or index.
+#[test]
+fn a_relation_reads_no_type_period_unit_or_index() {
+    let filtered = "derived_relation: {arity: 2, source_relation: members, current_slot: 1, related_slot: 0}, from: 2025-01-01, formula: age < 18";
+    for (kind, body) in [
+        ("data_relation", "data_relation: {arity: 2}"),
+        ("derived_relation", filtered),
+    ] {
+        let module = |fields: &str| {
+            format!(
+                "format: rulespec/v1
+rules:
+  - {{name: members, kind: data_relation, data_relation: {{arity: 2}}}}
+  - {{name: p, kind: {kind}, {fields}{body}}}
+"
+            )
+        };
+        exercise(&module(""), None, &[]);
+        let expected = ["dtype", "period", "unit", "indexed_by"]
+            .map(|key| format!("`kind: {kind}` does not read key \"rules[1].{key}\""));
+        exercise(
+            &module("dtype: Integer, period: Month, unit: USD, indexed_by: size, "),
+            None,
+            &expected.each_ref().map(String::as_str),
+        );
     }
 }
 
@@ -629,6 +659,163 @@ rules:
     );
 }
 
+/// It covers the aliases `source`, both forms of an argument, and every kind
+/// of unit.
+#[test]
+fn every_spelling_the_reader_takes_is_silent() {
+    let source = "format: rulespec/v1
+module: {title: t, status: s, validation: [{oracle: o, status: matches, last_run: 2025-01-01}]}
+inputs: {age: {entity: Person, note: x}}
+units:
+  - {name: USD, kind: currency, minor_units: 2}
+  - {name: heads, kind: count}
+  - {name: share, kind: ratio}
+  - {name: span, kind: duration}
+  - {name: odd, kind: custom, label: x}
+rules:
+  - {name: members, kind: data_relation, data_relation: {arity: 2, arguments: [Person, {entity: Person}]}}
+  - name: kids
+    kind: derived_relation
+    sources: [{source: c, url: x}]
+    derived_relation: {arity: 2, source: members, current_slot: 1, related_slot: 0}
+    versions: [{from: 2025-01-01, formula: age < 18}]
+  - {name: seen, kind: derived, entity: Person, dtype: Integer, period: Year, effective_from: 2025-01-01, effective_to: 2025-12-31, formula: '1'}
+";
+    exercise(source, None, &[]);
+}
+
+/// The artifact is the same once `source_closure`, which digests the module's
+/// text, is cleared.
+#[test]
+fn dropped_keys_do_not_change_the_artifact() {
+    let noisy = "format: rulespec/v1
+rules_end_marker: 1
+module: {title: t, reason: x}
+rules:
+  - {name: members, kind: data_relation, from: 2025-01-01, data_relation: {arity: 2, arguments: [Person, Person], predicate: age < 18}}
+  - {name: seen, kind: derived, entity: Person, dtype: Integer, period: Year, from: 2025-01-01, formula: '1'}
+";
+    let mut clean = noisy.replace("data_relation, from: 2025-01-01,", "data_relation,");
+    for part in [
+        "rules_end_marker: 1\n",
+        ", reason: x",
+        ", predicate: age < 18",
+    ] {
+        assert!(clean.contains(part), "{part}");
+        clean = clean.replace(part, "");
+    }
+    let compiled = |source: &str| {
+        let mut artifact = CompiledProgramArtifact::from_rulespec_str(source).unwrap();
+        artifact.source_closure = None;
+        let bytes = serde_json::to_string(&artifact).unwrap();
+        (artifact.diagnostics.len(), bytes)
+    };
+    let (warnings, with_keys) = compiled(noisy);
+    let (none, without_keys) = compiled(&clean);
+    assert_eq!((warnings, none), (4, 0));
+    assert_eq!(with_keys, without_keys);
+}
+
+/// A key inside a block may be why its rule is refused.
+#[test]
+fn a_key_in_a_block_joins_the_refusal() {
+    let source = "format: rulespec/v1
+rules: [{name: p, kind: data_relation, data_relation: {arty: 2}}]
+";
+    exercise(source, Some("did you mean `arity`?"), &[]);
+    let error = lower_rulespec_str(source).unwrap_err();
+    let RuleSpecError::WithUnknownKeys { error, .. } = error else {
+        panic!("{error}");
+    };
+    assert!(
+        matches!(*error, RuleSpecError::MissingDataRelationArity { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn strict_compile_options_reach_every_loader_and_warning() {
+    let strict = CompileOptions::strict();
+    let stray = BASE.replace("module: {", "module: {stray: 1, ");
+    let warned = CompiledProgramArtifact::from_rulespec_str(&stray).unwrap();
+    assert_eq!(warned.diagnostics.len(), 1);
+    for refused in [
+        CompiledProgramArtifact::from_rulespec_str_with_options(&stray, strict),
+        CompiledProgramArtifact::from_rulespec_with_source_and_options(
+            "us:policies/main",
+            &Modules(stray.clone()),
+            strict,
+        ),
+    ] {
+        assert!(matches!(
+            refused,
+            Err(CompileError::RuleSpec {
+                error: RuleSpecError::StrictDiagnostics(_),
+                ..
+            })
+        ));
+    }
+    let twice = "format: rulespec/v1
+rules:
+  - {name: q, kind: parameter, from: 2024-01-01, formula: '1'}
+  - {name: q, kind: parameter, from: 2025-01-01, formula: '1'}
+";
+    let merged = CompiledProgramArtifact::from_rulespec_str(twice).unwrap();
+    assert_eq!(merged.diagnostics[0].code, "duplicate_parameter_name");
+    assert!(matches!(
+        CompiledProgramArtifact::from_rulespec_str_with_options(twice, strict),
+        Err(CompileError::DuplicateParameterDeclaration { .. })
+    ));
+}
+
+/// Only `Household` has a rule here, so the kind `Person` gives a warning. A
+/// relation that is counted must state its kinds, so no spelling avoids it.
+const COUNTED: &str = "format: rulespec/v1
+rules:
+  - {name: members, kind: data_relation, data_relation: {arity: 2, arguments: [Person, Household]}}
+  - {name: size, kind: derived, entity: Household, dtype: Integer, period: Month, from: 2025-01-01, formula: len(members)}
+";
+
+#[test]
+fn strict_compile_options_let_an_unused_argument_kind_pass() {
+    let compile = CompiledProgramArtifact::from_rulespec_str_with_options;
+    for options in [CompileOptions::default(), CompileOptions::strict()] {
+        let artifact = compile(COUNTED, options).unwrap();
+        let codes: Vec<_> = artifact.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(codes, ["unknown_relation_argument_entity"]);
+    }
+    let kinds = CompileOptions {
+        strict_relation_entities: true,
+        ..CompileOptions::strict()
+    };
+    assert!(matches!(
+        compile(COUNTED, kinds),
+        Err(CompileError::StrictRelationEntityDiagnostics(_))
+    ));
+    // Any other warning beside it is still an error, and so is a kind that is
+    // not spelt as one.
+    let malformed = COUNTED
+        .replace("[Person,", "[person,")
+        .replace("len(members)", "'1'");
+    for (source, code) in [
+        (
+            COUNTED.replace("rules:", "stray: 1\nrules:"),
+            "unknown_rulespec_key",
+        ),
+        (malformed, "invalid_relation_argument_entity_shape"),
+    ] {
+        let Err(CompileError::RuleSpec { error, .. }) = compile(&source, CompileOptions::strict())
+        else {
+            panic!("{code} passed");
+        };
+        let RuleSpecError::StrictDiagnostics(report) = error else {
+            panic!("{error}");
+        };
+        let codes: Vec<_> = report.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(codes, [code]);
+    }
+}
+
 #[test]
 fn the_strict_option_refuses_what_compile_warns_about() {
     let temp = std::env::temp_dir()
@@ -661,5 +848,13 @@ fn the_strict_option_refuses_what_compile_warns_about() {
     }
     let (compiled, text) = compile(BASE, true);
     assert!(compiled && !text.contains("warning_"), "{text}");
+    let (compiled, text) = compile(COUNTED, true);
+    assert!(compiled && text.contains("warning_001: "), "{text}");
+    // A module that is refused prints its own keys first, then why.
+    let broken = BASE.replace("module: {", "module: {deferred_reason: x, ");
+    let (compiled, text) = compile(&broken.replace("'1'", "'1 +'"), false);
+    let key = "warning[unknown_rulespec_key]: RuleSpec file `us:policies/p`: module: unknown key \"module.deferred_reason\"";
+    assert!(!compiled && text.starts_with(key), "{text}");
+    assert!(text.contains("formula of RuleSpec rule `p`"), "{text}");
     std::fs::remove_dir_all(&temp).unwrap();
 }

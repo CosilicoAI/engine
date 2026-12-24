@@ -1787,10 +1787,11 @@ pub(crate) const OWN_RULE_KEYS: [&str; 5] =
     ["input", "boundary_dtype", "rows", "columns", "allow_gaps"];
 
 /// Read a rule of `kind: interval_table`. It refuses a key it does not know
-/// in the rule, in `rows`, in a column, in a version and in a row. What
-/// `sources`, `verification` and `metadata` hold is not checked, as for every
-/// other kind. The loader adds the id and provenance, and the rows are
-/// checked in [`IntervalTableSpec::to_model`] with every other program's.
+/// in the rule, in `rows`, in a column, in a version and in a row. As for every
+/// other kind, the loader warns about one in `sources`, and what `verification`
+/// and `metadata` hold is not checked. The loader adds the id and provenance,
+/// and the rows are checked in [`IntervalTableSpec::to_model`] with every other
+/// program's.
 pub(crate) fn from_rule(rule: &RuleDefinition) -> Result<IntervalTableSpec, IntervalTableError> {
     let name = rule.name.as_str();
     let at = At {

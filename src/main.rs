@@ -458,7 +458,9 @@ usage: axiom-rules-engine compile --program <absolute rules.yaml> --rulespec-roo
   --output <path>             Where to write the compiled artifact JSON.
   --strict                    Fail, and write no artifact, on anything the
                               compile would otherwise print as a warning, such
-                              as a key the reader does not know.
+                              as a key the reader does not know. One stays a
+                              warning, unknown_relation_argument_entity: a
+                              correct module can name a kind that no rule uses.
   --corpus-provisions <path>  Optional, repeatable. A corpus provisions JSONL
                               file, or a directory scanned recursively for
                               *.jsonl files in sorted path order. Each record's

@@ -85,16 +85,25 @@ The same warning names an unknown key at the document root and in `module`,
 that tools keep, and give no warning. The warning also names a field that the
 rule's kind does not read: a date on a `data_relation` or `source_relation`,
 `formula` or `versions` on a `data_relation`, an end date on a
-`derived_relation`, a `data_relation` or `derived_relation` block on another
-kind, and a `source_relation` block on another kind unless its type is `sets`. A
-derived relation holds at every date, so its start date has no effect either;
-that is not reported, because every such rule states one. What
-`inputs`, `metadata` and `verification` hold is not checked.
+`derived_relation`, a `dtype`, `period`, `unit` or `indexed_by` on either of
+those two, a `data_relation` or `derived_relation` block on another kind, and a
+`source_relation` block on another kind unless its type is `sets`. A derived
+relation holds at every date, so its start date has no effect either; that is
+not reported, because every such rule states one. Nor is the `period` of a
+parameter table, which many tables state, or the `indexed_by` of a derived rule
+with an entity. A rule whose kind is misspelt gets no such warning: the kind
+itself is the error.
+
+What `metadata` and `verification` hold is not checked. An entry under `inputs`
+may describe its input under any key, so it gives the warning in one case: a
+mapping or a list under a key within two letters of `election`, such as
+`elecion`, which would otherwise leave the input a fact.
 
 When lowering fails, a missing declaration error that carries unknown keys
 lists them for that rule in that module. Other lowering failures print the
 keys to standard error and keep their original Rust error variant. A failure
-while lowering a single rule reports that rule's keys. A failure involving
+while lowering a single rule reports that rule's keys, and prints the module's
+own keys, those outside `rules`, to standard error. A failure involving
 the merged program, such as a `sets` mismatch, can report keys from several
 modules. Strict validation includes the keys in its diagnostic report.
 If a table version lacks values, the error also names unknown keys in that
@@ -109,9 +118,11 @@ error. For example, when a rule that sums over a relation misspells `entity`, th
 error says that the rule has no entity and does not name the key. Rust callers
 get the warning in `diagnostics` or on standard error. The Python wrapper, the
 dense extension and the WebAssembly build do not show it. `--strict` on either
-command makes every compile warning an error, for the module and its imports.
-Rust callers use `CompileOptions::strict()`, or
-`RuleSpecLoweringOptions::strict()` when they only lower.
+command makes every compile warning but one an error, for the module and its
+imports. `unknown_relation_argument_entity` stays a warning, because a correct
+relation can name a kind that no rule uses. Rust callers use
+`CompileOptions::strict()`. Those that only lower use
+`RuleSpecLoweringOptions::strict()`, which refuses that warning too.
 
 ## Interpretations
 
@@ -401,8 +412,8 @@ restrict nothing.
 
 Every other kind warns about a key it does not know. This one refuses it
 (`interval_table_unknown_key`) in five places: the rule, `rows`, a column, a
-version and a row. What `sources`, `verification` and `metadata` hold is not
-checked for unknown keys, as in every other kind.
+version and a row. As in every other kind, an unknown key in `sources` gives a
+warning, and what `verification` and `metadata` hold is not checked.
 
 Rows may be written in any order. Compilation refuses a version whose rows
 do not cover each value once, and names the table, the version and the rows:

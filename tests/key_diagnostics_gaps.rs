@@ -224,3 +224,26 @@ fn a_rules_error_prints_the_modules_own_keys() {
         );
     }
 }
+
+/// A misspelt kind does not tell which fields the rule reads, so the kind is
+/// all that is reported, and not the block that belongs to it.
+#[test]
+fn a_misspelt_kind_gives_one_message() {
+    let stderr = stderr_for("a_misspelt_kind_gives_one_message", || {
+        for rule in [
+            "{name: p, kind: data_relatoin, data_relation: {arity: 2}}",
+            "{name: p, kind: derived_relatoin, from: 2025-01-01, formula: '1', derived_relation: {arity: 2}}",
+            "{name: p, kind: source_relatoin, source_relation: {type: cites, target: 'us:policies/z'}}",
+        ] {
+            let source = format!("format: rulespec/v1\nrules: [{rule}]");
+            let error = lower_rulespec_str(&source).unwrap_err();
+            assert!(
+                matches!(error, RuleSpecError::UnsupportedRuleKind { .. }),
+                "{error}"
+            );
+        }
+    });
+    if let Some(stderr) = stderr {
+        assert!(!stderr.contains("warning["), "{stderr}");
+    }
+}

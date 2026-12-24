@@ -214,7 +214,8 @@ Declared-kind labels must be UpperCamelCase entity kinds. A label that fails
 that shape, or names a kind no rule in the import-merged closure uses, is a
 warning (`invalid_relation_argument_entity_shape`,
 `unknown_relation_argument_entity`) that `strict_relation_entities` promotes to
-an error:
+an error. `compile --strict` refuses the first only, because a correct relation
+can name a kind that no rule uses:
 
 ```rust
 CompiledProgramArtifact::from_rulespec_str_with_options(
@@ -1302,7 +1303,9 @@ rounding step is auditable.
 A module's top-level `inputs:` block describes the inputs its rules read, as
 a list of entries with `name` or as a mapping from name to entry. The engine
 ignores descriptive keys for ordinary inferred inputs. A block without an
-`election` contributes no election declarations. A module that uses
+`election` contributes no election declarations, and a mapping or a list under a
+near misspelling of that key gives an `unknown_rulespec_key` warning. A module
+that uses
 `only_related` or `input_for_year` also needs the block to declare those
 inputs and satisfy their separate checks; see
 [only-related.md](only-related.md) and
