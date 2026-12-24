@@ -537,7 +537,9 @@ def _discover_rulespec_files(root: Path, country: str) -> list[Path]:
 def _validate_root_programs(programs: Path) -> None:
     """Check a root-level `programs/` as the engine does: a real directory with
     only real directories and regular files in it, all with UTF-8 names.
-    Discovery reads none of it. The caller refuses a symlink at the root."""
+    Discovery reads none of it."""
+    if programs.is_symlink():
+        raise ValueError(f"symlink is forbidden: {programs}")
     if not programs.exists():
         return
     if not programs.is_dir():
@@ -628,9 +630,10 @@ def _input_concepts(base_id: str, modules: dict[str, _Module]) -> list[ConceptRe
     labels = {
         rule.get("indexed_by")
         for rule, _ in module.formulas
-        if rule.get("name") in module.names.parameters
+        if rule.get("indexed_by") and rule.get("name") in module.names.parameters
     }
-    inputs |= labels & _formula_input_names(module.formulas, module.names)
+    if labels:
+        inputs |= labels & _formula_input_names(module.formulas, module.names)
     return [
         ConceptRecord(
             concept_id=f"{base_id}#input.{input_name}",
@@ -1143,9 +1146,21 @@ def _read_by_name(name: str, scope: _FormulaScope, inputs: set[str]) -> None:
         inputs.add(name)
 
 
+class _RuleSpecLoader(yaml.SafeLoader):
+    """`yaml.SafeLoader`, but a table's `indexed_by` label keeps its spelling. The
+    engine reads a bare `on`, `off`, `yes` or `no` as that word, not a boolean."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        mapping = super().construct_mapping(node, deep=deep)
+        for key, value in node.value:
+            if key.value == "indexed_by":
+                mapping["indexed_by"] = value.value
+        return mapping
+
+
 def _load_yaml_mapping(path: Path) -> dict[str, Any]:
     try:
-        payload = yaml.safe_load(path.read_text())
+        payload = yaml.load(path.read_text(), Loader=_RuleSpecLoader)
     except (OSError, yaml.YAMLError) as error:
         raise ValueError(f"invalid RuleSpec YAML {path}: {error}") from error
     if not isinstance(payload, dict):
@@ -1258,6 +1273,11 @@ def _validate_rule_shapes(rules: Any, path: Path) -> None:
             raise ValueError(f"rules[{index}] must be a mapping: {path}")
         if not isinstance(rule.get("name"), str) or not rule["name"]:
             raise ValueError(f"rules[{index}] requires a nonempty name: {path}")
+        if isinstance(rule.get("indexed_by"), list):
+            raise ValueError(
+                f"rule {rule['name']!r} must have one name as its indexed_by, "
+                f"not a list or mapping: {path}"
+            )
         kind = rule.get("kind")
         if kind not in supported:
             raise ValueError(f"rules[{index}] has missing or unsupported kind: {path}")

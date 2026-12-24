@@ -1665,12 +1665,14 @@ def test_random_import_graphs_infer_the_compiled_artifact_inputs(
 
 @needs_binary
 @needs_dense
-@pytest.mark.parametrize("formula", ["size + wages", "amounts[size] * wages"])
+@pytest.mark.parametrize(
+    "formula", ["size + wages", "amounts[size] * wages", "size + base + wages"]
+)
 def test_a_tables_label_stays_an_input_when_an_import_declares_it(
     tmp_path: Path, formula: str
 ) -> None:
     root = canonical_root(tmp_path)
-    write_module(root, "leaf", {"size": "earnings + 0"})
+    write_module(root, "leaf", {"size": "earnings + 0", "base": "earnings * 2"})
     table = {
         "name": "amounts",
         "kind": "parameter",
@@ -1690,6 +1692,83 @@ def test_a_tables_label_stays_an_input_when_an_import_declares_it(
     }
     program = CompiledDenseProgram.from_file(path, rulespec_roots=[root], entity="Household")
     assert "us:policies/top#input.size" in program.input_request_names["size"]
+
+
+@needs_binary
+@pytest.mark.parametrize("label", ["on", "off", "yes", "no", "Yes", "NO", "'on'", "size"])
+def test_a_label_keeps_the_spelling_the_engine_reads(tmp_path: Path, label: str) -> None:
+    # PyYAML reads the bare words as booleans, and the engine doesn't.
+    root = canonical_root(tmp_path)
+    word = label.strip("'")
+    write_module(root, "leaf", {word: "earnings + 0"})
+    path = write_rulespec(
+        root,
+        "us/policies/top.yaml",
+        f"""
+format: rulespec/v1
+imports: ['us:policies/leaf']
+rules:
+  - name: amounts
+    kind: parameter
+    dtype: Money
+    indexed_by: {label}
+    versions:
+      - effective_from: '2026-01-01'
+        values: {{1: 10}}
+  - name: total
+    kind: derived
+    entity: Household
+    dtype: Money
+    period: Month
+    versions:
+      - effective_from: '2026-01-01'
+        formula: {word} + wages
+""",
+    )
+
+    assert module_inputs(root, "top") == {word, "wages"}
+    requested = requested_inputs(root, path, "top", tmp_path / "artifact.json")
+    assert requested == {word, "wages"}
+
+
+@needs_binary
+@pytest.mark.parametrize("label", [["size"], {"size": 1}])
+def test_a_label_that_is_not_one_value_is_refused(tmp_path: Path, label: object) -> None:
+    root = canonical_root(tmp_path)
+    table = {
+        "name": "amounts",
+        "kind": "parameter",
+        "indexed_by": label,
+        "versions": [{"effective_from": "2026-01-01", "values": {1: 10}}],
+    }
+    path = write_module(root, "top", {"total": "1 + wages"}, rules=[table])
+
+    with pytest.raises(ValueError, match="'amounts' must have one name as its indexed_by"):
+        discover_concepts([root])
+    with pytest.raises(RuntimeError, match="expected scalar string-like value"):
+        requested_inputs(root, path, "top", tmp_path / "artifact.json")
+
+
+@pytest.mark.parametrize("target", ["folder", "file", "nothing"])
+def test_a_linked_programs_folder_is_refused_unread(
+    tmp_path: Path, target: str, monkeypatch
+) -> None:
+    root = canonical_root(tmp_path)
+    write_rulespec(root, "us/statutes/26/62.yaml", rulespec_body())
+    elsewhere = tmp_path / "elsewhere"
+    if target == "folder":
+        elsewhere.mkdir()
+    elif target == "file":
+        elsewhere.write_text("")
+    programs = root / "programs"
+    programs.symlink_to(elsewhere)
+
+    def unexpected(base: Path) -> None:
+        pytest.fail(f"discovery read {base}")
+
+    monkeypatch.setattr("axiom_rules_engine.concepts._content_tree", unexpected)
+    with pytest.raises(ValueError, match=f"^symlink is forbidden: {re.escape(str(programs))}$"):
+        discover_concepts([root])
 
 
 @needs_binary
@@ -1723,11 +1802,14 @@ def test_concepts_refuse_a_folder_they_cannot_read(tmp_path: Path, folder: str) 
         nested.chmod(0o700)
 
 
-def test_discovery_reads_a_module_whose_imports_are_null(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "body", ["imports: null\nrules: []", "rules: null", "imports: []"]
+)
+def test_discovery_reads_a_module_with_null_or_missing_lists(
+    tmp_path: Path, body: str
+) -> None:
     root = canonical_root(tmp_path)
-    write_rulespec(
-        root, "us/policies/top.yaml", "format: rulespec/v1\nimports: null\nrules: []"
-    )
+    write_rulespec(root, "us/policies/top.yaml", f"format: rulespec/v1\n{body}")
 
     assert [concept.concept_id for concept in discover_concepts([root])] == ["us:policies/top"]
 
@@ -1903,7 +1985,15 @@ def test_concepts_refuse_the_programs_folder_the_engine_refuses(
         case "case":
             (root / "Programs").mkdir()
 
-    with pytest.raises(ValueError, match="forbidden|must be a directory"):
+    refusal = {
+        "file": "must be a directory",
+        "symlink": "symlink is forbidden",
+        "nested symlink": "symlink is forbidden",
+        "fifo": "special path is forbidden",
+        "name": "non-UTF-8 path is forbidden",
+        "case": "case-aliased reserved path is forbidden",
+    }[case]
+    with pytest.raises(ValueError, match=refusal):
         discover_concepts([root])
     with pytest.raises(RuntimeError, match="forbidden|must be a real directory"):
         requested_inputs(root, path, "top", tmp_path / "artifact.json")
