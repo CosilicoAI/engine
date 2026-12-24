@@ -17,7 +17,8 @@ nothing specific to unit derivation, recursion or pair facts.
 
 ## 2. What main does today
 
-Checked against main at 5d63e8f3.
+Checked against main at 5d63e8f3; line numbers are that commit's. Section 14
+lists what main has changed since that bears on this note.
 
 - Nothing originates `JudgmentOutcome::Undetermined`. It only propagates
   through `and`, `or` and `not` (`src/engine.rs` 1455–1523, `src/bulk.rs`
@@ -142,8 +143,9 @@ execution path evaluates anything; a direct call on the engine is checked for
 the output it asks for. For every rule, parameter and relation the output can
 reach by reference, using the formula each rule has for the query period:
 
-- every referenced rule, parameter and relation exists, and every unit a rule
-  declares exists;
+- every referenced rule, parameter, interval table and relation exists, every
+  unit a rule declares exists, and a selected-year read has its declaration
+  and a year from 1 to 9999;
 - a scalar reference names a rule that is scalar for the period, and a
   judgment reference one that is a judgment;
 - relation slots are within the relation's arity;
@@ -151,7 +153,11 @@ reach by reference, using the formula each rule has for the query period:
   expression. The relation context does not carry into a rule that predicate
   references, or into a `count`/`sum` `where` clause or summed value, as in
   evaluation today, so a `relation_member` there is a defect;
-- `max` and `min` have an operand, and there is no over-periods reduction.
+- a read through a term, a relation atom, a term comparison and an `exists`
+  appear only in that same place, read only terms bound there, and give their
+  relation the terms and slots it takes;
+- `max` and `min` have an operand, `only_related` reads an input, and there is
+  no over-periods reduction.
 
 The walk follows what evaluation can execute. It does not enter the patterns
 of a `no_match`, which are only labels for its error message and are never
@@ -273,7 +279,9 @@ Division evaluates its divisor first. A known zero divisor fails before the
 dividend is read. With an indeterminate divisor the dividend is still
 evaluated.
 
-A parameter lookup with an indeterminate key is indeterminate. `no_match` with
+A parameter lookup with an indeterminate key is indeterminate, and so is an
+interval table read with an indeterminate input. A selected-year read is an
+input read (5.3) whose need is the cell of the year it names. `no_match` with
 an indeterminate subject is indeterminate; its patterns are diagnostics and
 are never evaluated.
 
@@ -406,11 +414,12 @@ that true:
   where 5.9 applies. Without the switch the driver returns the failure at
   once, as today.
 
-**Trace.** A reference records its dependency edge when the referenced
-evaluation returns a value or unknown, not before it starts. Without the
-switch this is unobservable: an evaluation that fails emits no trace, and a
-parent's edges keep their order because a parent records nothing while a
-callee runs. Under `"indeterminate"`, a rule whose failure was caught has no
+**Trace.** Under `"indeterminate"` a reference records its dependency edge when
+the referenced evaluation returns a value or unknown, not before it starts.
+Without the switch it is recorded before, as on main, because there the order
+is observable: when a member output lacks an input, the response's trace
+follows the failed member's edges to the rules that had finished. Under the
+switch, a rule whose failure was caught has no
 node and no edge points to it; the referencing node lists it as a dependency
 that was not evaluated, with the reason `failed`.
 
@@ -645,8 +654,10 @@ refused. Nothing ever coerces unknown to not-holds, zero or an absent member.
    type, the engine option and its checked constructor, the program checks of
    section 4, origination at input reads, scalar operators (5.5),
    comparisons, `and`/`or`/`not` (5.4), caching of unknown rules, the
-   deferred-failure record, trace edges recorded on return. `if` on an
-   unknown condition refuses. Every relation read refuses.
+   deferred-failure record, trace edges recorded on return under the option.
+   `if` on an unknown condition refuses. Every relation read refuses: `count`,
+   `sum`, `min`/`max`, `only`, `only_related`, `relation_member`, relation
+   atoms and `exists`.
 2. **Scalars and aggregates.** `if`; base-relation completeness on `DataSet`
    and the completeness need; the dataset validation of section 4 that
    applies to base relations (arity, kinds, completeness names), with the
@@ -812,10 +823,23 @@ cases.
 
 ## 14. Status
 
+Main has changed since section 2 was written. What bears on this note:
+
+- A quotient that is not a decimal stays an exact fraction
+  (`docs/execution-semantics.md`, "Exact fractions"), under the mode as
+  without it. An error message under the mode writes a fraction's decimal
+  normalized, like any other (5.5).
+- Declared rounding can fail, when the rounded value does not fit a decimal.
+  That is a failure of the rule, remembered and caught like one its formula
+  raises (5.9, 5.10).
+- Interval tables, selected-year inputs and `calendar_years_to_months` are
+  scalar operators (5.5). The other new constructs read relations and refuse
+  under the option until they are given open-world semantics (section 10).
+
 | Step | State |
 |---|---|
 | Design note | Approved by the fourth independent review (2026-10-10), after rejections in rounds 1–3. Reviews and responses are kept outside the repository. |
-| PR 1, origination and judgments | In review (#251), with the findings of its independent review addressed: the explain interpreter (`src/engine.rs`) and the model types (`src/model.rs`), behind the hidden engine option; tested by `tests/three_valued.rs` |
+| PR 1, origination and judgments | In review (#251), with the findings of its independent review addressed: the explain interpreter (`src/engine.rs`) and the model types (`src/model.rs`), behind the hidden engine option; tested by `tests/three_valued.rs`. Main merged in on 2026-12-24 |
 | PR 2, scalars and aggregates | Not started |
 | PR 3, relations | Not started |
 | PR 4, outputs and schema | Not started |

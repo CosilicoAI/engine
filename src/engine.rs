@@ -5466,6 +5466,53 @@ mod three_valued_tests {
         );
     }
 
+    /// A relation atom and an `exists` read an absent tuple as false. The
+    /// program checks refuse one outside a relation predicate, and the option
+    /// refuses the relation before its predicate runs, so only an engine that
+    /// skips the checks reaches one. Even there it is refused, not caught and
+    /// not read, beside an item that decides.
+    #[test]
+    fn a_reached_atom_or_exists_is_refused() {
+        let terms = || vec![Term::Anchor, Term::Candidate];
+        for (read, construct) in [
+            (
+                JudgmentExpr::RelationAtom {
+                    relation: "members".to_string(),
+                    terms: terms(),
+                },
+                "a relation atom",
+            ),
+            (
+                JudgmentExpr::Exists {
+                    relation: "members".to_string(),
+                    terms: terms(),
+                    variable_slot: 1,
+                    body: Box::new(JudgmentExpr::And(Vec::new())),
+                },
+                "`exists` over a relation",
+            ),
+        ] {
+            let holds = JudgmentExpr::And(Vec::new());
+            let program = program(vec![rule(
+                "root",
+                DType::Judgment,
+                DerivedSemantics::Judgment(JudgmentExpr::Or(vec![read, holds])),
+            )]);
+            let data = DataSet::default();
+            let mut engine = three_valued(&program, &data);
+            engine.program_checks = false;
+            let error = engine
+                .judgment_determination("root", "c1", &period())
+                .expect_err("the read is refused");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "type mismatch: missing_facts=indeterminate does not yet support {construct}"
+                )
+            );
+        }
+    }
+
     /// What the program checks pass is remembered per period; a run that
     /// finds a defect remembers nothing.
     #[test]

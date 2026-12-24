@@ -38,12 +38,17 @@ use std::str::FromStr;
 
 use axiom_rules_engine::depth::{count_visits, with_suspend_depth};
 use axiom_rules_engine::engine::{Engine, EvalError, EvaluationOptions};
+use axiom_rules_engine::interval_table::{
+    IntervalRow, IntervalTable, IntervalTableOp, IntervalTableVersion,
+};
 use axiom_rules_engine::model::{
     ComparisonOp, DType, DataSet, Derived, DerivedSemantics, DerivedVersion, Determination,
-    IndexedParameter, Interval, JudgmentExpr, JudgmentOutcome, MissingFacts, Need, Needs,
+    Extreme, IndexedParameter, Interval, JudgmentExpr, JudgmentOutcome, MissingFacts, Need, Needs,
     OverPeriodsKind, ParameterVersion, Period, PeriodKind, Program, RelatedValueRef,
-    RelationDerivation, RelationSchema, ScalarExpr, ScalarValue,
+    RelationDerivation, RelationPathStep, RelationSchema, Rounding, RoundingMode, ScalarExpr,
+    ScalarValue, Term,
 };
+use axiom_rules_engine::selected_year::SelectedYearInput;
 use chrono::NaiveDate;
 use num_bigint::BigInt;
 use num_integer::Integer;
@@ -2333,6 +2338,566 @@ fn a_rule_that_fails_is_evaluated_once_per_drive() {
             );
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// Constructs main gained while this PR was open
+// ---------------------------------------------------------------------------
+
+fn selected_year(input: &str, year: i32) -> ScalarExpr {
+    ScalarExpr::InputForYear {
+        input: input.to_string(),
+        year,
+    }
+}
+
+fn months(years: ScalarExpr) -> ScalarExpr {
+    ScalarExpr::CalendarYearsToMonths {
+        years: Box::new(years),
+    }
+}
+
+fn band(table: &str, value: ScalarExpr) -> ScalarExpr {
+    ScalarExpr::IntervalTable {
+        table: table.to_string(),
+        op: IntervalTableOp::Band {},
+        input: Box::new(value),
+    }
+}
+
+/// `program` with a selected-year declaration of the money input `wages`, and
+/// a table `bands` whose row 1 covers 0 to 10 and row 2 covers 10 to 20.
+fn with_declarations(mut program: Program) -> Program {
+    program.selected_year_inputs.insert(
+        "test:wages".to_string(),
+        SelectedYearInput {
+            id: "test:wages".to_string(),
+            slot: "wages".to_string(),
+            entity: CASE.to_string(),
+            dtype: "money".to_string(),
+            period: "Year".to_string(),
+            unit: None,
+        },
+    );
+    let row = |key: i64, lower: i64, upper: i64| IntervalRow {
+        key,
+        lower: Some(Decimal::from(lower)),
+        upper: Some(Decimal::from(upper)),
+        lower_inclusive: true,
+        upper_inclusive: false,
+        values: BTreeMap::new(),
+    };
+    program.interval_tables.insert(
+        "bands".to_string(),
+        IntervalTable {
+            id: None,
+            name: "bands".to_string(),
+            input: "amount".to_string(),
+            boundary_dtype: DType::Decimal,
+            columns: BTreeMap::new(),
+            source: None,
+            source_url: None,
+            corpus_citation_path: None,
+            versions: vec![IntervalTableVersion {
+                effective_from: date(2026, 1, 1),
+                effective_to: None,
+                rows: vec![row(1, 0, 10), row(2, 10, 20)],
+            }],
+        },
+    );
+    program
+}
+
+/// A selected-year read, an interval table and `calendar_years_to_months` are
+/// scalar operators like the others: an indeterminate operand makes them
+/// indeterminate, and a failure on known operands is a failure an item can
+/// catch. A selected-year read needs the cell of its own year.
+#[test]
+fn newer_scalar_constructs_are_lifted() {
+    let program = with_declarations(program(vec![
+        scalar_rule("wages_2024", selected_year("test:wages", 2024)),
+        scalar_rule("band", band("bands", input("amount"))),
+        scalar_rule("months", months(input("years"))),
+        judgment_rule(
+            "decided",
+            or(vec![
+                cmp(selected_year("test:wages", 2024), ComparisonOp::Gt, int(0)),
+                cmp(band("bands", input("amount")), ComparisonOp::Gt, int(0)),
+                cmp(months(input("years")), ComparisonOp::Gt, int(0)),
+                holds(),
+            ]),
+        ),
+    ]));
+    let empty = DataSet::default();
+    let year_2024 = Period {
+        kind: PeriodKind::TaxYear,
+        start: date(2024, 1, 1),
+        end: date(2024, 12, 31),
+    };
+    assert_eq!(
+        value_of(&program, &empty, "wages_2024"),
+        ok(Indeterminate::<ScalarValue>(needs_of([need(
+            "wages", "c1", year_2024
+        )])))
+    );
+    assert_eq!(
+        value_of(&program, &empty, "band"),
+        unknown::<ScalarValue>(&["amount"])
+    );
+    assert_eq!(
+        value_of(&program, &empty, "months"),
+        unknown::<ScalarValue>(&["years"])
+    );
+    assert_eq!(judge(&program, &empty, "decided"), ok(Determined(Holds)));
+
+    let supplied = |wages: ScalarValue, owner: &str, amount: ScalarValue, years: ScalarValue| {
+        let mut data = inputs(&[("amount", amount), ("years", years)]);
+        data.add_input(
+            "wages",
+            owner,
+            "c1",
+            interval(date(2024, 1, 1), date(2024, 12, 31)),
+            wages,
+        );
+        data
+    };
+    let int = ScalarValue::Integer;
+    let known = supplied(int(7), CASE, int(12), int(2));
+    for (rule, expected) in [("wages_2024", 7), ("band", 2), ("months", 24)] {
+        assert_eq!(
+            value_of(&program, &known, rule),
+            ok(Determined(int(expected)))
+        );
+        assert_eq!(
+            value_today(&program, &known, rule),
+            format!("{:?}", Ok::<_, EvalError>(int(expected)))
+        );
+    }
+    // Each fails the same way in both modes, and a decisive item absorbs all
+    // three under the option.
+    for (failing, wages) in [
+        (
+            supplied(ScalarValue::Bool(true), CASE, int(20), dec_value("1.5")),
+            "test:wages requires money without coercion",
+        ),
+        (
+            supplied(int(7), "Other", int(20), dec_value("1.5")),
+            "test:wages requires owner Case",
+        ),
+    ] {
+        for (rule, message) in [
+            ("wages_2024", wages),
+            ("band", "IntervalTableUncovered"),
+            ("months", "exactly integral Decimal years"),
+        ] {
+            let today = value_today(&program, &failing, rule);
+            assert!(today.contains(message), "{rule}: {today}");
+            assert_eq!(value_of(&program, &failing, rule), today, "{rule}");
+        }
+        assert_eq!(judge(&program, &failing, "decided"), ok(Determined(Holds)));
+    }
+}
+
+fn dec_value(value: &str) -> ScalarValue {
+    ScalarValue::Decimal(decimal(value))
+}
+
+/// The engine computes a quotient exactly, in either mode, and a result that
+/// leaves it is the decimal written for it, never a fraction.
+#[test]
+fn quotients_stay_exact_under_the_option() {
+    let program = program(vec![
+        scalar_rule("third", div(int(1), int(3))),
+        judgment_rule(
+            "whole",
+            cmp(
+                ScalarExpr::Mul(Box::new(scalar_ref("third")), Box::new(int(3))),
+                ComparisonOp::Eq,
+                int(1),
+            ),
+        ),
+        scalar_rule("no_arm", no_match(div(input("x"), int(3)), vec![int(9)])),
+    ]);
+    let data = DataSet::default();
+    assert_eq!(judge(&program, &data, "whole"), ok(Determined(Holds)));
+    let written = dec_value("0.3333333333333333333333333333");
+    assert_eq!(
+        value_of(&program, &data, "third"),
+        ok(Determined(written.clone()))
+    );
+    assert_eq!(
+        value_today(&program, &data, "third"),
+        format!("{:?}", Ok::<_, EvalError>(written))
+    );
+    // A message shows a fraction normalized, so it does not tell which of two
+    // equal records was read (compare
+    // `a_match_failure_does_not_show_which_equal_record_was_read`).
+    let messages = ["1.0", "1.0000000000"].map(|x| {
+        let data = inputs(&[("x", dec_value(x))]);
+        value_of(&program, &data, "no_arm")
+    });
+    assert!(messages[0].contains("NoMatchingArm"), "{}", messages[0]);
+    assert_eq!(messages[0], messages[1]);
+}
+
+/// A rounding that overflows fails after the rule's formula has returned. It
+/// is remembered like a formula's failure, so a chain that references the
+/// rule twice per level does not double its work per level.
+#[test]
+fn a_rounding_failure_is_caught_and_evaluated_once_per_drive() {
+    let mut huge = scalar_rule(
+        "huge",
+        div(
+            ScalarExpr::Literal(ScalarValue::Decimal(Decimal::MAX)),
+            int(11),
+        ),
+    );
+    huge.rounding = Some(Rounding {
+        mode: RoundingMode::HalfUp,
+        minor_units: 2,
+    });
+    let failing = program(vec![
+        huge,
+        judgment_rule(
+            "decided",
+            or(vec![
+                cmp(scalar_ref("huge"), ComparisonOp::Gt, int(0)),
+                holds(),
+            ]),
+        ),
+        judgment_rule(
+            "twice",
+            and(vec![
+                cmp(scalar_ref("huge"), ComparisonOp::Gt, int(0)),
+                cmp(scalar_ref("huge"), ComparisonOp::Gt, int(1)),
+            ]),
+        ),
+    ]);
+    let data = DataSet::default();
+    let failure = value_today(&failing, &data, "huge");
+    assert!(failure.contains("ArithmeticOverflow"), "{failure}");
+    assert_eq!(judge(&failing, &data, "decided"), ok(Determined(Holds)));
+    for threshold in [usize::MAX, 1, 2] {
+        let (result, visits) = with_suspend_depth(threshold, || {
+            count_visits(|| judge(&failing, &data, "twice"))
+        });
+        assert_eq!(result, failure, "threshold {threshold}");
+        if threshold == usize::MAX {
+            // The `and`, its two comparisons with their first operands, which
+            // fail, and the division and its operands, once.
+            assert_eq!(visits, 8);
+        }
+    }
+}
+
+/// The relation reads main gained are refused by name like the older ones,
+/// whatever sits beside them.
+#[test]
+fn newer_relation_reads_are_refused_by_name() {
+    let read = |value: ScalarExpr| and(vec![cmp(value, ComparisonOp::Gt, int(0)), not_holds()]);
+    let income = || RelatedValueRef::Input("income".to_string());
+    let mut program = program(vec![
+        judgment_rule(
+            "extreme",
+            read(ScalarExpr::ExtremeRelated {
+                extreme: Extreme::Min,
+                relation: "members".to_string(),
+                current_slot: 1,
+                related_slot: 0,
+                value: income(),
+                where_clause: None,
+            }),
+        ),
+        judgment_rule(
+            "single",
+            read(ScalarExpr::SingleRelated {
+                relation: "members".to_string(),
+                current_slot: 1,
+                related_slot: 0,
+                value: income(),
+                where_clause: None,
+            }),
+        ),
+        judgment_rule(
+            "only_related",
+            read(ScalarExpr::OnlyRelated {
+                relation: "members".to_string(),
+                current_slot: 1,
+                related_slot: 0,
+                value: income(),
+            }),
+        ),
+    ]);
+    program.add_relation("members", 2).expect("new relation");
+    let data = DataSet::default();
+    for (rule, construct) in [
+        ("extreme", "`min`/`max` over a relation"),
+        ("single", "`only` over a relation"),
+        ("only_related", "`only_related` over a relation"),
+    ] {
+        let error = three_valued(&program, &data)
+            .judgment_determination(rule, "c1", &jan())
+            .expect_err("a relation read is refused");
+        assert_eq!(error.to_string(), format!("{REFUSAL}{construct}"), "{rule}");
+    }
+}
+
+/// The program checks cover the newer constructs: what each names must exist,
+/// a read through a term must sit in a relation predicate that binds it, and
+/// a relation path is walked step by step. A sound predicate has no defect,
+/// so its relation is refused only for being read.
+#[test]
+fn program_checks_cover_the_newer_constructs() {
+    let mismatch = |message: &str| EvalError::TypeMismatch(message.to_string());
+    let positive = |value: ScalarExpr| cmp(value, ComparisonOp::Gt, int(0));
+    let role = |term: Term| {
+        positive(ScalarExpr::RoleInput {
+            term,
+            name: "age".to_string(),
+        })
+    };
+    let atom = |relation: &str, terms: Vec<Term>| JudgmentExpr::RelationAtom {
+        relation: relation.to_string(),
+        terms,
+    };
+    let exists =
+        |relation: &str, terms: Vec<Term>, slot: usize, body: JudgmentExpr| JudgmentExpr::Exists {
+            relation: relation.to_string(),
+            terms,
+            variable_slot: slot,
+            body: Box::new(body),
+        };
+    let same = |left: Term, right: Term| JudgmentExpr::SameEntity {
+        left,
+        right,
+        negated: false,
+    };
+    let outside = |read: &str| {
+        mismatch(&format!(
+            "`{read}` reads a term of a derived relation's predicate, so it can only be evaluated inside one, outside any aggregation's `where` clause or aggregated value"
+        ))
+    };
+    let construct_outside = |construct: &str| {
+        mismatch(&format!(
+            "relation_role_outside_scope: {construct} can only be evaluated inside a derived relation's predicate, outside any aggregation's `where` clause or aggregated value"
+        ))
+    };
+    let (anchor, candidate) = (Term::Anchor, Term::Candidate);
+    let both = || vec![Term::Anchor, Term::Candidate];
+
+    // In a rule's own formula, behind a decisive item.
+    let in_a_rule = [
+        (
+            positive(selected_year("test:absent", 2024)),
+            mismatch("missing selected-year contract test:absent"),
+        ),
+        (
+            positive(selected_year("test:wages", 0)),
+            mismatch("selected year must be 1..9999"),
+        ),
+        (
+            positive(band("absent", input("amount"))),
+            EvalError::UnknownIntervalTable("absent".to_string()),
+        ),
+        (
+            positive(band("bands", scalar_ref("nowhere"))),
+            EvalError::UnknownDerived("nowhere".to_string()),
+        ),
+        (
+            positive(months(scalar_ref("nowhere"))),
+            EvalError::UnknownDerived("nowhere".to_string()),
+        ),
+        (
+            positive(ScalarExpr::OnlyRelated {
+                relation: "members".to_string(),
+                current_slot: 1,
+                related_slot: 0,
+                value: RelatedValueRef::Derived("five".to_string()),
+            }),
+            mismatch("only_related requires a Boolean input"),
+        ),
+        (
+            positive(ScalarExpr::ExtremeRelated {
+                extreme: Extreme::Max,
+                relation: "members".to_string(),
+                current_slot: 1,
+                related_slot: 0,
+                value: RelatedValueRef::Derived("nowhere".to_string()),
+                where_clause: None,
+            }),
+            EvalError::UnknownDerived("nowhere".to_string()),
+        ),
+        (
+            positive(ScalarExpr::SingleRelated {
+                relation: "members".to_string(),
+                current_slot: 1,
+                related_slot: 0,
+                value: RelatedValueRef::Input("age".to_string()),
+                where_clause: Some(Box::new(judgment_ref("nowhere"))),
+            }),
+            EvalError::UnknownDerived("nowhere".to_string()),
+        ),
+        (role(anchor), outside("anchor.age")),
+        (atom("members", both()), construct_outside("relation atom")),
+        (
+            exists("members", both(), 1, holds()),
+            construct_outside("exists"),
+        ),
+        (
+            same(anchor, candidate),
+            construct_outside("term comparison"),
+        ),
+    ];
+    // In a derived relation's predicate, which a count reaches.
+    let variable = Term::Var;
+    let in_a_predicate = [
+        (
+            JudgmentExpr::RoleDerived {
+                term: anchor,
+                name: "five".to_string(),
+            },
+            EvalError::ExpectedJudgment("five".to_string()),
+        ),
+        (
+            positive(ScalarExpr::RoleDerived {
+                term: candidate,
+                name: "nowhere".to_string(),
+            }),
+            EvalError::UnknownDerived("nowhere".to_string()),
+        ),
+        (role(variable(0)), outside("variable.age")),
+        (
+            exists("members", vec![anchor, variable(0)], 1, role(variable(1))),
+            outside("variable.age"),
+        ),
+        (
+            exists("members", vec![variable(0), anchor], 1, holds()),
+            outside("variable.members"),
+        ),
+        (
+            same(anchor, variable(0)),
+            outside("variable.term comparison"),
+        ),
+        (
+            atom("absent", both()),
+            EvalError::UnknownRelation("absent".to_string()),
+        ),
+        (
+            atom("members", vec![anchor]),
+            mismatch("relation atom `members` has 1 terms, but the relation has arity 2"),
+        ),
+        (
+            exists("members", vec![anchor], 0, holds()),
+            mismatch("exists generator `members` has invalid arity or variable slot"),
+        ),
+        (
+            exists("broken", vec![candidate, anchor], 1, holds()),
+            mismatch(
+                "inverse_derived_traversal_unsupported: exists generator `broken` must bind its binary derived relation's related slot",
+            ),
+        ),
+        // A derived relation an atom or an `exists` reads is walked too.
+        (
+            atom("broken", both()),
+            EvalError::UnknownDerived("inside_broken".to_string()),
+        ),
+        (
+            exists("broken", vec![candidate, anchor], 0, holds()),
+            EvalError::UnknownDerived("inside_broken".to_string()),
+        ),
+    ];
+    let filtered = |predicate: JudgmentExpr, path: Option<Vec<RelationPathStep>>| RelationSchema {
+        name: String::new(),
+        arity: 2,
+        slot_entities: Vec::new(),
+        derivation: Some(RelationDerivation {
+            source_relation: path.is_none().then(|| "members".to_string()),
+            source_path: path,
+            current_slot: 1,
+            related_slot: 0,
+            entity: None,
+            member_relation: None,
+            slot_entities: Vec::new(),
+            predicate,
+        }),
+    };
+    let step = |relation: &str, to_slot: usize| RelationPathStep {
+        relation: relation.to_string(),
+        from_slot: 1,
+        to_slot,
+    };
+    let sound = exists(
+        "members",
+        vec![variable(0), anchor],
+        0,
+        and(vec![
+            same(variable(0), candidate),
+            role(variable(0)),
+            atom("members", vec![variable(0), anchor]),
+        ]),
+    );
+    let count_refusal =
+        mismatch("missing_facts=indeterminate does not yet support `count` over a relation");
+    let relations = in_a_predicate
+        .into_iter()
+        .map(|(predicate, error)| (filtered(predicate, None), error))
+        .chain([
+            (
+                filtered(holds(), Some(vec![step("members", 0), step("absent", 0)])),
+                EvalError::UnknownRelation("absent".to_string()),
+            ),
+            (
+                filtered(holds(), Some(vec![step("members", 2)])),
+                mismatch("relation `members` has arity 2, but slots 1 and 2 were requested"),
+            ),
+            (filtered(sound, None), count_refusal.clone()),
+            (
+                filtered(holds(), Some(vec![step("members", 0)])),
+                count_refusal,
+            ),
+        ]);
+
+    let mut rules = vec![scalar_rule("five", int(5))];
+    let mut cases = Vec::new();
+    for (index, (defect, error)) in in_a_rule.into_iter().enumerate() {
+        let name = format!("rule{index}");
+        rules.push(judgment_rule(&name, and(vec![not_holds(), defect])));
+        cases.push((name, error));
+    }
+    let mut schemas = Vec::new();
+    for (index, (mut schema, error)) in relations.enumerate() {
+        let name = format!("relation{index}");
+        schema.name = format!("filtered{index}");
+        rules.push(judgment_rule(
+            &name,
+            positive(ScalarExpr::CountRelated {
+                relation: schema.name.clone(),
+                current_slot: 1,
+                related_slot: 0,
+                where_clause: None,
+            }),
+        ));
+        schemas.push(schema);
+        cases.push((name, error));
+    }
+    let mut program = with_declarations(program(rules));
+    program.add_relation("members", 2).expect("new relation");
+    let mut broken = filtered(judgment_ref("inside_broken"), None);
+    broken.name = "broken".to_string();
+    for schema in schemas.into_iter().chain([broken]) {
+        program.add_relation_schema(schema).expect("new relation");
+    }
+    let data = DataSet::default();
+    for (rule, error) in cases {
+        assert_eq!(judge(&program, &data, &rule), err(error), "{rule}");
+        if rule.starts_with("rule") {
+            assert_eq!(
+                judge_today(&program, &data, &rule),
+                format!("{:?}", Ok::<_, EvalError>(NotHolds)),
+                "{rule} without the option"
+            );
+        }
+    }
 }
 
 // ===========================================================================
