@@ -736,6 +736,37 @@ pub struct RuleSpecLoweringOutcome {
     /// The module texts a loader read to lower `program`. Set by the loaders
     /// below; `None` when a [`RulesDocument`] was lowered directly.
     pub source: Option<RuleSpecSourceTexts>,
+    /// The names the modules declare, which tell a declared input from a name
+    /// that only a formula has.
+    pub names: RuleSpecNames,
+}
+
+/// The names every module of a program declares, imports included.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RuleSpecNames {
+    pub rules: BTreeSet<String>,
+    /// The entries of the modules' `inputs:` blocks.
+    pub inputs: BTreeSet<String>,
+}
+
+impl RuleSpecNames {
+    /// The declared name that `name` is most likely a misspelling of: within
+    /// one edit, or two for a name of eight bytes or more. Names of law often
+    /// differ by a word, so a looser match would mostly be wrong.
+    pub(crate) fn nearest(&self, name: &str) -> Option<&str> {
+        let limit = match name.len() {
+            0..=3 => return None,
+            4..=7 => 1,
+            _ => 2,
+        };
+        self.rules
+            .iter()
+            .chain(&self.inputs)
+            .filter(|known| *known != name)
+            .filter_map(|known| Some((edit_distance(name, known, limit)?, known.as_str())))
+            .min()
+            .map(|(_, known)| known)
+    }
 }
 
 /// Every module text a loader read to lower a program, the root included,
@@ -1881,34 +1912,43 @@ fn field_names<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
     fields.0
 }
 
+/// The edits (a byte added, dropped or changed) between two names, when at
+/// most `limit`.
+fn edit_distance(from: &str, to: &str, limit: usize) -> Option<usize> {
+    if from.len().abs_diff(to.len()) > limit {
+        return None;
+    }
+    let mut row: Vec<_> = (0..=to.len()).collect();
+    for a in from.bytes() {
+        let mut diagonal = row[0];
+        row[0] += 1;
+        let mut least = row[0];
+        for (i, b) in to.bytes().enumerate() {
+            let cost = (diagonal + usize::from(a != b)).min(1 + row[i].min(row[i + 1]));
+            diagonal = std::mem::replace(&mut row[i + 1], cost);
+            least = least.min(cost);
+        }
+        // No later row can be below this one's least.
+        if least > limit {
+            return None;
+        }
+    }
+    row.last().copied().filter(|distance| *distance <= limit)
+}
+
 fn suggestion(key: &str, names: &[&str]) -> String {
     // The spelling does not tell which end of the period the author meant.
     if key.starts_with("effective") && names.contains(&"effective_from") {
         return "; use `effective_from` for the first day or `effective_to` for the last day"
             .to_string();
     }
-    // Field names are ASCII. Bound the edit distance work for long keys.
     let closest = names
         .iter()
-        .filter(|name| key.len().abs_diff(name.len()) <= 4)
-        .map(|&name| {
-            let mut row: Vec<_> = (0..=name.len()).collect();
-            for a in key.bytes() {
-                let mut diagonal = row[0];
-                row[0] += 1;
-                for (i, b) in name.bytes().enumerate() {
-                    let cost = (diagonal + usize::from(a != b)).min(1 + row[i].min(row[i + 1]));
-                    diagonal = std::mem::replace(&mut row[i + 1], cost);
-                }
-            }
-            (row[name.len()], name)
-        })
+        .filter_map(|&name| Some((edit_distance(key, name, name.len().div_ceil(3))?, name)))
         .min();
     match closest {
-        Some((distance, name)) if distance <= name.len().div_ceil(3) => {
-            format!("; did you mean `{name}`?")
-        }
-        _ => String::new(),
+        Some((_, name)) => format!("; did you mean `{name}`?"),
+        None => String::new(),
     }
 }
 
@@ -3520,6 +3560,21 @@ impl RulesDocument {
             .collect())
     }
 
+    fn names(&self) -> RuleSpecNames {
+        let blocks = std::iter::once(&self.inputs).chain(
+            self.imported_input_declarations
+                .iter()
+                .map(|(_, block)| block),
+        );
+        RuleSpecNames {
+            rules: self.rules.iter().map(|rule| rule.name.clone()).collect(),
+            inputs: blocks
+                .flat_map(input_entries)
+                .filter_map(|(name, _)| Some(name?.as_str()?.to_string()))
+                .collect(),
+        }
+    }
+
     fn without_imports(mut self) -> Self {
         self.imports.clear();
         self
@@ -4014,6 +4069,7 @@ impl RulesDocument {
             program,
             diagnostics,
             source: None,
+            names: self.names(),
         })
     }
 

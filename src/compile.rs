@@ -78,6 +78,15 @@ pub enum CompileError {
     AmbiguousRuleSpecYaml { path: String },
     #[error("strict relation entity validation failed:\n{0}")]
     StrictRelationEntityDiagnostics(CompileDiagnosticReport),
+    #[error(
+        "{path}: a formula reads {} that no rule and no `inputs:` block declares; declare each one, or correct its name:\n{}",
+        if inputs.len() == 1 { "a name" } else { "names" },
+        inputs.iter().map(|input| format!("  {input}")).collect::<Vec<_>>().join("\n")
+    )]
+    InferredInputs {
+        path: String,
+        inputs: Vec<InferredInput>,
+    },
     #[error("{path}: relation entity typing failed:\n{report}")]
     RelationTyping {
         path: String,
@@ -206,8 +215,6 @@ enum RelationTypingGate {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CompileOptions {
     /// Escalate compatible duplicate-namespace diagnostics to compile errors.
-    /// This is deliberately narrower than issue #83's future
-    /// `--strict-resolution`, which also needs declared-input provenance.
     pub strict_namespaces: bool,
     /// Escalate relation argument label diagnostics (a label that is not an
     /// UpperCamelCase entity kind, or a kind no rule in the closure uses) to
@@ -221,15 +228,18 @@ pub struct CompileOptions {
     ///
     /// [`RuleSpecLoweringOptions::strict`]: crate::rulespec::RuleSpecLoweringOptions::strict
     pub strict_rulespec: bool,
+    /// Refuse a RuleSpec program with an [`InferredInput`].
+    pub strict_inputs: bool,
 }
 
 impl CompileOptions {
-    /// Every compile warning is an error.
+    /// Every compile warning and every inferred input is an error.
     pub const fn strict() -> Self {
         Self {
             strict_namespaces: true,
             strict_relation_entities: true,
             strict_rulespec: true,
+            strict_inputs: true,
         }
     }
 
@@ -294,6 +304,49 @@ pub struct CompiledProgramArtifact {
     /// artifact contract. They are available to the invoking host and emitted
     /// by `compile_summary_lines`, while serialized artifact bytes stay stable.
     pub diagnostics: Vec<CompileDiagnostic>,
+    /// The inputs no module declares, sorted by slot. Known only to a compile
+    /// from RuleSpec, and like `diagnostics` not serialized.
+    pub inferred_inputs: Vec<InferredInput>,
+}
+
+/// A name that a formula reads and nothing declares. Lowering makes it an
+/// input, so a misspelt rule name asks for a value instead of reading the
+/// rule. It is declared when an `inputs:` block of any module in the program
+/// lists it: a program has one input slot per name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InferredInput {
+    pub slot: String,
+    /// The names a dataset can supply it under, each with the module whose
+    /// formula reads it.
+    pub request_names: Vec<String>,
+    /// The declared rule or input whose name is a likely correction.
+    pub nearest: Option<String>,
+}
+
+impl std::fmt::Display for InferredInput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.request_names.join(", "))?;
+        match &self.nearest {
+            Some(name) => write!(formatter, " (did you mean `{name}`?)"),
+            None => Ok(()),
+        }
+    }
+}
+
+fn inferred_inputs(
+    model: &crate::model::Program,
+    names: &crate::rulespec::RuleSpecNames,
+) -> Vec<InferredInput> {
+    model
+        .input_read_catalog()
+        .into_iter()
+        .filter(|(slot, _)| !names.inputs.contains(slot))
+        .map(|(slot, request_names)| InferredInput {
+            nearest: names.nearest(&slot).map(str::to_string),
+            slot,
+            request_names,
+        })
+        .collect()
 }
 
 /// Which build of the engine compiled an artifact, stamped by `build.rs`.
@@ -631,6 +684,7 @@ impl<'de> Deserialize<'de> for CompiledProgramArtifact {
             interface: wire.program.interface,
             metadata: wire.metadata,
             diagnostics: Vec::new(),
+            inferred_inputs: Vec::new(),
         })
     }
 }
@@ -707,7 +761,7 @@ impl CompiledProgramArtifact {
         program: ProgramSpec,
         options: CompileOptions,
     ) -> Result<Self, CompileError> {
-        Self::compile_at(program, "<program>", options, None)
+        Self::compile_at(program, "<program>", options, None, None)
     }
 
     fn compile_rulespec_outcome(
@@ -744,7 +798,13 @@ impl CompiledProgramArtifact {
         }
 
         let source_closure = outcome.source.map(SourceClosure::from_texts);
-        let mut artifact = Self::compile_at(outcome.program, path, options, source_closure)?;
+        let mut artifact = Self::compile_at(
+            outcome.program,
+            path,
+            options,
+            source_closure,
+            Some(&outcome.names),
+        )?;
         artifact.diagnostics.splice(0..0, rulespec_diagnostics);
         Ok(artifact)
     }
@@ -754,6 +814,7 @@ impl CompiledProgramArtifact {
         path: &str,
         options: CompileOptions,
         source_closure: Option<SourceClosure>,
+        names: Option<&crate::rulespec::RuleSpecNames>,
     ) -> Result<Self, CompileError> {
         // Check depth and expansion before the metadata walk.
         program.check_expressions()?;
@@ -774,6 +835,13 @@ impl CompiledProgramArtifact {
             }
         })?;
         let interface = crate::interface::derive_from_model(&model, &program.input_declarations)?;
+        let inferred_inputs = names.map_or_else(Vec::new, |names| inferred_inputs(&model, names));
+        if options.strict_inputs && !inferred_inputs.is_empty() {
+            return Err(CompileError::InferredInputs {
+                path: path.to_string(),
+                inputs: inferred_inputs,
+            });
+        }
         Ok(Self {
             artifact_format_version: ARTIFACT_FORMAT_VERSION,
             engine_version: Some(env!("CARGO_PKG_VERSION").to_string()),
@@ -783,6 +851,7 @@ impl CompiledProgramArtifact {
             interface: Some(interface),
             metadata,
             diagnostics,
+            inferred_inputs,
         })
     }
 
@@ -798,11 +867,17 @@ impl CompiledProgramArtifact {
             return Ok(self);
         }
         apply_overrides(&mut self.program, overrides)?;
-        let compiled =
-            Self::compile_at(self.program, "<program>", CompileOptions::default(), None)?;
+        let compiled = Self::compile_at(
+            self.program,
+            "<program>",
+            CompileOptions::default(),
+            None,
+            None,
+        )?;
         self.diagnostics.extend(compiled.diagnostics);
         Ok(Self {
             diagnostics: self.diagnostics,
+            inferred_inputs: self.inferred_inputs,
             ..compiled
         })
     }
@@ -3126,6 +3201,16 @@ pub fn compile_summary_lines(artifact: &CompiledProgramArtifact) -> BTreeMap<Str
         lines.insert(
             "fast_path_blockers".to_string(),
             artifact.metadata.fast_path.blockers.join(" | "),
+        );
+    }
+    if !artifact.inferred_inputs.is_empty() {
+        let count = artifact.inferred_inputs.len().to_string();
+        lines.insert("inferred_inputs".to_string(), count);
+    }
+    for (index, input) in artifact.inferred_inputs.iter().enumerate() {
+        lines.insert(
+            format!("inferred_input_{:03}", index + 1),
+            input.to_string(),
         );
     }
     for (index, diagnostic) in artifact.diagnostics.iter().enumerate() {
