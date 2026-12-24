@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -508,13 +508,18 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
         }
     };
     let mut response = result.map_err(|error| with_request_input_name(error, &program))?;
+    for relation in &unread {
+        eprintln!(
+            "warning[unread_relation_records]: the dataset has records of relation `{relation}`, but no rule that the requested outputs use reads it, so they changed no output"
+        );
+    }
     response.metadata.unread_relations = unread;
     Ok(response)
 }
 
-/// The dataset's relations that no rule the queried outputs use reads (#118),
-/// each noted on stderr too. Their records are legal: one dataset can serve
-/// more outputs than a request asks for.
+/// The dataset's relations that no rule the queried outputs use reads (#118).
+/// Their records are legal: one dataset can serve more outputs than a request
+/// asks for.
 fn unread_relations(
     spec: &ProgramSpec,
     program: &crate::model::Program,
@@ -524,19 +529,16 @@ fn unread_relations(
     let outputs = queries.iter().flat_map(|query| &query.outputs);
     let rules = outputs.filter_map(|output| program.resolve_derived_name(output));
     let read = crate::compile::relations_reached(spec, rules.collect());
-    let mut unread = BTreeMap::<&str, usize>::new();
-    for record in &dataset.relations {
-        let relation = program.resolve_relation_name(&record.name);
-        if relation.is_some_and(|relation| !read.contains(&relation)) {
-            *unread.entry(&record.name).or_default() += 1;
-        }
-    }
-    for (relation, records) in &unread {
-        eprintln!(
-            "warning[unread_relation_records]: no rule that the requested outputs use reads relation `{relation}`, so its {records} dataset record(s) changed no output"
-        );
-    }
-    unread.into_keys().map(str::to_string).collect()
+    let records = dataset.relations.iter().map(|record| &record.name);
+    let unread = records.filter(|name| {
+        let relation = program.resolve_relation_name(name);
+        relation.is_some_and(|relation| !read.contains(&relation))
+    });
+    unread
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// Name a missing input the way a dataset must spell it (#120). Evaluators
