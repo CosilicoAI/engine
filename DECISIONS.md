@@ -9,7 +9,8 @@ entry per decision, most recent first.
 **Decision.** A parameter or derived rule is refused when two versions start on
 the same date, or when one states an `effective_to` on or after a later
 version's start. Compiling, loading an artifact and running a request's own
-program all check it. A version with no end still runs until the next one starts.
+program all check it. A later version still takes over from one with no end, and
+the open one applies again after a bounded later one ends.
 
 **Why.** The last version listed won an equal start in silence, so its order
 changed a result (#124). The RuleSpec loader has refused both since #179, but a

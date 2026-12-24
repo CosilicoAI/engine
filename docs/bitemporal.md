@@ -58,10 +58,9 @@ retroactive to October 1. The encoding then holds two versions with the same
 `effective_from: <fy>-10-01` and different enactment dates. A November
 determination used the original cell; a January re-determination of that same
 November month uses the corrected one. Today the engine cannot even represent
-this case faithfully: among versions sharing an `effective_from`, selection
-falls through to document order (`max_by_key` keeps the last maximum), which
-is an accident of file layout rather than a statement about enactment. The
-assessment axis turns that tie-break into a principled rule: the
+this case: it refuses two versions that share an `effective_from`, since only
+their order in the file would choose between them. The assessment axis gives a
+principled rule in place of that refusal: the
 latest-enacted version *visible at the assessment date* wins.
 
 **SNAP retro-certification.** Initial-month benefits run from the date of

@@ -1432,8 +1432,8 @@ impl DerivedSpec {
 
 /// Refuse a version that ends before it starts, and two that both claim a date:
 /// they start together, or one states an end on or after the other's start. A
-/// version without an end runs until the next one starts, so a later version
-/// never overlaps it. `same` tells whether two versions, by position, say the
+/// version without an end claims only its start: a later one takes over from it
+/// by starting later. `same` tells whether two versions, by position, say the
 /// same, which leaves nothing to choose.
 fn validate_effective_ranges(
     rule: &str,
@@ -1454,19 +1454,24 @@ fn validate_effective_ranges(
         ranges.push((effective_from, effective_to, position));
     }
     ranges.sort_unstable();
-    for (index, &(first_from, first_to, first)) in ranges.iter().enumerate() {
-        let claimed = first_to.unwrap_or(first_from);
-        let overlap = ranges[index + 1..]
-            .iter()
-            .take_while(|(from, ..)| *from <= claimed)
-            .find(|(.., second)| !same(first, *second));
-        if let Some(&(date, ..)) = overlap {
-            return Err(SpecError::OverlappingVersions {
-                rule: rule.to_string(),
-                first_from,
-                first_to,
-                date,
-            });
+    // The version whose claim reaches furthest. Any other whose claim reaches
+    // the next start overlaps it, and so says the same as it does.
+    let mut furthest: Option<(NaiveDate, usize)> = None;
+    for (index, &(date, to, position)) in ranges.iter().enumerate() {
+        let claimed = to.unwrap_or(date);
+        if let Some((reach, held)) = furthest {
+            let (first_from, first_to, first) = ranges[held];
+            if reach >= date && !same(first, position) {
+                return Err(SpecError::OverlappingVersions {
+                    rule: rule.to_string(),
+                    first_from,
+                    first_to,
+                    date,
+                });
+            }
+        }
+        if furthest.is_none_or(|(reach, _)| claimed > reach) {
+            furthest = Some((claimed, index));
         }
     }
     Ok(())

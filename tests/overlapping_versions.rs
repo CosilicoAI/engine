@@ -83,6 +83,29 @@ fn versions_that_claim_one_date_are_refused_in_either_order() {
     }
 }
 
+#[test]
+fn a_bounded_version_interrupts_an_open_one() {
+    let versions = [("2025-01-01", None), ("2026-01-01", Some("2026-06-30"))];
+    let artifact = compile("derived", &versions).unwrap();
+    let program = serde_json::to_value(&artifact.program).unwrap();
+    for (date, value) in [("2025-06-01", 1), ("2026-03-01", 2), ("2026-07-01", 1)] {
+        let response = execute_request(request(&program, date)).unwrap();
+        let output = serde_json::to_value(&response.results[0].outputs["amount"]).unwrap();
+        assert_eq!(output["value"]["value"], value, "{date}");
+    }
+}
+
+/// Sixteen thousand versions that say the same take one pass, not one per pair.
+#[test]
+fn many_equal_versions_are_checked_in_one_pass() {
+    let mut program = program("parameters", &[("2025-01-01", None)]);
+    let version = program.parameters[0].versions[0].clone();
+    program.parameters[0].versions = vec![version; 16_000];
+    let start = std::time::Instant::now();
+    program.validate_effective_ranges().unwrap();
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
 fn request(program: &Value, date: &str) -> ExecutionRequest {
     serde_json::from_value(json!({
         "mode": "explain", "program": program, "dataset": {},
