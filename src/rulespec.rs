@@ -3836,8 +3836,8 @@ impl RulesDocument {
         rewrite_relation_references(&mut program, &scope, &mut explicit_relations)?;
         append_missing_units(&mut program, &self.units);
         apply_source_relation_sets(&mut program, &self.rules)?;
-        // A copied selected-year read will be qualified in the target's
-        // module, which can have a longer id than the source's.
+        // Sets already checks selected-year reads under the target's id
+        // before copying. This backstop also checks names without any sets.
         program.check_expressions()?;
         // Only inferred relations are present so far. Keep the ones still
         // read under their short names, then add every declaration.
