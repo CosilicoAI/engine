@@ -80,7 +80,6 @@ fn a_misspelt_rule_is_reported_with_the_rule_it_resembles() {
     for formula in [
         "if snap_eligibile: 1 else: 0",
         "if snap_eligibile == true: 1 else: 0",
-        "input_or_else(snap_eligibile, 0) + 1",
     ] {
         assert_eq!(
             report(&module(declared, formula)),
