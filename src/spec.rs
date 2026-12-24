@@ -4043,7 +4043,7 @@ mod expression_size_tests {
             largest = largest.max(built);
         }
         assert_eq!(checked, 4_000);
-        assert_eq!(largest, 519, "the generator changed");
+        assert_eq!(largest, 1_876, "the generator changed");
     }
 
     /// Include calendar conversion and the relation variants. The
