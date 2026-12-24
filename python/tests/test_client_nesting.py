@@ -1,0 +1,185 @@
+"""The client carries every program the engine accepts.
+
+A formula nests at most 128 levels (`MAX_FORMULA_DEPTH` in src/formula.rs), and
+its JSON about twice that, deeper than pydantic reads or writes. These tests
+compile and run such formulas through the client and through the engine binary
+itself. They skip without the binary, except in CI, which builds it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from axiom_rules_engine import (
+    AxiomRulesEngine,
+    CompiledProgram,
+    ExecutionRequest,
+    ExecutionResponse,
+    Program,
+)
+from axiom_rules_engine.client import _read_compiled, _request_json
+
+BINARY = Path(__file__).resolve().parents[2] / "target" / "debug" / "axiom-rules-engine"
+needs_binary = pytest.mark.skipif(
+    not BINARY.exists() and not os.environ.get("CI"),
+    reason="the engine binary is not built (cargo build)",
+)
+BOUND = 128
+MODULE = "us:policies/deep"
+PERIOD = {"period_kind": "tax_year", "start": "2026-01-01", "end": "2026-12-31"}
+FORMULAS = {
+    "sum": lambda levels: " + ".join(["wages"] * levels),
+    "max": lambda levels: "max(wages, " * (levels - 1) + "wages" + ")" * (levels - 1),
+}
+DATASET = {
+    "inputs": [
+        {
+            "name": f"{MODULE}#input.wages",
+            "entity": "Household",
+            "entity_id": "h",
+            "interval": {"start": "2026-01-01", "end": "2026-12-31"},
+            "value": {"kind": "integer", "value": 3},
+        }
+    ]
+}
+QUERIES = [{"entity_id": "h", "period": PERIOD, "outputs": [f"{MODULE}#total"]}]
+
+
+def _write_module(tmp_path: Path, formula: str) -> tuple[Path, Path]:
+    root = (tmp_path / "rulespec-us").resolve()
+    path = root / "us/policies/deep.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "format: rulespec/v1\n"
+        "rules:\n"
+        "  - name: total\n"
+        "    kind: derived\n"
+        "    entity: Household\n"
+        "    dtype: Integer\n"
+        "    period: Year\n"
+        "    versions:\n"
+        "      - effective_from: '2026-01-01'\n"
+        f"        formula: {formula}\n"
+    )
+    return root, path
+
+
+def _run_binary(args: list[str], request: dict) -> ExecutionResponse:
+    process = subprocess.run(
+        [str(BINARY), *args],
+        input=json.dumps(request),
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=60,
+    )
+    return ExecutionResponse.model_validate_json(process.stdout)
+
+
+@needs_binary
+@pytest.mark.parametrize("mode", ["explain", "fast"])
+@pytest.mark.parametrize("levels", [90, BOUND - 1, BOUND])
+@pytest.mark.parametrize(("shape", "value"), [("sum", None), ("max", 3)])
+def test_client_and_binary_agree_up_to_the_nesting_bound(
+    tmp_path: Path, shape: str, value: int | None, levels: int, mode: str
+) -> None:
+    root, path = _write_module(tmp_path, FORMULAS[shape](levels))
+    artifact = tmp_path / "artifact.json"
+    engine = AxiomRulesEngine(binary_path=BINARY)
+
+    compiled = engine.compile(program_path=path, rulespec_roots=(root,), output_path=artifact)
+    written = json.loads(artifact.read_text())
+    assert compiled == CompiledProgram.model_validate(written)
+
+    program = Program.model_validate(written["program"])
+    request = ExecutionRequest(
+        mode=mode, program=program, dataset=DATASET, queries=QUERIES
+    )
+    response = engine.execute(request)
+
+    (result,) = response.results
+    total = result.outputs[f"{MODULE}#total"].value.value
+    assert Decimal(total) == (3 * levels if value is None else value)
+    plain = {"mode": mode, "dataset": {"relations": [], **DATASET}, "queries": QUERIES}
+    assert response == _run_binary([], {**plain, "program": written["program"]})
+    assert response.results == _run_binary(
+        ["run-compiled", "--artifact", str(artifact)], plain
+    ).results
+
+
+@needs_binary
+def test_the_engine_refuses_a_program_past_its_bound() -> None:
+    # The client sends it, so the refusal is the engine's and names the rule.
+    with pytest.raises(RuntimeError, match="nests more than 131 levels deep"):
+        AxiomRulesEngine(binary_path=BINARY).execute(_deep_request(140))
+
+
+def _deep_request(levels: int, **leaf: object) -> ExecutionRequest:
+    wages = {"kind": "input", "name": "wages"}
+    expr = {**wages, **leaf}
+    for _ in range(levels - 1):
+        expr = {"kind": "add", "items": [expr, wages]}
+    rule = {
+        "name": "total",
+        "entity": "Household",
+        "dtype": "integer",
+        "semantics": "scalar",
+        "expr": expr,
+    }
+    return ExecutionRequest(
+        mode="explain",
+        program=Program(derived=[rule]),
+        dataset=DATASET,
+        queries=QUERIES,
+    )
+
+
+def test_a_deep_request_is_the_request_pydantic_describes() -> None:
+    deep, shallow = _deep_request(BOUND), _deep_request(3)
+
+    assert _request_json(shallow) == shallow.model_dump_json(exclude_none=True)
+    written = json.loads(_request_json(deep))
+    program = written.pop("program")
+    assert program["derived"] == deep.program.derived
+    # Everything beside the formula is written as a shallow request writes it.
+    expected = json.loads(_request_json(shallow))
+    expected.pop("program")
+    assert written == expected
+
+
+def test_a_deep_request_that_json_cannot_hold_is_refused() -> None:
+    with pytest.raises(ValueError):
+        _request_json(_deep_request(BOUND, value=float("nan")))
+    with pytest.raises(ValueError):
+        _request_json(_deep_request(BOUND, value=object()))
+    circular = _deep_request(3)
+    expr = circular.program.derived[0]["expr"]
+    expr["items"].append(expr)
+    with pytest.raises(ValueError):
+        _request_json(circular)
+
+
+def test_only_an_artifact_too_deep_for_pydantic_is_read_twice(monkeypatch) -> None:
+    def unexpected(text: str) -> None:
+        pytest.fail("the standard library read an artifact pydantic can read")
+
+    monkeypatch.setattr("axiom_rules_engine.client.json.loads", unexpected)
+    with pytest.raises(ValidationError, match="Field required"):
+        _read_compiled("{}")
+
+
+def test_reading_an_artifact_reports_what_is_wrong_with_it() -> None:
+    with pytest.raises(ValidationError, match="Invalid JSON"):
+        _read_compiled("{")
+    with pytest.raises(ValidationError, match="Field required"):
+        _read_compiled("{}")
+    # Too deep for pydantic's reader, and not an artifact either.
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        _read_compiled('{"x": ' + "[" * 300 + "]" * 300 + "}")

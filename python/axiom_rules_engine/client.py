@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
 from typing import Iterable, Literal
+
+from pydantic import BaseModel, ValidationError
+from pydantic_core import PydanticSerializationError, to_jsonable_python
 
 from .models import (
     CompiledExecutionRequest,
@@ -35,6 +39,39 @@ def engine_path(binary_path: str | Path) -> Path:
     return path
 
 
+def _request_json(request: BaseModel) -> str:
+    """Write a request, however deep its program nests.
+
+    Pydantic refuses to write JSON nested more than about 255 levels. A formula
+    at the engine's bound of 128 levels nests deeper than that, so the
+    standard library writes what pydantic doesn't. The engine checks the depth
+    itself, with a limit of its own.
+    """
+    try:
+        return request.model_dump_json(exclude_none=True)
+    except PydanticSerializationError:
+        return json.dumps(
+            request.model_dump(exclude_none=True),
+            default=to_jsonable_python,
+            allow_nan=False,
+        )
+
+
+def _read_compiled(text: str) -> CompiledProgram:
+    """Read an artifact, however deep its program nests. Pydantic's own JSON
+    reader stops at about 200 levels, and the standard library's doesn't."""
+    try:
+        return CompiledProgram.model_validate_json(text)
+    except ValidationError as error:
+        if error.errors()[0]["type"] != "json_invalid":
+            raise
+        try:
+            artifact = json.loads(text)
+        except json.JSONDecodeError:
+            raise error from None
+        return CompiledProgram.model_validate(artifact)
+
+
 class AxiomRulesEngine:
     def __init__(
         self,
@@ -58,7 +95,7 @@ class AxiomRulesEngine:
     def execute(self, request: ExecutionRequest) -> ExecutionResponse:
         process = subprocess.run(
             [str(self.binary_path)],
-            input=request.model_dump_json(exclude_none=True),
+            input=_request_json(request),
             text=True,
             capture_output=True,
             check=False,
@@ -97,7 +134,7 @@ class AxiomRulesEngine:
             argv.extend(["--accept-artifact-format", "2"])
         process = subprocess.run(
             argv,
-            input=request.model_dump_json(exclude_none=True),
+            input=_request_json(request),
             text=True,
             capture_output=True,
             check=False,
@@ -166,7 +203,7 @@ class AxiomRulesEngine:
         if process.returncode != 0:
             stderr = process.stderr.strip() or "Axiom Rules Engine compile failed"
             raise RuntimeError(stderr)
-        return CompiledProgram.model_validate_json(Path(output_path).read_text())
+        return _read_compiled(Path(output_path).read_text())
 
     def run(
         self,
