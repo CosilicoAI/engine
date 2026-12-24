@@ -1408,7 +1408,9 @@ impl<'a> Checker<'a> {
                 self.use_relation(relation);
                 self.judgment(body, context);
             }
-            JudgmentExpr::And(items) | JudgmentExpr::Or(items) => {
+            JudgmentExpr::And(items)
+            | JudgmentExpr::Or(items)
+            | JudgmentExpr::ExactlyOne(items) => {
                 for item in items {
                     self.judgment(item, context);
                 }
@@ -1896,7 +1898,7 @@ fn collect_judgment_role_reads_in<'p>(
             aggregated,
             bindings: bindings.to_vec(),
         }),
-        JudgmentExpr::And(items) | JudgmentExpr::Or(items) => {
+        JudgmentExpr::And(items) | JudgmentExpr::Or(items) | JudgmentExpr::ExactlyOne(items) => {
             for item in items {
                 collect_judgment_role_reads_in(item, aggregated, out, bindings);
             }
@@ -2068,7 +2070,7 @@ fn collect_judgment_derived(expr: &JudgmentExpr, out: &mut BTreeSet<String>) {
         | JudgmentExpr::RoleDerived { .. }
         | JudgmentExpr::RelationAtom { .. }
         | JudgmentExpr::SameEntity { .. } => {}
-        JudgmentExpr::And(items) | JudgmentExpr::Or(items) => {
+        JudgmentExpr::And(items) | JudgmentExpr::Or(items) | JudgmentExpr::ExactlyOne(items) => {
             for item in items {
                 collect_judgment_derived(item, out);
             }

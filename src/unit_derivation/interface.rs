@@ -332,7 +332,9 @@ impl<'a> PhaseTwoEngine<'a> {
             JudgmentExpr::Derived(name) | JudgmentExpr::RoleDerived { name, .. } => {
                 self.collect_derived_reduction_reasons(name, entity_id, period, visiting, reasons)
             }
-            JudgmentExpr::And(items) | JudgmentExpr::Or(items) => {
+            JudgmentExpr::And(items)
+            | JudgmentExpr::Or(items)
+            | JudgmentExpr::ExactlyOne(items) => {
                 for item in items {
                     self.collect_judgment_reduction_reasons(
                         item, entity_id, period, visiting, reasons,

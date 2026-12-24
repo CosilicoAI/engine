@@ -830,9 +830,9 @@ A `dtype: Judgment` formula composes:
   names, which lower to membership tests;
 - `exactly_one(a, b, ...)` — two or more judgment-position arguments; holds
   when exactly one holds. Serialises as a first-class `exactly_one` node
-  (one n-input gate in artifacts and graphs); evaluation lowers it to the
-  or-of-and-of-nots expansion, keeping outcomes, short-circuit reads, and
-  missing-input faults identical to the hand-written form — see the
+  (one n-input gate in artifacts and graphs) and evaluates with the outcomes,
+  reads and missing-input faults of the hand-written or-of-ands, with one
+  exception in dense batches — see the
   mutual-exclusivity section of [rulespec.md](rulespec.md).
 
 Scalar constructs (`if`, `match`, arithmetic, the function table above) are
@@ -982,9 +982,7 @@ another 16 bytes.
 Before lowering a formula, the engine counts a copy of the `match` subject
 for each comparison. Without a wildcard the fallback also holds the
 subject and all the patterns. A wildcard-only match counts the subject
-that lowering checks and discards. The count for `exactly_one` with n
-operands includes n copies of each operand, even though conversion to the
-runtime program makes those copies later.
+that lowering checks and discards.
 
 Before replacing any relation name, lowering measures each rule, dated
 version and derived relation predicate using the ids its reads resolve to.
@@ -1012,8 +1010,8 @@ pin replaces them. Every refusal leaves the program unchanged.
 
 A size error names the rule or relation and gives the expanded size and limit.
 A dated version's error names its owning rule. For example, `exactly_one`
-on 159 Boolean inputs gives
-``the formula of `name` expands to 101,125 nodes; the limit is 99,995; split it into named rules``.
+on 33,332 Boolean inputs gives
+``the formula of `name` expands to 99,997 nodes; the limit is 99,995; split it into named rules``.
 The byte error gives the number of payload bytes and the limit of 6,400,000.
 When the counter reaches its largest value, the error says `at least`.
 
