@@ -3004,6 +3004,15 @@ fn promote_ints_to_decimal(expr: &mut ScalarExprSpec) {
             promote_ints_to_decimal(then_expr);
             promote_ints_to_decimal(else_expr);
         }
+        // As the `if` chain it stands for: its values, not what it compares.
+        ScalarExprSpec::Match { arms, default, .. } => {
+            for arm in arms {
+                promote_ints_to_decimal(&mut arm.value);
+            }
+            if let Some(default) = default {
+                promote_ints_to_decimal(default);
+            }
+        }
         // A Sum / Max / SumTopN reduction is Decimal-typed, so promote integer
         // literals in its inner value to keep it Decimal. `n` (SumTopN count) is
         // an integer count and is deliberately left alone. Count reduces to an

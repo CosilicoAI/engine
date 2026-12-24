@@ -1042,8 +1042,8 @@ impl Collector<'_> {
             }
             ScalarExpr::Match { subject, arms } => {
                 // Each arm compares the subject with its pattern, and demands
-                // of it what a comparison does. Only a subject that is a read
-                // answers a demand, so one that holds more is walked once.
+                // of it what a comparison does. Only a read passes a demand on,
+                // so walk any other subject, and any `where` clause, once.
                 let (mut demands, mut arm) = (Vec::new(), arms.as_ref());
                 while let ScalarExpr::If {
                     condition,
@@ -1072,7 +1072,20 @@ impl Collector<'_> {
                             related_slot,
                             value,
                             ..
+                        }
+                        | ScalarExpr::ExtremeRelated {
+                            relation,
+                            current_slot,
+                            related_slot,
+                            value,
+                            ..
                         } if index > 0 => {
+                            let demand = match (subject.as_ref(), demand) {
+                                (ScalarExpr::ExtremeRelated { .. }, Demand::Integer) => {
+                                    Demand::Number
+                                }
+                                _ => demand,
+                            };
                             let selection = (relation.as_str(), *current_slot, *related_slot);
                             self.related_value(selection, value, None, demand);
                         }

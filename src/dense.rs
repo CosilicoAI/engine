@@ -3517,7 +3517,7 @@ impl<'a> DenseCompiler<'a> {
                 // The value is evaluated per observation and cannot itself
                 // consume the period axis. The top-N count is different: it can
                 // use a lifetime reduction to choose how many observations to keep.
-                if let Some(inner) = nested_over_periods_kind(&value) {
+                if let Some(inner) = nested_over_periods_kind(&value, &self.inline_scalars) {
                     return Err(DenseCompileError::NestedOverPeriods {
                         outer: kind.as_call_name(),
                         inner: inner.as_call_name(),
@@ -7813,7 +7813,12 @@ fn dense_value_label(column: &DenseColumn, row: usize) -> String {
 /// the compiled tree structurally; a reduction reached only through a `Derived`
 /// reference is not flagged here (it still errors safely at run time), because
 /// that transitive check needs the whole compiled program, not one expression.
-fn nested_over_periods_kind(expr: &CompiledScalarExpr) -> Option<OverPeriodsKind> {
+fn nested_over_periods_kind(
+    expr: &CompiledScalarExpr,
+    inlined: &[InlineBody<CompiledScalarExpr>],
+) -> Option<OverPeriodsKind> {
+    let nested = |expr: &CompiledScalarExpr| nested_over_periods_kind(expr, inlined);
+
     match expr {
         CompiledScalarExpr::OverPeriods { kind, .. } => Some(*kind),
         CompiledScalarExpr::Literal(_)
@@ -7829,39 +7834,36 @@ fn nested_over_periods_kind(expr: &CompiledScalarExpr) -> Option<OverPeriodsKind
         | CompiledScalarExpr::ExtremeRelated { .. }
         | CompiledScalarExpr::SingleRelated { .. } => None,
         CompiledScalarExpr::ParameterLookup { index, .. }
-        | CompiledScalarExpr::IntervalTable { input: index, .. } => nested_over_periods_kind(index),
+        | CompiledScalarExpr::IntervalTable { input: index, .. } => nested(index),
         CompiledScalarExpr::Add(items)
         | CompiledScalarExpr::Max(items)
-        | CompiledScalarExpr::Min(items) => items.iter().find_map(nested_over_periods_kind),
+        | CompiledScalarExpr::Min(items) => items.iter().find_map(nested),
         CompiledScalarExpr::Sub(left, right)
         | CompiledScalarExpr::Mul(left, right)
-        | CompiledScalarExpr::Div(left, right) => {
-            nested_over_periods_kind(left).or_else(|| nested_over_periods_kind(right))
-        }
+        | CompiledScalarExpr::Div(left, right) => nested(left).or_else(|| nested(right)),
         CompiledScalarExpr::Ceil(value)
         | CompiledScalarExpr::Floor(value)
         | CompiledScalarExpr::CalendarYearsToMonths { years: value }
         | CompiledScalarExpr::Commenced { value, .. }
-        | CompiledScalarExpr::Round { value, .. } => nested_over_periods_kind(value),
-        CompiledScalarExpr::DateAddDays { date, days } => {
-            nested_over_periods_kind(date).or_else(|| nested_over_periods_kind(days))
-        }
+        | CompiledScalarExpr::Round { value, .. } => nested(value),
+        CompiledScalarExpr::DateAddDays { date, days } => nested(date).or_else(|| nested(days)),
         CompiledScalarExpr::DateAddMonths { date, months } => {
-            nested_over_periods_kind(date).or_else(|| nested_over_periods_kind(months))
+            nested(date).or_else(|| nested(months))
         }
-        CompiledScalarExpr::DateAddYears { date, years } => {
-            nested_over_periods_kind(date).or_else(|| nested_over_periods_kind(years))
-        }
-        CompiledScalarExpr::DaysBetween { from, to } => {
-            nested_over_periods_kind(from).or_else(|| nested_over_periods_kind(to))
-        }
+        CompiledScalarExpr::DateAddYears { date, years } => nested(date).or_else(|| nested(years)),
+        CompiledScalarExpr::DaysBetween { from, to } => nested(from).or_else(|| nested(to)),
         CompiledScalarExpr::If {
             then_expr,
             else_expr,
             ..
-        } => nested_over_periods_kind(then_expr).or_else(|| match else_expr.as_ref() {
-            Else::Expr(else_expr) => nested_over_periods_kind(else_expr),
-            Else::NoMatch { subject, .. } => nested_over_periods_kind(subject),
+        } => nested(then_expr).or_else(|| match else_expr.as_ref() {
+            Else::Expr(else_expr) => nested(else_expr),
+            // A `match` holds its subject in a body of its own.
+            Else::NoMatch {
+                subject: CompiledScalarExpr::Inline(index),
+                ..
+            } => nested(&inlined[*index].body),
+            Else::NoMatch { subject, .. } => nested(subject),
         }),
     }
 }

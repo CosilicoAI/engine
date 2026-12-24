@@ -1630,7 +1630,8 @@ fn an_expression_as_deep_as_the_json_reader_admits_is_refused() {
                 if json_depth(&request) <= MAX_JSON_DEPTH {
                     break program;
                 }
-                depth -= 1 + (json_depth(&request) - MAX_JSON_DEPTH) / 2;
+                // A `match` arm takes three levels of JSON, and no kind more.
+                depth -= 1 + (json_depth(&request) - MAX_JSON_DEPTH) / 3;
             };
             assert!(
                 depth > 2 * MAX_EXPRESSION_DEPTH / 2,

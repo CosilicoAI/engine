@@ -300,3 +300,73 @@ fn a_shared_subject_gives_what_its_copies_give() {
         "{matches} {answered:?} {failed:?}"
     );
 }
+
+/// What the generated programs above can't reach: they start after lowering,
+/// and draw no related `max`.
+#[test]
+fn lowering_and_the_interface_treat_the_node_as_the_chain() {
+    let module = |dtype: &str, formula: &str| {
+        let text = format!(
+            "format: rulespec/v1\nrules:\n  - name: member\n    kind: data_relation\n    data_relation:\n      arity: 2\n      arguments: [Person, Household]\n  - name: out\n    kind: derived\n    entity: Household\n    dtype: {dtype}\n    versions:\n      - effective_from: 2026-01-01\n        formula: \"{formula}\"\n"
+        );
+        CompiledProgramArtifact::from_rulespec_str(&text)
+            .unwrap_or_else(|error| panic!("{formula}: {error}"))
+    };
+    // An integer a Decimal rule returns is a decimal, as in an `if`.
+    let artifact = module("Decimal", "match a + 0: 1 => 10 2 => b _ => 0");
+    let expr =
+        serde_json::to_value(&artifact.program.derived[0]).unwrap()["versions"][0]["expr"].take();
+    assert_eq!(expr["kind"], "match", "{expr}");
+    assert_eq!(
+        expr["arms"][0]["value"],
+        json!({"kind": "literal", "value": {"kind": "decimal", "value": "10"}})
+    );
+    assert_eq!(expr["arms"][0]["pattern"], number(1));
+    assert_eq!(
+        expr["default"],
+        json!({"kind": "literal", "value": {"kind": "decimal", "value": "0"}})
+    );
+
+    // Patterns of two types leave a read's type open.
+    for subject in ["single_related", "extreme_related"] {
+        let mut subject = json!({"kind": subject, "relation": "member", "current_slot": 1, "related_slot": 0,
+            "value": {"kind": "input", "name": "a"}});
+        if subject["kind"] == "extreme_related" {
+            subject["extreme"] = json!("max");
+        }
+        let text = json!({"kind": "literal", "value": {"kind": "text", "value": "x"}});
+        let node = program(
+            json!({"kind": "match", "subject": subject, "default": number(0),
+            "arms": [{"pattern": number(1), "value": number(1)}, {"pattern": text, "value": number(2)}]}),
+        );
+        let interface = |program: Value| {
+            let artifact =
+                CompiledProgramArtifact::compile(serde_json::from_value(program).unwrap()).unwrap();
+            serde_json::to_value(&artifact).unwrap()["program"]["interface"].take()
+        };
+        assert_eq!(interface(chain(&node)), interface(node));
+    }
+
+    // A reduction inside a reduction is refused through a subject too.
+    let artifact = module(
+        "Decimal",
+        "sum_over_periods(match sum_over_periods(a) + 0: 1 => 1 2 => 2)",
+    );
+    let error = DenseCompiledProgram::from_artifact(&artifact, Some("Household")).unwrap_err();
+    assert!(error.to_string().contains("cannot be nested"), "{error}");
+}
+
+/// The size check reads each part once: matches nested in patterns take one
+/// step each, not two each.
+#[test]
+fn matches_nested_in_patterns_are_measured_in_one_pass() {
+    let mut expr = number(0);
+    for _ in 0..60 {
+        expr = json!({"kind": "match", "subject": number(0), "arms": [{"pattern": expr, "value": number(0)}]});
+    }
+    let spec = serde_json::from_value(program(expr)).unwrap();
+    let error = CompiledProgramArtifact::compile(spec)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("the limit is 100,000"), "{error}");
+}

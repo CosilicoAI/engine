@@ -405,13 +405,14 @@ fn match_text() {
 }
 
 /// Each level has ten concrete arms and a wildcard, and once multiplied its
-/// subject by ten. It now adds 52 nodes, and one evaluation.
+/// subject by ten. It now adds 52 nodes, and one evaluation. The depth limit
+/// admits eleven.
 fn formula_match_subjects_nested() {
     let arms = (1..=10)
         .map(|arm| format!(" {arm} => {arm}"))
         .collect::<String>();
     let mut formula = "x".to_string();
-    for _ in 0..60 {
+    for _ in 0..11 {
         formula = format!("(match {formula}:{arms} _ => 0)");
     }
     let artifact = CompiledProgramArtifact::from_rulespec_str(&rulespec("Integer", &formula))

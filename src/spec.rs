@@ -2361,15 +2361,20 @@ impl ScalarExprSpec {
                     arms,
                     default,
                 } => {
-                    match_parts(subject, arms, default)
-                        .map(|expr| expr.measure(names))
-                        .sum::<Size>()
-                        + match_nodes(arms.len(), default.is_none())
-                        + arms
-                            .iter()
-                            .filter(|_| default.is_none())
-                            .map(|arm| arm.pattern.measure(names))
-                            .sum()
+                    let mut size =
+                        subject.measure(names) + match_nodes(arms.len(), default.is_none());
+                    for arm in arms {
+                        // Measured once: a pattern can hold a `match` too.
+                        let pattern = arm.pattern.measure(names);
+                        size = size + pattern + arm.value.measure(names);
+                        if default.is_none() {
+                            size = size + pattern;
+                        }
+                    }
+                    match default {
+                        Some(default) => size + default.measure(names),
+                        None => size,
+                    }
                 }
                 Self::NoMatch { subject, patterns } => {
                     subject.measure(names) + sum(patterns, names)
