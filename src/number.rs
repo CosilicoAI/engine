@@ -100,7 +100,7 @@ fn without_exponent(text: &str) -> Option<String> {
     let point = i64::try_from(whole.len())
         .ok()?
         .saturating_sub(leading)
-        .saturating_add(if down { -power } else { power });
+        .saturating_add(if down { power.saturating_neg() } else { power });
     // The largest `Decimal` has 29 digits before its point. Past 40 zeros
     // after the point, every number rounds to zero, or is refused as inexact.
     if point > 29 {
@@ -108,7 +108,10 @@ fn without_exponent(text: &str) -> Option<String> {
     }
     let zeros = |count: i64| "0".repeat(usize::try_from(count).unwrap_or(0));
     if point <= 0 {
-        return Some(format!("{sign}0.{}{digits}", zeros((-point).min(40))));
+        return Some(format!(
+            "{sign}0.{}{digits}",
+            zeros(point.saturating_neg().min(40))
+        ));
     }
     let point = usize::try_from(point).ok()?;
     Some(if point < digits.len() {
@@ -1407,6 +1410,8 @@ mod tests {
             ),
             ("0.0e99999999999999999999", "0"),
             ("1e-99999999999999999999", "0"),
+            // The point's place is past the smallest `i64` here.
+            ("0.0001e-99999999999999999999", "0"),
             // Rounds in the 28th decimal place, as the plain digits do.
             ("1.23456789e-24", "0.0000000000000000000000012346"),
         ] {
