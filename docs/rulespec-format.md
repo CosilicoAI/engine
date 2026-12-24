@@ -78,11 +78,17 @@ records such as `proof` inside rule `metadata`. The keys that only an interval
 table takes (`input`, `boundary_dtype`, `rows`, `columns` and `allow_gaps`) are
 unknown on a rule of any other kind.
 
-A rule may fail to lower because it lacks something it must declare: its `kind`,
-a formula version, a start date, `indexed_by`, its relation block, or a field of
-that block. That error also lists the rule's unknown keys, since a misspelled or
-misplaced key is often the cause. Other errors about a rule, such as an
-unsupported kind or a formula that does not parse, do not list them.
+When lowering fails, a missing declaration error that carries unknown keys
+lists them for that rule in that module. Other lowering failures print the
+keys to standard error and keep their original Rust error variant. A failure
+while lowering a single rule reports that rule's keys. A failure involving
+the merged program, such as a `sets` mismatch, can report keys from several
+modules. Strict validation includes the keys in its diagnostic report.
+If a table version lacks values, the error also names unknown keys in that
+version.
+
+Rust callers using struct literals should account for `RuleDefinition.metadata`
+and the public, doc-hidden `RulesDocument.key_diagnostics` field.
 
 The `compile` and `compile-composed` commands print the warning when the compile
 succeeds. A module that lowers and then fails to compile gives only the compile

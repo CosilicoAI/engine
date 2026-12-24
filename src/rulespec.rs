@@ -2336,7 +2336,7 @@ pub fn load_composed_rulespec_file_with_options(
     let mut document = document.without_imports();
     document.module_imports.push((None, import_targets));
     combined = merge_rules_documents(combined, document);
-    let mut outcome = combined.to_program_spec_with_options(options)?;
+    let mut outcome = combined.lower_at(options, &path.display().to_string())?;
     let mut modules = vec![(None, text_sha256(&source))];
     modules.extend(
         context
@@ -3624,55 +3624,74 @@ impl RulesDocument {
         &self,
         options: RuleSpecLoweringOptions,
     ) -> Result<RuleSpecLoweringOutcome, RuleSpecError> {
-        self.lower(options)
-            .map_err(|error| self.with_unknown_keys(error))
+        self.lower_at(options, "<memory>")
     }
 
-    /// List the unknown keys of a rule that lowering refused because it lacks
-    /// something it must declare: a key that is misspelled, or written outside
-    /// its block, is often what the rule lacks. Every other error comes back
-    /// unchanged, so a caller can still match its variant.
-    fn with_unknown_keys(&self, error: RuleSpecError) -> RuleSpecError {
-        let name = match &error {
-            RuleSpecError::MissingRuleKind { name }
-            | RuleSpecError::MissingFormula { name }
-            | RuleSpecError::MissingEffectiveFrom { name }
-            | RuleSpecError::MissingIndexedBy { name }
-            | RuleSpecError::MissingDataRelationArity { name }
-            | RuleSpecError::MissingDerivedRelation { name }
-            | RuleSpecError::MissingDerivedRelationArity { name }
-            | RuleSpecError::MissingDerivedRelationSource { name }
-            | RuleSpecError::RelationPathRequiresBinaryDeclaration { name }
-            | RuleSpecError::InvalidDerivedRelationFormulaVersions { name }
-            | RuleSpecError::MissingSourceRelation { name }
-            | RuleSpecError::MissingSourceRelationType { name }
-            | RuleSpecError::MissingSourceRelationTarget { name }
-            | RuleSpecError::MissingSourceRelationDelegation { name, .. }
-            | RuleSpecError::MissingAmendmentOperation { name }
-            | RuleSpecError::MissingAmendmentEffective { name } => name,
-            _ => return error,
-        };
-        let diagnostics: Vec<_> = self
-            .key_diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.rule == *name)
-            .cloned()
-            .collect();
-        if diagnostics.is_empty() {
-            return error;
-        }
-        RuleSpecError::WithUnknownKeys {
-            error: Box::new(error),
-            keys: RuleSpecDiagnosticReport { diagnostics },
-        }
-    }
-
-    fn lower(
+    fn lower_at(
         &self,
         options: RuleSpecLoweringOptions,
+        root_path: &str,
+    ) -> Result<RuleSpecLoweringOutcome, RuleSpecError> {
+        let mut current = None;
+        self.lower(options, &mut current).map_err(|error| {
+            if self.key_diagnostics.is_empty()
+                || matches!(error, RuleSpecError::StrictDiagnostics(_))
+            {
+                return error;
+            }
+            // Module-wide failures (including generated formulas and sets)
+            // can involve several declarations, even across imports.
+            let Some(rule) = current else {
+                emit_rule_spec_diagnostics(&self.key_diagnostics);
+                return error;
+            };
+            let path = rule.origin_target.as_deref().unwrap_or(root_path);
+            let diagnostics: Vec<_> = self
+                .key_diagnostics
+                .iter()
+                .filter(|d| d.path == path && d.rule == rule.name)
+                .cloned()
+                .collect();
+            // Preserve the existing public variants and source chains. Only
+            // missing declarations already returned WithUnknownKeys.
+            if !diagnostics.is_empty()
+                && matches!(
+                    error,
+                    RuleSpecError::MissingRuleKind { .. }
+                        | RuleSpecError::MissingFormula { .. }
+                        | RuleSpecError::MissingEffectiveFrom { .. }
+                        | RuleSpecError::MissingIndexedBy { .. }
+                        | RuleSpecError::MissingDataRelationArity { .. }
+                        | RuleSpecError::MissingDerivedRelation { .. }
+                        | RuleSpecError::MissingDerivedRelationArity { .. }
+                        | RuleSpecError::MissingDerivedRelationSource { .. }
+                        | RuleSpecError::RelationPathRequiresBinaryDeclaration { .. }
+                        | RuleSpecError::InvalidDerivedRelationFormulaVersions { .. }
+                        | RuleSpecError::MissingSourceRelation { .. }
+                        | RuleSpecError::MissingSourceRelationType { .. }
+                        | RuleSpecError::MissingSourceRelationTarget { .. }
+                        | RuleSpecError::MissingSourceRelationDelegation { .. }
+                        | RuleSpecError::MissingAmendmentOperation { .. }
+                        | RuleSpecError::MissingAmendmentEffective { .. }
+                )
+            {
+                return RuleSpecError::WithUnknownKeys {
+                    error: Box::new(error),
+                    keys: RuleSpecDiagnosticReport { diagnostics },
+                };
+            }
+            emit_rule_spec_diagnostics(&diagnostics);
+            error
+        })
+    }
+
+    fn lower<'a>(
+        &'a self,
+        options: RuleSpecLoweringOptions,
+        current: &mut Option<&'a RuleDefinition>,
     ) -> Result<RuleSpecLoweringOutcome, RuleSpecError> {
         self.check_names()?;
-        let mut diagnostics = self.compatibility_diagnostics()?;
+        let mut diagnostics = self.compatibility_diagnostics(current)?;
         if !self.relations.is_empty() {
             return Err(RuleSpecError::TopLevelRelationsUnsupported);
         }
@@ -3714,6 +3733,7 @@ impl RulesDocument {
             .collect::<HashSet<String>>();
         let predicate_parameter_names = self.predicate_parameter_names(&parameter_classes);
         for (rule, class) in self.rules.iter().zip(&parameter_classes) {
+            *current = Some(rule);
             let kind = match rule.declared_kind() {
                 Ok(kind) => kind,
                 Err(RuleSpecError::MissingRuleKind { .. }) if rule.arity.is_some() => {
@@ -3784,6 +3804,8 @@ impl RulesDocument {
                 }
             }
         }
+
+        *current = None;
 
         let mut program = if formula_source.trim().is_empty() {
             ProgramSpec::default()
@@ -3885,9 +3907,13 @@ impl RulesDocument {
         })
     }
 
-    fn compatibility_diagnostics(&self) -> Result<Vec<RuleSpecDiagnostic>, RuleSpecError> {
+    fn compatibility_diagnostics<'a>(
+        &'a self,
+        current: &mut Option<&'a RuleDefinition>,
+    ) -> Result<Vec<RuleSpecDiagnostic>, RuleSpecError> {
         let mut diagnostics = self.key_diagnostics.clone();
         for rule in &self.rules {
+            *current = Some(rule);
             let mut occurrences = 0;
             let versions = rule.effective_versions();
             for version in &versions {
@@ -3925,6 +3951,7 @@ impl RulesDocument {
                 });
             }
         }
+        *current = None;
         Ok(diagnostics)
     }
 
