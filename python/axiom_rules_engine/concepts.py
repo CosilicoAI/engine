@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -173,6 +173,35 @@ class _FormulaScope:
     terms: set[str]
 
 
+@dataclass
+class _DeclaredNames:
+    """The names rules declare, by how a formula reads them
+    (`parameter_classes` in src/rulespec.rs)."""
+
+    parameters: set[str] = field(default_factory=set)
+    derived: set[str] = field(default_factory=set)
+    relations: set[str] = field(default_factory=set)
+    tables: set[str] = field(default_factory=set)
+
+    def add(self, other: _DeclaredNames) -> None:
+        self.parameters |= other.parameters
+        self.derived |= other.derived
+        self.relations |= other.relations
+        self.tables |= other.tables
+
+
+@dataclass(frozen=True)
+class _Module:
+    """What discovery keeps of a RuleSpec file. ``concepts`` starts with the
+    module's own record and leaves out its inputs, which depend on what the
+    module imports."""
+
+    concepts: list[ConceptRecord]
+    imports: tuple[str, ...]
+    formulas: list[tuple[dict[str, Any], list[_ParsedFormula]]]
+    names: _DeclaredNames
+
+
 @dataclass(frozen=True)
 class ConceptRecord:
     """One public concept ID discovered from a RuleSpec repo."""
@@ -225,11 +254,14 @@ def discover_concepts(
     roots: Iterable[str | Path],
 ) -> list[ConceptRecord]:
     """Discover concepts under explicit canonical country checkouts."""
-    concepts: dict[str, ConceptRecord] = {}
+    modules: dict[str, _Module] = {}
     for root_path, country in _canonical_country_roots(roots):
         for path in _discover_rulespec_files(root_path, country):
-            for concept in _concepts_from_rulespec_file(root_path, path):
-                concepts.setdefault(concept.concept_id, concept)
+            modules[_base_concept_id(root_path, path)] = _read_module(root_path, path)
+    concepts: dict[str, ConceptRecord] = {}
+    for base_id, module in modules.items():
+        for concept in [*module.concepts, *_input_concepts(base_id, modules)]:
+            concepts.setdefault(concept.concept_id, concept)
     return sorted(concepts.values(), key=lambda concept: concept.concept_id)
 
 
@@ -427,10 +459,13 @@ def _require_exact_component_spelling(path: Path) -> None:
 
 
 def _discover_rulespec_files(root: Path, country: str) -> list[Path]:
-    for content_root in FILESYSTEM_ROOTS:
+    # `validate_country_root` in src/rulespec.rs allows a root-level `programs/`,
+    # which holds the program specs `axiom-compose` reads, and no other content.
+    for content_root in ATOMIC_ROOTS:
         root_level = root / content_root
         if root_level.exists() or root_level.is_symlink():
             raise ValueError(f"root-level content is forbidden: {root_level}")
+    _validate_root_programs(root / "programs")
 
     files: list[Path] = []
     jurisdiction_count = 0
@@ -503,11 +538,26 @@ def _discover_rulespec_files(root: Path, country: str) -> list[Path]:
     return sorted(files)
 
 
+def _validate_root_programs(programs: Path) -> None:
+    """Check a root-level `programs/` as the engine does: a real directory with
+    only real directories and regular files in it. Discovery reads none of it.
+    The caller refuses a symlink at the root."""
+    if not programs.exists():
+        return
+    if not programs.is_dir():
+        raise ValueError(f"program root must be a directory: {programs}")
+    for path in programs.rglob("*"):
+        if path.is_symlink():
+            raise ValueError(f"symlink is forbidden: {path}")
+        if not path.is_dir() and not path.is_file():
+            raise ValueError(f"special path is forbidden: {path}")
+
+
 def _is_rulespec_file(path: Path) -> bool:
     return path.is_file() and not path.name.endswith(".test.yaml")
 
 
-def _concepts_from_rulespec_file(root: Path, path: Path) -> list[ConceptRecord]:
+def _read_module(root: Path, path: Path) -> _Module:
     document = _load_yaml_mapping(path)
     base_id = _base_concept_id(root, path)
     _validate_atomic_document(document, base_id, path)
@@ -533,20 +583,55 @@ def _concepts_from_rulespec_file(root: Path, path: Path) -> list[ConceptRecord]:
                 continue
             concepts.append(_rule_concept(base_id, source_file, module_concept.citation, rule))
 
-    for input_name in sorted(_infer_input_names(rules)):
-        concepts.append(
-            ConceptRecord(
-                concept_id=f"{base_id}#input.{input_name}",
-                label=_humanize(input_name),
-                kind="input",
-                status="inferred",
-                source_file=source_file,
-                citation=module_concept.citation,
-                aliases=(input_name,),
-            )
-        )
+    formulas = _parse_rules(rules)
+    return _Module(
+        concepts=concepts,
+        # An import may name one rule, but the engine loads the whole module.
+        imports=tuple(
+            target.partition("#")[0] for target in document.get("imports") or ()
+        ),
+        formulas=formulas,
+        names=_declared_names(formulas),
+    )
 
-    return concepts
+
+def _input_concepts(base_id: str, modules: dict[str, _Module]) -> list[ConceptRecord]:
+    module = modules[base_id]
+    module_concept = module.concepts[0]
+    names = _names_in_scope(base_id, modules)
+    return [
+        ConceptRecord(
+            concept_id=f"{base_id}#input.{input_name}",
+            label=_humanize(input_name),
+            kind="input",
+            status="inferred",
+            source_file=module_concept.source_file,
+            citation=module_concept.citation,
+            aliases=(input_name,),
+        )
+        for input_name in sorted(_formula_input_names(module.formulas, names))
+    ]
+
+
+def _names_in_scope(base_id: str, modules: dict[str, _Module]) -> _DeclaredNames:
+    """The names a module and everything it imports declare. The engine merges
+    a module's imports, and theirs, before it lowers any formula
+    (`load_rulespec_document_from_source` in src/rulespec.rs).
+
+    An import that no root holds adds no name, so what a formula reads from it
+    still counts as an input. The engine refuses such a module.
+    """
+    names = _DeclaredNames()
+    seen: set[str] = set()
+    pending = [base_id]
+    while pending:
+        target = pending.pop()
+        if target in seen or target not in modules:
+            continue
+        seen.add(target)
+        names.add(modules[target].names)
+        pending.extend(modules[target].imports)
+    return names
 
 
 def _rule_concept(
@@ -584,42 +669,59 @@ def _rule_concept(
     )
 
 
-def _infer_input_names(rules: Any) -> set[str]:
-    """The inputs a module's formulas read, by the names the lowering gives
-    them (`lower_module` and `lower_judgment_formula` in src/formula.rs).
-
-    This module's own rules are all it knows, so a name only an imported module
-    declares counts as an input. A formula the parser refuses has no reads to
-    follow, so every undeclared name it does not call counts.
-    """
+def _parse_rules(rules: Any) -> list[tuple[dict[str, Any], list[_ParsedFormula]]]:
+    """Each rule of a module, with its formulas parsed."""
     if not isinstance(rules, list):
-        return set()
-    formulas = [
+        return []
+    return [
         (rule, [_parse_formula(formula) for formula in _version_formulas(rule)])
         for rule in rules
         if isinstance(rule, dict)
     ]
-    # The classes `parameter_classes` in src/rulespec.rs gives names. A source
-    # relation is a record no formula reads by name, so its name reads an input.
-    parameters: set[str] = set()
-    derived: set[str] = set()
-    relations: set[str] = set()
-    tables: set[str] = set()
+
+
+def _declared_names(
+    formulas: list[tuple[dict[str, Any], list[_ParsedFormula]]],
+) -> _DeclaredNames:
+    """The classes `parameter_classes` in src/rulespec.rs gives names. A source
+    relation is a record no formula reads by name, so its name reads an input."""
+    names = _DeclaredNames()
     for rule, parsed in formulas:
         match rule.get("kind"):
             case "interval_table":
-                tables.add(rule.get("name"))
+                names.tables.add(rule.get("name"))
             case "data_relation" | "derived_relation":
-                relations.add(rule.get("name"))
+                names.relations.add(rule.get("name"))
             case "parameter" | "derived":
                 if _is_parameter_table(rule) or (
                     not rule.get("entity")
                     and all(isinstance(formula.expr, _Lit) for formula in parsed)
                 ):
-                    parameters.add(rule.get("name"))
+                    names.parameters.add(rule.get("name"))
                 else:
-                    derived.add(rule.get("name"))
-    declared = parameters | derived | relations | tables
+                    names.derived.add(rule.get("name"))
+    return names
+
+
+def _infer_input_names(rules: Any) -> set[str]:
+    """The inputs of a module that imports nothing."""
+    formulas = _parse_rules(rules)
+    return _formula_input_names(formulas, _declared_names(formulas))
+
+
+def _formula_input_names(
+    formulas: list[tuple[dict[str, Any], list[_ParsedFormula]]],
+    names: _DeclaredNames,
+) -> set[str]:
+    """The inputs a module's formulas read, by the names the lowering gives
+    them (`lower_module` and `lower_judgment_formula` in src/formula.rs).
+
+    ``names`` are the ones the module and its imports declare. A formula the
+    parser refuses has no reads to follow, so every undeclared name it does not
+    call counts.
+    """
+    parameters, derived, relations = names.parameters, names.derived, names.relations
+    declared = parameters | derived | relations | names.tables
 
     # Formulas lower only from these rules: a table lowers to its values, and
     # only a derived relation has a predicate.

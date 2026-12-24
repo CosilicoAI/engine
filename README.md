@@ -269,7 +269,8 @@ axiom concepts list --namespace us:statutes/26 --root /path/to/rulespec-us --jso
 
 The concept index is static and repo-backed. It includes module IDs, rule output
 IDs, data-relation IDs, source-relation IDs, and inferred `#input.*` leaves from
-RuleSpec formulas. This lets the Axiom app, validators, and encoding tools
+RuleSpec formulas. A name that a module's imports declare is not one of its
+inputs. A root-level `programs/` folder is allowed and not indexed. This lets the Axiom app, validators, and encoding tools
 validate source-to-legal-concept alignment without importing the runtime.
 
 ## JSON schemas
