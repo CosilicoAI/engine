@@ -12,6 +12,7 @@ import enum
 import json
 import os
 import subprocess
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -25,7 +26,8 @@ from axiom_rules_engine import (
     ExecutionResponse,
     Program,
 )
-from axiom_rules_engine.client import _read_compiled, _request_json
+from axiom_rules_engine.client import _plain_size, _read_compiled, _request_json
+from axiom_rules_engine.models import IntervalRow, ScalarValue
 
 BINARY = Path(__file__).resolve().parents[2] / "target" / "debug" / "axiom-rules-engine"
 needs_binary = pytest.mark.skipif(
@@ -204,16 +206,74 @@ class _Label(str, enum.Enum):
     BONUS = ("wages", "bonus")
 
 
+# A class can claim to be from any module.
+_Imposter = type(
+    "_Imposter", (_Cents,), {"__module__": "axiom_rules_engine.models"}
+)
+
+
 class _OtherRequest(ExecutionRequest):
     pass
 
 
 @pytest.mark.parametrize(
-    "value", [_Cents(value=12_345), _Label.BONUS, {None: 1}, {_Label.BONUS: 1}]
+    "value", [_Cents(value=12_345), _Imposter(value=12_345), _Label.BONUS, {None: 1}, {_Label.BONUS: 1}]
 )
 def test_a_value_the_two_writers_differ_on_is_refused(value: object) -> None:
     with pytest.raises(ValueError, match="only plain JSON values"):
         _request_json(_deep_request(BOUND, note=[value]))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        ("a", "b"),
+        {1: "a", 2: "b"},
+        True,
+        0.25,
+        1e300,
+        None,
+        date(2026, 1, 2),
+        ScalarValue(kind="integer", value=123),
+        # Its serializer writes an open bound that `exclude_none` would drop.
+        IntervalRow(key=1, lower=None, upper="2", values={}),
+    ],
+)
+def test_a_deep_request_writes_a_value_as_a_shallow_one_does(value: object) -> None:
+    def leaf(levels: int) -> object:
+        written = json.loads(_request_json(_deep_request(levels, note=value)))
+        expr = written["program"]["derived"][0]["expr"]
+        while "items" in expr:
+            expr = expr["items"][0]
+        return expr
+
+    assert leaf(BOUND) == leaf(3)
+
+
+@needs_binary
+@pytest.mark.parametrize("position", [0, 1])
+def test_a_deep_formula_can_hold_the_clients_own_value(position: int) -> None:
+    request = _deep_request(BOUND)
+    request.program.derived[0]["id"] = f"{MODULE}#total"
+    expr = request.program.derived[0]["expr"]
+    literal = {"kind": "literal", "value": ScalarValue(kind="integer", value=123)}
+    if position == 0:
+        while expr["items"][0]["kind"] == "add":
+            expr = expr["items"][0]
+    expr["items"][position] = literal
+
+    (result,) = AxiomRulesEngine(binary_path=BINARY).execute(request).results
+    assert Decimal(result.outputs[f"{MODULE}#total"].value.value) == 3 * 127 + 123
+
+
+def test_the_size_cap_is_the_most_a_deep_request_holds(monkeypatch) -> None:
+    request = _deep_request(BOUND)
+    size = _plain_size(request, {})
+    monkeypatch.setattr("axiom_rules_engine.client._MAX_DEEP_VALUES", size)
+    _request_json(request)
+    monkeypatch.setattr("axiom_rules_engine.client._MAX_DEEP_VALUES", size - 1)
+    with pytest.raises(ValueError, match="values, too many"):
+        _request_json(request)
 
 
 def test_a_shallow_request_keeps_pydantics_own_error() -> None:
@@ -284,6 +344,10 @@ def test_reading_an_artifact_reports_what_is_wrong_with_it() -> None:
     # Deep, and holding a surrogate the engine refuses.
     with pytest.raises(ValidationError, match="recursion limit exceeded"):
         _read_compiled('{"x": ' + "[" * 300 + "]" * 300 + ', "y": "\\ud800"}')
+    # Numbers that JSON doesn't have, or the engine can't hold.
+    for number in ["NaN", "Infinity", "-Infinity", "1e999"]:
+        with pytest.raises(ValidationError, match="recursion limit exceeded"):
+            _read_compiled('{"x": ' + "[" * 300 + number + "]" * 300 + "}")
     # Invalid, not deep: the standard library would accept it.
     with pytest.raises(ValidationError, match="Invalid JSON"):
         _read_compiled('{"x": "\\ud800"}')

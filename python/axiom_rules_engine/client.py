@@ -62,7 +62,7 @@ def _request_json(request: BaseModel) -> str:
             )
         text = json.dumps(
             request.model_dump(exclude_none=True),
-            default=date.isoformat,
+            default=_plain,
             allow_nan=False,
             ensure_ascii=False,
         )
@@ -74,9 +74,26 @@ def _request_json(request: BaseModel) -> str:
     return text
 
 
-# A program that shares its parts, each twice at every level, would never finish
-# writing. This is far more than the engine takes in one formula (100,000).
+# The client's own cap: a program that shares its parts, each twice at every
+# level, would never finish writing. The engine takes at most 100,000 nodes in one
+# expression.
 _MAX_DEEP_VALUES = 50_000_000
+
+
+# The client's own models, by identity: only these write in Python as in JSON.
+_MODELS = frozenset(
+    model
+    for model in vars(models).values()
+    if isinstance(model, type) and issubclass(model, BaseModel)
+)
+
+
+def _plain(value: date | BaseModel) -> object:
+    """What JSON holds for the values `_plain_size` allows and `json` can't write.
+    Pydantic leaves a model as it is where a formula nests deep."""
+    if type(value) is date:
+        return value.isoformat()
+    return value.model_dump(exclude_none=True)
 
 
 def _plain_size(value: object, sizes: dict[int, int]) -> int:
@@ -94,7 +111,7 @@ def _plain_size(value: object, sizes: dict[int, int]) -> int:
         children = value
     elif kind is dict and all(type(key) in (str, int) for key in value):
         children = value.values()
-    elif isinstance(value, BaseModel) and kind.__module__ == models.__name__:
+    elif kind in _MODELS:
         children = [*vars(value).values(), *(value.model_extra or {}).values()]
     else:
         raise ValueError(
@@ -118,8 +135,9 @@ def _read_compiled(text: str) -> CompiledProgram:
             raise
         try:
             artifact = json.loads(text)
-            # Refuses an escaped surrogate, which pydantic and the engine refuse.
-            json.dumps(artifact, ensure_ascii=False).encode()
+            # Refuses what the engine refuses and the standard library reads: an
+            # escaped surrogate, NaN and an infinity.
+            json.dumps(artifact, ensure_ascii=False, allow_nan=False).encode()
         except (ValueError, RecursionError):
             raise error from None
         return CompiledProgram.model_validate(artifact)
@@ -187,7 +205,7 @@ class AxiomRulesEngine:
             argv.extend(["--accept-artifact-format", "2"])
         process = subprocess.run(
             argv,
-            input=_request_json(request),
+            input=request.model_dump_json(exclude_none=True),
             text=True,
             capture_output=True,
             check=False,
