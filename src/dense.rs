@@ -22,7 +22,7 @@ use crate::lazy::{
     row_buffer, share_quoted,
 };
 use crate::model::{
-    ComparisonOp, DType, Derived, DerivedSemantics, Extreme, IndexedParameter, JudgmentExpr,
+    ComparisonOp, DType, Derived, DerivedSemantics, Extreme, Gate, IndexedParameter, JudgmentExpr,
     JudgmentOutcome, OverPeriodsKind, Period, Program, RelatedValueRef, Rounding, RoundingMode,
     SCALAR_ENTITY, ScalarExpr, ScalarValue, Term,
 };
@@ -1106,6 +1106,7 @@ enum CompiledRelatedJudgmentExpr {
     },
     And(Vec<CompiledRelatedJudgmentExpr>),
     Or(Vec<CompiledRelatedJudgmentExpr>),
+    ExactlyOne(Vec<CompiledRelatedJudgmentExpr>),
     Not(Box<CompiledRelatedJudgmentExpr>),
 }
 
@@ -1125,6 +1126,7 @@ enum CompiledJudgmentExpr {
     },
     And(Vec<CompiledJudgmentExpr>),
     Or(Vec<CompiledJudgmentExpr>),
+    ExactlyOne(Vec<CompiledJudgmentExpr>),
     Not(Box<CompiledJudgmentExpr>),
 }
 
@@ -2074,7 +2076,9 @@ impl DenseCompiledProgram {
             }
             // See `scalar_reduces_over_periods`.
             CompiledJudgmentExpr::Inline(_) => false,
-            CompiledJudgmentExpr::And(items) | CompiledJudgmentExpr::Or(items) => items
+            CompiledJudgmentExpr::And(items)
+            | CompiledJudgmentExpr::Or(items)
+            | CompiledJudgmentExpr::ExactlyOne(items) => items
                 .iter()
                 .any(|item| self.judgment_reduces_over_periods(item, reduces)),
             CompiledJudgmentExpr::Not(item)
@@ -3524,6 +3528,12 @@ impl<'a> DenseCompiler<'a> {
                     .map(|item| self.compile_judgment_expr(derived_name, item))
                     .collect::<Compiling<Vec<CompiledJudgmentExpr>>>()?,
             )),
+            JudgmentExpr::ExactlyOne(items) => Ok(CompiledJudgmentExpr::ExactlyOne(
+                items
+                    .iter()
+                    .map(|item| self.compile_judgment_expr(derived_name, item))
+                    .collect::<Compiling<Vec<CompiledJudgmentExpr>>>()?,
+            )),
             JudgmentExpr::Not(item) => Ok(CompiledJudgmentExpr::Not(Box::new(
                 self.compile_judgment_expr(derived_name, item)?,
             ))),
@@ -3632,6 +3642,12 @@ impl<'a> DenseCompiler<'a> {
                     .collect::<Result<Vec<_>, DenseCompileError>>()?,
             )),
             JudgmentExpr::Or(items) => Ok(CompiledRelatedJudgmentExpr::Or(
+                items
+                    .iter()
+                    .map(|item| self.compile_related_predicate(relation_index, item))
+                    .collect::<Result<Vec<_>, DenseCompileError>>()?,
+            )),
+            JudgmentExpr::ExactlyOne(items) => Ok(CompiledRelatedJudgmentExpr::ExactlyOne(
                 items
                     .iter()
                     .map(|item| self.compile_related_predicate(relation_index, item))
@@ -4169,6 +4185,12 @@ impl<'a> DenseCompiler<'a> {
                     .collect::<Result<Vec<_>, DenseCompileError>>()?,
             )),
             JudgmentExpr::Or(items) => Ok(CompiledJudgmentExpr::Or(
+                items
+                    .iter()
+                    .map(|item| self.compile_current_judgment_expr(derived_name, entity, item))
+                    .collect::<Result<Vec<_>, DenseCompileError>>()?,
+            )),
+            JudgmentExpr::ExactlyOne(items) => Ok(CompiledJudgmentExpr::ExactlyOne(
                 items
                     .iter()
                     .map(|item| self.compile_current_judgment_expr(derived_name, entity, item))
@@ -5164,21 +5186,15 @@ fn eval_days_between<N: DenseNum, E, A: ColumnAxis<N, E>>(
     Ok((DenseColumn::Integer(days), errors))
 }
 
-/// `and` (`decisive` = not_holds) or `or` (`decisive` = holds): each item is
-/// evaluated only for the rows no earlier item decided. A row with an
-/// undetermined item and no decisive one is undetermined.
-fn eval_short_circuit<A: JudgmentAxis>(
+/// Each item is evaluated only for the rows no earlier item settled.
+fn eval_gate<A: JudgmentAxis>(
     axis: &mut A,
+    gate: Gate,
     items: &[CompiledJudgmentExpr],
     mask: &RowMask,
-    decisive: JudgmentOutcome,
 ) -> Flow<JudgmentEval> {
-    let exhausted = match decisive {
-        JudgmentOutcome::NotHolds => JudgmentOutcome::Holds,
-        _ => JudgmentOutcome::NotHolds,
-    };
     let len = axis.judgment_len();
-    let mut outcomes = filled_rows(len, exhausted)?;
+    let mut outcomes = filled_rows(len, JudgmentOutcome::from(gate.start()))?;
     let mut undetermined = filled_rows(len, false)?;
     let mut errors = RowErrors::new();
     let mut pending = mask.clone();
@@ -5190,16 +5206,14 @@ fn eval_short_circuit<A: JudgmentAxis>(
         let live = pending.without(&item_errors)?;
         errors.absorb(item_errors);
         pending = live.filter(|row| {
-            let value = values[row];
-            if value == decisive {
-                outcomes[row] = decisive;
-                false
-            } else {
-                if value == JudgmentOutcome::Undetermined {
-                    undetermined[row] = true;
-                }
-                true
+            if values[row] == JudgmentOutcome::Undetermined {
+                undetermined[row] = true;
+                return true;
             }
+            let mut holds = outcomes[row].is_holds();
+            let admits = gate.admits(&mut holds, values[row].is_holds());
+            outcomes[row] = holds.into();
+            admits
         })?;
     }
     for row in pending.rows() {
@@ -6302,31 +6316,14 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
                 errors.record_all(mask, &relation_member_outside_derived_relation(name));
                 Ok((placeholder, errors))
             }
-            CompiledRelatedJudgmentExpr::And(items) | CompiledRelatedJudgmentExpr::Or(items) => {
-                // Short-circuit per related row: `and` stops at the first
-                // false item, `or` at the first true one.
-                let decisive = matches!(expr, CompiledRelatedJudgmentExpr::Or(_));
-                let mut result = filled_rows(length, !decisive)?;
-                let mut errors = RowErrors::new();
-                let mut pending = mask.clone();
-                for item in items {
-                    if pending.is_empty() {
-                        break;
-                    }
-                    let (values, item_errors) =
-                        self.eval_related_predicate(relation, item, &pending)?;
-                    let live = pending.without(&item_errors)?;
-                    errors.absorb(item_errors);
-                    pending = live.filter(|related| {
-                        if values[related] == decisive {
-                            result[related] = decisive;
-                            false
-                        } else {
-                            true
-                        }
-                    })?;
-                }
-                Ok((result, errors))
+            CompiledRelatedJudgmentExpr::And(items) => {
+                self.eval_related_gate(relation, Gate::And, items, mask)
+            }
+            CompiledRelatedJudgmentExpr::Or(items) => {
+                self.eval_related_gate(relation, Gate::Or, items, mask)
+            }
+            CompiledRelatedJudgmentExpr::ExactlyOne(items) => {
+                self.eval_related_gate(relation, Gate::ExactlyOne, items, mask)
             }
             CompiledRelatedJudgmentExpr::Not(item) => {
                 let (mut values, errors) = self.eval_related_predicate(relation, item, mask)?;
@@ -6336,6 +6333,30 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
                 Ok((values, errors))
             }
         }
+    }
+
+    /// Each item is evaluated only for the related rows no earlier item
+    /// settled.
+    fn eval_related_gate(
+        &mut self,
+        relation: usize,
+        gate: Gate,
+        items: &[CompiledRelatedJudgmentExpr],
+        mask: &RowMask,
+    ) -> Flow<(Vec<bool>, RowErrors)> {
+        let mut result = filled_rows(mask.len(), gate.start())?;
+        let mut errors = RowErrors::new();
+        let mut pending = mask.clone();
+        for item in items {
+            if pending.is_empty() {
+                break;
+            }
+            let (values, item_errors) = self.eval_related_predicate(relation, item, &pending)?;
+            let live = pending.without(&item_errors)?;
+            errors.absorb(item_errors);
+            pending = live.filter(|related| gate.admits(&mut result[related], values[related]))?;
+        }
+        Ok((result, errors))
     }
 
     fn resolve_related_scalar(
@@ -6652,11 +6673,10 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
                 errors.absorb(formula_errors);
                 Ok((values, errors))
             }
-            CompiledJudgmentExpr::And(items) => {
-                eval_short_circuit(self, items, mask, JudgmentOutcome::NotHolds)
-            }
-            CompiledJudgmentExpr::Or(items) => {
-                eval_short_circuit(self, items, mask, JudgmentOutcome::Holds)
+            CompiledJudgmentExpr::And(items) => eval_gate(self, Gate::And, items, mask),
+            CompiledJudgmentExpr::Or(items) => eval_gate(self, Gate::Or, items, mask),
+            CompiledJudgmentExpr::ExactlyOne(items) => {
+                eval_gate(self, Gate::ExactlyOne, items, mask)
             }
             CompiledJudgmentExpr::Not(item) => {
                 let (values, errors) = self.eval_judgment_expr(item, mask)?;
@@ -7575,11 +7595,10 @@ impl<'a, N: DenseNum> LifetimeExecutor<'a, N> {
                 errors.absorb(formula_errors);
                 Ok((values, errors))
             }
-            CompiledJudgmentExpr::And(items) => {
-                eval_short_circuit(self, items, mask, JudgmentOutcome::NotHolds)
-            }
-            CompiledJudgmentExpr::Or(items) => {
-                eval_short_circuit(self, items, mask, JudgmentOutcome::Holds)
+            CompiledJudgmentExpr::And(items) => eval_gate(self, Gate::And, items, mask),
+            CompiledJudgmentExpr::Or(items) => eval_gate(self, Gate::Or, items, mask),
+            CompiledJudgmentExpr::ExactlyOne(items) => {
+                eval_gate(self, Gate::ExactlyOne, items, mask)
             }
             CompiledJudgmentExpr::Not(item) => {
                 let (values, errors) = self.eval_judgment(item, mask)?;

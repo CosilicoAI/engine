@@ -1134,7 +1134,9 @@ impl Collector<'_> {
                 }
                 self.judgment(body, flow, bound.as_ref());
             }
-            JudgmentExpr::And(items) | JudgmentExpr::Or(items) => {
+            JudgmentExpr::And(items)
+            | JudgmentExpr::Or(items)
+            | JudgmentExpr::ExactlyOne(items) => {
                 for item in items {
                     self.judgment(item, flow, routing);
                 }
@@ -1388,7 +1390,7 @@ fn collect_judgment_relations(expr: &JudgmentExpr, relations: &mut BTreeSet<Stri
             relations.insert(relation.clone());
             collect_judgment_relations(body, relations);
         }
-        JudgmentExpr::And(items) | JudgmentExpr::Or(items) => {
+        JudgmentExpr::And(items) | JudgmentExpr::Or(items) | JudgmentExpr::ExactlyOne(items) => {
             for item in items {
                 collect_judgment_relations(item, relations);
             }

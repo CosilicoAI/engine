@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crate::interval_table::IntervalTableOp;
 use crate::model::{
-    ComparisonOp, DType, DataSet, Derived, DerivedSemantics, Extreme, JudgmentExpr,
+    ComparisonOp, DType, DataSet, Derived, DerivedSemantics, Extreme, Gate, JudgmentExpr,
     JudgmentOutcome, Period, Program, RelatedValueRef, ScalarExpr, ScalarValue, Term,
 };
 use crate::number::{Number, RelatedSum};
@@ -2834,66 +2834,13 @@ impl<'a> Engine<'a> {
                 )
             }
             JudgmentExpr::And(items) => {
-                let mut saw_undetermined = false;
-                for (index, item) in items.iter().enumerate() {
-                    match self.eval_judgment_expr_inner(
-                        item,
-                        entity_id,
-                        period,
-                        relation_context,
-                    )? {
-                        JudgmentOutcome::Holds => {}
-                        JudgmentOutcome::NotHolds => {
-                            for skipped in &items[index + 1..] {
-                                self.record_skipped_judgment_dependencies(
-                                    skipped,
-                                    entity_id,
-                                    period,
-                                    relation_context,
-                                    TraceSkipReason::ShortCircuit,
-                                );
-                            }
-                            return Ok(JudgmentOutcome::NotHolds);
-                        }
-                        JudgmentOutcome::Undetermined => saw_undetermined = true,
-                    }
-                }
-                Ok(if saw_undetermined {
-                    JudgmentOutcome::Undetermined
-                } else {
-                    JudgmentOutcome::Holds
-                })
+                self.gate(Gate::And, items, entity_id, period, relation_context)
             }
             JudgmentExpr::Or(items) => {
-                let mut saw_undetermined = false;
-                for (index, item) in items.iter().enumerate() {
-                    match self.eval_judgment_expr_inner(
-                        item,
-                        entity_id,
-                        period,
-                        relation_context,
-                    )? {
-                        JudgmentOutcome::Holds => {
-                            for skipped in &items[index + 1..] {
-                                self.record_skipped_judgment_dependencies(
-                                    skipped,
-                                    entity_id,
-                                    period,
-                                    relation_context,
-                                    TraceSkipReason::ShortCircuit,
-                                );
-                            }
-                            return Ok(JudgmentOutcome::Holds);
-                        }
-                        JudgmentOutcome::NotHolds => {}
-                        JudgmentOutcome::Undetermined => saw_undetermined = true,
-                    }
-                }
-                Ok(if saw_undetermined {
-                    JudgmentOutcome::Undetermined
-                } else {
-                    JudgmentOutcome::NotHolds
-                })
+                self.gate(Gate::Or, items, entity_id, period, relation_context)
+            }
+            JudgmentExpr::ExactlyOne(items) => {
+                self.gate(Gate::ExactlyOne, items, entity_id, period, relation_context)
             }
             JudgmentExpr::Not(item) => Ok(
                 match self.eval_judgment_expr_inner(item, entity_id, period, relation_context)? {
@@ -2903,6 +2850,39 @@ impl<'a> Engine<'a> {
                 },
             ),
         }
+    }
+
+    fn gate(
+        &mut self,
+        gate: Gate,
+        items: &'a [JudgmentExpr],
+        entity_id: &str,
+        period: &Period,
+        relation_context: Option<RelationEvalContext<'_>>,
+    ) -> Eval<JudgmentOutcome> {
+        let (mut holds, mut undetermined) = (gate.start(), false);
+        for (index, item) in items.iter().enumerate() {
+            let item = self.eval_judgment_expr_inner(item, entity_id, period, relation_context)?;
+            if item == JudgmentOutcome::Undetermined {
+                undetermined = true;
+            } else if !gate.admits(&mut holds, item.is_holds()) {
+                for skipped in &items[index + 1..] {
+                    self.record_skipped_judgment_dependencies(
+                        skipped,
+                        entity_id,
+                        period,
+                        relation_context,
+                        TraceSkipReason::ShortCircuit,
+                    );
+                }
+                return Ok(holds.into());
+            }
+        }
+        Ok(if undetermined {
+            JudgmentOutcome::Undetermined
+        } else {
+            holds.into()
+        })
     }
 
     /// Walk the related entities of `entity_id` in order, and fold into
@@ -4235,7 +4215,7 @@ fn collect_judgment_trace_references(
         JudgmentExpr::RelationMember { .. }
         | JudgmentExpr::RelationAtom { .. }
         | JudgmentExpr::SameEntity { .. } => {}
-        JudgmentExpr::And(items) | JudgmentExpr::Or(items) => {
+        JudgmentExpr::And(items) | JudgmentExpr::Or(items) | JudgmentExpr::ExactlyOne(items) => {
             for item in items {
                 collect_judgment_trace_references(item, derived, parameters);
             }
