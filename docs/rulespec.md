@@ -260,6 +260,18 @@ The [self-contained request](../schemas/execution-request.v1.schema.json),
 [response](../schemas/execution-response.v1.schema.json) schemas describe this
 wire contract.
 
+Two modules can each declare a `member_of_household`, and the two stay separate
+relations. So a request fails, naming both, when a rule finds no tuple in a
+relation that no record names while the dataset has the tuple, for that entity
+and period, under another relation with the same short name and slot kinds. Only
+a read that evaluation reaches is checked. A relation that some record names can
+be empty for one entity, and is read as empty.
+
+`metadata.unread_relations` lists the relations the dataset has records of that
+no rule the requested outputs use reads, in any version or branch. The CLI also
+warns of each on stderr (`unread_relation_records`). The records are legal and
+change no output.
+
 New served responses always echo the binding policy. When reading a historical
 response without `metadata.relation_binding`, the policy remains unknown; the
 reader must not infer that strict validation occurred. Lower-level bulk execution
@@ -277,7 +289,9 @@ without a subcommand can select the same policy through the JSON field.
 The CLI emits a stderr notice for lenient binding and retains
 `warning[relation_slot_entity_mismatch]` diagnostics. It does not reorder tuples
 or correct their kinds: a reversed relation can still return a zero count or
-credit. Correcting the dataset lets callers return to the strict default.
+credit. It also reads a relation that no record names as empty when the tuple is
+under another name. Correcting the dataset lets callers return to the strict
+default.
 
 Rust callers using `DatasetSpec::to_dataset_for_program` also get strict
 binding. An explicit `DatasetBindingOptions::lenient()` passed to

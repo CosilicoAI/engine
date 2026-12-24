@@ -452,6 +452,7 @@ fn fast_mode_metadata() -> ExecutionMetadata {
         requested_mode: ExecutionMode::Fast,
         actual_mode: ExecutionMode::Fast,
         fallback_reason: None,
+        unread_relations: Vec::new(),
     }
 }
 

@@ -2044,6 +2044,32 @@ fn namesake_index(program: &Program) -> BTreeMap<&str, Vec<&str>> {
     index
 }
 
+/// The slot of relation `other` that matches each slot of `relation`, when the
+/// two have the same short name, the end of a legal id or a whole bare name,
+/// and the same slot kinds in any order. A repeated kind matches in order. A
+/// relation nothing reads may declare no kinds; its slots match by place.
+pub(crate) fn namesake_slots(program: &Program, relation: &str, other: &str) -> Option<Vec<usize>> {
+    fn short(name: &str) -> &str {
+        name.rsplit("#relation.").next().unwrap_or(name)
+    }
+    let arity = |name: &str| program.relations.get(name).map(|schema| schema.arity);
+    if relation == other || short(relation) != short(other) || arity(relation) != arity(other) {
+        return None;
+    }
+    let (Some(kinds), Some(others)) = (
+        effective_slot_entities(program, relation),
+        effective_slot_entities(program, other),
+    ) else {
+        return Some((0..arity(relation)?).collect());
+    };
+    let mut slots = Vec::with_capacity(kinds.len());
+    for kind in &kinds {
+        let mut free = (0..others.len()).filter(|slot| !slots.contains(slot));
+        slots.push(free.find(|slot| others[*slot] == *kind)?);
+    }
+    Some(slots)
+}
+
 /// Derived rules a `where` clause reads on the related id: every reference
 /// outside a nested aggregation.
 pub(crate) fn judgment_rule_references(expr: &JudgmentExpr) -> BTreeSet<String> {

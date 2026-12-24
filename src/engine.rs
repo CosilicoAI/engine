@@ -159,6 +159,19 @@ pub enum EvalError {
         period_end: chrono::NaiveDate,
         count: usize,
     },
+    /// A rule read a relation that no record names, and the dataset has the
+    /// tuple under another relation of the same short name. An empty read
+    /// would pass the wrong name off as a zero or a denial (#118).
+    #[error(
+        "a rule reads relation `{relation}` for `{entity_id}` over {period_start}..{period_end}, but the dataset has no record under that name; it has a matching one under `{supplied}`, a separate relation; supply the records under the name the rule reads, or, if it has none, use lenient relation binding"
+    )]
+    MisnamedRelation {
+        relation: String,
+        supplied: String,
+        entity_id: String,
+        period_start: chrono::NaiveDate,
+        period_end: chrono::NaiveDate,
+    },
     #[error("missing input `{name}` for entity `{entity_id}` over {period_start}..{period_end}")]
     MissingInput {
         name: String,
@@ -854,6 +867,9 @@ pub struct Engine<'a> {
     input_index: HashMap<(String, String), Vec<&'a crate::model::InputRecord>>,
     relation_index: HashMap<(String, usize, String), Vec<&'a crate::model::RelationRecord>>,
     relation_records: HashMap<String, Vec<&'a crate::model::RelationRecord>>,
+    /// The relations some record names. Empty under lenient relation binding,
+    /// which turns [`Engine::check_name`] off.
+    pub(crate) supplied_relations: BTreeSet<&'a str>,
     scalar_cache: HashMap<CacheKey, ScalarValue>,
     /// Pre-rounding value of a currency rule whose declared rounding changed it,
     /// keyed like `scalar_cache`. Only populated when rounding actually moved
@@ -1159,7 +1175,8 @@ impl<'a> Engine<'a> {
     /// performs no relation entity typing or dataset binding checks: callers
     /// that build a `Program` themselves must run
     /// [`crate::relation_typing::check_program`] first, or go through
-    /// `execute_request`, which does.
+    /// `execute_request`, which does. An evaluation can still fail with
+    /// [`EvalError::MisnamedRelation`].
     pub fn new(program: &'a Program, data: &'a DataSet) -> Self {
         Self::with_tracing(program, data, true)
     }
@@ -1227,6 +1244,7 @@ impl<'a> Engine<'a> {
             input_index,
             relation_index,
             relation_records,
+            supplied_relations: data.relations.iter().map(|r| r.name.as_str()).collect(),
             scalar_cache: HashMap::new(),
             pre_rounding_cache: HashMap::new(),
             judgment_cache: HashMap::new(),
@@ -1979,6 +1997,9 @@ impl<'a> Engine<'a> {
             })
             .map(|record| record.tuple[variable_slot].clone())
             .collect::<Vec<_>>();
+        if domain.is_empty() {
+            self.check_name(relation, context.current_id, &bound, period)?;
+        }
         domain.sort();
         domain.dedup();
         Ok(domain)
@@ -3216,8 +3237,13 @@ impl<'a> Engine<'a> {
             };
             let mut ids =
                 engine.direct_related_ids(relation, current_slot, related_slot, entity_id, period);
-            if let Some(derived) = derived {
-                ids.extend(derived.iter().cloned());
+            match derived {
+                Some(derived) => ids.extend(derived.iter().cloned()),
+                None if ids.is_empty() => {
+                    let bound = [(current_slot, entity_id)];
+                    engine.check_name(relation, entity_id, &bound, period)?;
+                }
+                None => {}
             }
             ids.sort();
             ids.dedup();
@@ -3394,6 +3420,48 @@ impl<'a> Engine<'a> {
             .collect()
     }
 
+    /// Refuse an empty read of the data relation `relation` that would not be
+    /// empty under the name the dataset uses: no record names `relation`, and
+    /// one of a namesake holds the ids in `bound`, each at its slot.
+    fn check_name(
+        &self,
+        relation: &str,
+        entity_id: &str,
+        bound: &[(usize, &str)],
+        period: &Period,
+    ) -> Result<(), EvalError> {
+        if self.supplied_relations.contains(relation) {
+            return Ok(());
+        }
+        for supplied in &self.supplied_relations {
+            let slots = crate::relation_typing::namesake_slots(self.program, relation, supplied);
+            let Some(slots) = slots else { continue };
+            let records = match bound.first() {
+                Some((slot, id)) => {
+                    let key = (supplied.to_string(), slots[*slot], id.to_string());
+                    self.relation_index.get(&key)
+                }
+                None => self.relation_records.get(*supplied),
+            };
+            let mut records = records.into_iter().flatten();
+            if records.any(|record| {
+                let holds = |(slot, id): &(usize, &str)| {
+                    record.tuple.get(slots[*slot]).is_some_and(|at| at == id)
+                };
+                record.interval.contains_period(period) && bound.iter().all(holds)
+            }) {
+                return Err(EvalError::MisnamedRelation {
+                    relation: relation.to_string(),
+                    supplied: supplied.to_string(),
+                    entity_id: entity_id.to_string(),
+                    period_start: period.start,
+                    period_end: period.end,
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn relation_contains(
         &mut self,
         relation: &str,
@@ -3424,6 +3492,10 @@ impl<'a> Engine<'a> {
                     .is_some_and(|candidate| candidate == related_id)
         });
         if schema.derivation.is_none() {
+            if !direct {
+                let bound = [(current_slot, current_id), (related_slot, related_id)];
+                self.check_name(relation, current_id, &bound, period)?;
+            }
             return Ok(direct);
         }
         // Resolve the derived members even when a tuple already answers, so
@@ -3500,14 +3572,19 @@ impl<'a> Engine<'a> {
             .get(&(relation.to_string(), 0, (*first_id).to_string()))
             .map_or(&[][..], Vec::as_slice);
         self.visits += records.len();
-        Ok(records.iter().any(|record| {
+        let found = records.iter().any(|record| {
             record.interval.contains_period(period)
                 && record
                     .tuple
                     .iter()
                     .map(String::as_str)
                     .eq(ids.iter().copied())
-        }))
+        });
+        if !found {
+            let bound = ids.iter().copied().enumerate().collect::<Vec<_>>();
+            self.check_name(relation, first_id, &bound, period)?;
+        }
+        Ok(found)
     }
 
     /// `relation`'s schema, when it exists and has both slots.
@@ -3778,6 +3855,10 @@ impl<'a> Engine<'a> {
                 Ok(ids) => candidates.extend(ids.iter().cloned()),
                 Err(error) => return Err((error, effects)),
             }
+        } else if candidates.is_empty() {
+            let bound = [(derivation.current_slot, entity_id)];
+            self.check_name(source, entity_id, &bound, period)
+                .map_err(|error| (error, Vec::new()))?;
         }
         candidates.sort();
         candidates.dedup();

@@ -1091,12 +1091,9 @@ fn an_imported_module_never_reads_the_composition_root_declaration() {
         relations.clone(),
         &[(SIZE_A, 2), (SIZE_B, 2), (SIZE_ROOT, 6)],
     );
-    // With only e1's tuples, e2 still sees them and the root sees none.
-    assert_counts(
-        &artifact,
-        members(E1_RELATION, 2),
-        &[(SIZE_B, 2), (SIZE_ROOT, 0)],
-    );
+    // With only e1's tuples, e2 still sees them. The root does not borrow them:
+    // counting its own relation is refused (tests/unread_relation_records.rs).
+    assert_counts(&artifact, members(E1_RELATION, 2), &[(SIZE_B, 2)]);
 }
 
 #[test]

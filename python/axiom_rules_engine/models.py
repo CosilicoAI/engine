@@ -670,6 +670,8 @@ class ExecutionMetadata(BaseModel):
     actual_mode: ExecutionMode
     relation_binding: RelationBinding | None = None
     fallback_reason: str | None = None
+    # Relations the dataset has records of that no evaluated rule reads.
+    unread_relations: list[str] = Field(default_factory=list)
 
 
 class ExecutionResponse(BaseModel):

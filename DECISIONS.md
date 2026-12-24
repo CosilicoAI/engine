@@ -4,6 +4,28 @@ Short decision log for architecture choices. Publicly and internally, this is
 the Axiom Rules Engine; the Rust crate and executable are `axiom-rules-engine`. One
 entry per decision, most recent first.
 
+## 2026-12-24 — A record under the wrong relation name is refused, and an unread one is reported
+
+**Decision.** When a rule finds no tuple in a relation that no record names, and
+the dataset has the tuple under another relation with the same short name and
+slot kinds, evaluation fails and names both. Lenient binding reads the relation
+as empty. `metadata.unread_relations` lists the relations whose records no rule
+the requested outputs use reads.
+
+**Why.** Records under a name no evaluated rule read gave a confident zero with
+exit code 0 (#118), where a missing input fails. Two relations with one short
+name stay separate, so the engine names both and joins neither. The check runs
+where a rule reads the relation, not when the dataset binds: a dataset can
+rightly omit a relation that only an older version or an untaken branch reads.
+Unread records are reported and not refused, because one dataset can serve more
+outputs than a request asks for.
+
+**Consequences.** `EvalError` gains `MisnamedRelation` and `ExecutionMetadata`
+gains `unread_relations`, so an exhaustive match or a struct literal in Rust
+needs them. A caller whose relation is rightly empty while a namesake holds the
+same tuple must bind leniently. Dense is unchanged: it already refuses a batch
+without a relation its plan reads.
+
 ## 2026-12-24 — A compile lists the inputs nothing declares
 
 **Decision.** `compile` and `compile-composed` list each input that no

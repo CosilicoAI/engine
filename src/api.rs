@@ -80,7 +80,9 @@ pub struct RulePin {
 pub enum RelationBinding {
     #[default]
     Strict,
-    /// Retain mismatched tuples without reordering; results may be incomplete.
+    /// Retain mismatched tuples without reordering, and read a relation that no
+    /// record names as empty even when the tuple is under another relation of
+    /// the same short name; results may be incomplete.
     Lenient,
 }
 
@@ -136,6 +138,11 @@ pub struct ExecutionMetadata {
     pub requested_mode: ExecutionMode,
     pub actual_mode: ExecutionMode,
     pub fallback_reason: Option<String>,
+    /// The relations the dataset has records of that no rule the requested
+    /// outputs use reads, as the request names them: those records changed no
+    /// output. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread_relations: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -420,6 +427,12 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
         .map(|input| input.name.as_str())
         .collect::<Vec<_>>();
     crate::engine::validate_input_spells(&dataset, &request_names)?;
+    let unread = unread_relations(
+        &request.program,
+        &program,
+        &request.dataset,
+        &request.queries,
+    );
 
     let result = match requested_mode {
         ExecutionMode::Explain => execute_explain(
@@ -432,6 +445,7 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
                 requested_mode: ExecutionMode::Explain,
                 actual_mode: ExecutionMode::Explain,
                 fallback_reason: None,
+                unread_relations: Vec::new(),
             },
         ),
         ExecutionMode::Fast => {
@@ -472,6 +486,7 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
                         requested_mode: ExecutionMode::Fast,
                         actual_mode: ExecutionMode::Fast,
                         fallback_reason: None,
+                        unread_relations: Vec::new(),
                     }))
                 }
                 crate::bulk::FastPathResult::Unsupported { reason } => execute_explain(
@@ -486,12 +501,42 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
                         requested_mode: ExecutionMode::Fast,
                         actual_mode: ExecutionMode::Explain,
                         fallback_reason: Some(reason),
+                        unread_relations: Vec::new(),
                     },
                 ),
             }
         }
     };
-    result.map_err(|error| with_request_input_name(error, &program))
+    let mut response = result.map_err(|error| with_request_input_name(error, &program))?;
+    response.metadata.unread_relations = unread;
+    Ok(response)
+}
+
+/// The dataset's relations that no rule the queried outputs use reads (#118),
+/// each noted on stderr too. Their records are legal: one dataset can serve
+/// more outputs than a request asks for.
+fn unread_relations(
+    spec: &ProgramSpec,
+    program: &crate::model::Program,
+    dataset: &DatasetSpec,
+    queries: &[ExecutionQuery],
+) -> Vec<String> {
+    let outputs = queries.iter().flat_map(|query| &query.outputs);
+    let rules = outputs.filter_map(|output| program.resolve_derived_name(output));
+    let read = crate::compile::relations_reached(spec, rules.collect());
+    let mut unread = BTreeMap::<&str, usize>::new();
+    for record in &dataset.relations {
+        let relation = program.resolve_relation_name(&record.name);
+        if relation.is_some_and(|relation| !read.contains(&relation)) {
+            *unread.entry(&record.name).or_default() += 1;
+        }
+    }
+    for (relation, records) in &unread {
+        eprintln!(
+            "warning[unread_relation_records]: no rule that the requested outputs use reads relation `{relation}`, so its {records} dataset record(s) changed no output"
+        );
+    }
+    unread.into_keys().map(str::to_string).collect()
 }
 
 /// Name a missing input the way a dataset must spell it (#120). Evaluators
@@ -871,6 +916,11 @@ fn execute_explain(
     metadata: ExecutionMetadata,
 ) -> Result<ExecutionResponse, ApiError> {
     let mut engine = Engine::new(&program, &dataset);
+    // Fast mode stops where the check would fail and leaves the request to
+    // explain, so only this engine needs the policy.
+    if metadata.relation_binding == Some(RelationBinding::Lenient) {
+        engine.supplied_relations.clear();
+    }
     let mut results = Vec::with_capacity(queries.len());
 
     for (position, query) in queries.into_iter().enumerate() {
