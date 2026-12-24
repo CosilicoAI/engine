@@ -1359,6 +1359,10 @@ impl<'a> Checker<'a> {
             // As in explain, a derived relation's membership binding does not
             // reach a match fallback's pattern labels or an over-periods
             // reduction.
+            ScalarExpr::Match { subject, arms } => {
+                self.scalar(subject, context);
+                self.scalar(arms, context);
+            }
             ScalarExpr::NoMatch { subject, patterns } => {
                 self.scalar(subject, context);
                 let unbound = Context {
@@ -1384,6 +1388,7 @@ impl<'a> Checker<'a> {
             | ScalarExpr::Input(_)
             | ScalarExpr::InputOrElse { .. }
             | ScalarExpr::Derived(_)
+            | ScalarExpr::MatchSubject
             | ScalarExpr::PeriodStart
             | ScalarExpr::PeriodEnd => {}
             // Reads through a term are checked by `relation_roles`, over every
@@ -2000,6 +2005,10 @@ fn collect_scalar_role_reads_in<'p>(
             collect_scalar_role_reads_in(then_expr, aggregated, out, bindings);
             collect_scalar_role_reads_in(else_expr, aggregated, out, bindings);
         }
+        ScalarExpr::Match { subject, arms } => {
+            collect_scalar_role_reads_in(subject, aggregated, out, bindings);
+            collect_scalar_role_reads_in(arms, aggregated, out, bindings);
+        }
         ScalarExpr::NoMatch { subject, patterns } => {
             collect_scalar_role_reads_in(subject, aggregated, out, bindings);
             for pattern in patterns {
@@ -2021,6 +2030,7 @@ fn collect_scalar_role_reads_in<'p>(
         | ScalarExpr::Input(_)
         | ScalarExpr::InputOrElse { .. }
         | ScalarExpr::Derived(_)
+        | ScalarExpr::MatchSubject
         | ScalarExpr::PeriodStart
         | ScalarExpr::PeriodEnd => {}
     }
@@ -2127,6 +2137,10 @@ fn collect_scalar_derived(expr: &ScalarExpr, out: &mut BTreeSet<String>) {
             collect_scalar_derived(then_expr, out);
             collect_scalar_derived(else_expr, out);
         }
+        ScalarExpr::Match { subject, arms } => {
+            collect_scalar_derived(subject, out);
+            collect_scalar_derived(arms, out);
+        }
         ScalarExpr::NoMatch { subject, patterns } => {
             collect_scalar_derived(subject, out);
             for pattern in patterns {
@@ -2151,6 +2165,7 @@ fn collect_scalar_derived(expr: &ScalarExpr, out: &mut BTreeSet<String>) {
         | ScalarExpr::InputForYear { .. }
         | ScalarExpr::Input(_)
         | ScalarExpr::InputOrElse { .. }
+        | ScalarExpr::MatchSubject
         | ScalarExpr::PeriodStart
         | ScalarExpr::PeriodEnd => {}
     }

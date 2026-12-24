@@ -24,9 +24,10 @@ use thiserror::Error;
 use crate::interval_table::IntervalTableOp;
 use crate::spec::{
     ComparisonOpSpec, DTypeSpec, DerivedSemanticsSpec, DerivedSpec, DerivedVersionSpec,
-    ExpressionSize, ExtremeSpec, IndexedParameterSpec, JudgmentExprSpec, OverPeriodsKindSpec,
-    ParameterVersionSpec, ProgramSpec, RelatedValueRefSpec, RelationSpec, ScalarExprSpec,
-    ScalarValueSpec, TermSpec, UnitKindSpec, UnitSpec,
+    ExpressionSize, ExtremeSpec, IndexedParameterSpec, JudgmentExprSpec, MatchArmSpec,
+    OverPeriodsKindSpec, ParameterVersionSpec, ProgramSpec, RelatedValueRefSpec, RelationSpec,
+    ScalarExprSpec, ScalarValueSpec, TermSpec, UnitKindSpec, UnitSpec, match_nodes,
+    shares_match_subject,
 };
 
 #[derive(Debug, Error)]
@@ -2128,8 +2129,9 @@ impl<'a> LoweringSize<'a> {
                 then_expr,
                 else_expr,
             } => one + self.judgment(condition) + self.scalar(then_expr) + self.scalar(else_expr),
-            // Each arm is an `if` comparing a copy of the subject with the
-            // arm's pattern. After the last arm comes the wildcard's result
+            // As lowering writes it: a node that holds the subject once, or,
+            // where that is no smaller, a chain of `if`s. Each arm there is an
+            // `if` comparing a copy of the subject with the arm's pattern. After the last arm comes the wildcard's result
             // or, without one, the node holding one more copy of the subject
             // and every pattern. With no arm and a wildcard, the subject is
             // lowered and dropped.
@@ -2139,6 +2141,27 @@ impl<'a> LoweringSize<'a> {
                 default,
             } => {
                 let subject = self.scalar(subject);
+                let copies = cases.len() + usize::from(default.is_none());
+                if shares_match_subject(subject, copies) {
+                    let parts = cases.iter().map(|(pattern, result)| {
+                        let pattern = self.scalar(pattern);
+                        let fallback = if default.is_none() {
+                            pattern
+                        } else {
+                            Size::default()
+                        };
+                        pattern + fallback + self.scalar(result)
+                    });
+                    let parts = parts.sum::<Size>();
+                    let default_size = default
+                        .as_deref()
+                        .map(|default| self.scalar(default))
+                        .unwrap_or_default();
+                    return subject
+                        + parts
+                        + default_size
+                        + match_nodes(cases.len(), default.is_none());
+                }
                 let fallback = match default {
                     Some(default) => self.scalar(default),
                     None => cases.iter().fold(one + subject, |total, (pattern, _)| {
@@ -2792,8 +2815,26 @@ fn lower_to_scalar(e: &Expr, ctx: &LowerCtx) -> Result<ScalarExprSpec, FormulaEr
             // match with only `_` takes none: its subject is lowered to check
             // it and dropped (see `LoweringSize`).
             let subject = lower_to_scalar(subject, ctx)?;
-            let mut copies =
-                std::iter::repeat_n(subject, cases.len() + usize::from(default.is_none()));
+            let copies = cases.len() + usize::from(default.is_none());
+            if shares_match_subject(subject.runtime_size(), copies) {
+                return Ok(ScalarExprSpec::Match {
+                    subject: Box::new(subject),
+                    arms: cases
+                        .iter()
+                        .map(|(pattern, value)| {
+                            Ok(MatchArmSpec {
+                                pattern: lower_to_scalar(pattern, ctx)?,
+                                value: lower_to_scalar(value, ctx)?,
+                            })
+                        })
+                        .collect::<Result<_, FormulaError>>()?,
+                    default: match default {
+                        Some(default) => Some(Box::new(lower_to_scalar(default, ctx)?)),
+                        None => None,
+                    },
+                });
+            }
+            let mut copies = std::iter::repeat_n(subject, copies);
             let mut expr = match default {
                 Some(default) => lower_to_scalar(default, ctx)?,
                 None => ScalarExprSpec::NoMatch {

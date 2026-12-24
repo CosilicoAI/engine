@@ -1470,6 +1470,12 @@ fn format_scalar_expression(
             format_scalar_expression(program, then_expr),
             format_scalar_expression(program, else_expr)
         ),
+        ScalarExpr::Match { subject, arms } => format!(
+            "(match {}: {})",
+            format_scalar_expression(program, subject),
+            format_scalar_expression(program, arms)
+        ),
+        ScalarExpr::MatchSubject => "subject".to_string(),
         ScalarExpr::NoMatch { subject, patterns } => format!(
             "(no match arm for {} among [{}])",
             format_scalar_expression(program, subject),

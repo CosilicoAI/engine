@@ -1538,6 +1538,10 @@ impl EvidenceCollector<'_> {
                 self.scalar(then_expr, entity, slots);
                 self.scalar(else_expr, entity, slots);
             }
+            ScalarExpr::Match { subject, arms } => {
+                self.scalar(subject, entity, slots);
+                self.scalar(arms, entity, slots);
+            }
             ScalarExpr::NoMatch { subject, patterns } => {
                 self.scalar(subject, entity, slots);
                 for pattern in patterns {
@@ -1560,6 +1564,7 @@ impl EvidenceCollector<'_> {
             | ScalarExpr::Derived(_)
             | ScalarExpr::RoleInput { .. }
             | ScalarExpr::RoleDerived { .. }
+            | ScalarExpr::MatchSubject
             | ScalarExpr::PeriodStart
             | ScalarExpr::PeriodEnd => {}
         }

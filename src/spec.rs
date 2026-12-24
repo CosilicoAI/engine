@@ -1959,6 +1959,19 @@ pub enum ScalarExprSpec {
         then_expr: Box<ScalarExprSpec>,
         else_expr: Box<ScalarExprSpec>,
     },
+    /// A `match` that evaluates its subject once: the value of the first arm
+    /// whose pattern equals the subject, or `default`, or without one the
+    /// error of a `no_match`. Lowering writes a `match` this way when that is
+    /// smaller than an `if` chain that repeats the subject, which it writes
+    /// otherwise. Additive to the serialized surface, so there is no
+    /// artifact-format-version bump. An engine without it refuses the
+    /// unknown `kind` on load.
+    Match {
+        subject: Box<ScalarExprSpec>,
+        arms: Vec<MatchArmSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default: Option<Box<ScalarExprSpec>>,
+    },
     /// The fallback of a `match` without a `_ =>` arm, reached only when the
     /// subject equals none of `patterns`; evaluating it is an error, never a
     /// value. It carries the subject and every listed pattern so evaluators
@@ -2186,6 +2199,25 @@ impl ExpressionSize {
     }
 }
 
+/// The nodes a [`ScalarExprSpec::Match`] adds to its parts: itself, and an `if`,
+/// a comparison and a read of the subject for each arm. Without a wildcard, the
+/// fallback and its read of the subject too, beside its copy of the patterns.
+pub(crate) fn match_nodes(arms: usize, fallback: bool) -> ExpressionSize {
+    let arms = u64::try_from(arms).unwrap_or(u64::MAX);
+    ExpressionSize::nodes(
+        arms.saturating_mul(3)
+            .saturating_add(1 + 2 * u64::from(fallback)),
+    )
+}
+
+/// Whether a `match` is smaller with its subject once than with `copies` of
+/// it: 1 + size + copies nodes, not size * copies. Never for a plain name.
+pub(crate) fn shares_match_subject(subject: ExpressionSize, copies: usize) -> bool {
+    let copies = u64::try_from(copies).unwrap_or(u64::MAX);
+    let extra = subject.nodes.saturating_sub(1);
+    extra.saturating_mul(copies.saturating_sub(1)) >= 2
+}
+
 impl std::ops::Add for ExpressionSize {
     type Output = Self;
 
@@ -2203,10 +2235,42 @@ impl std::iter::Sum for ExpressionSize {
     }
 }
 
+/// One arm of a [`ScalarExprSpec::Match`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MatchArmSpec {
+    pub pattern: ScalarExprSpec,
+    pub value: ScalarExprSpec,
+}
+
+/// Every expression directly inside a [`ScalarExprSpec::Match`].
+pub(crate) fn match_parts<'a>(
+    subject: &'a ScalarExprSpec,
+    arms: &'a [MatchArmSpec],
+    default: &'a Option<Box<ScalarExprSpec>>,
+) -> impl Iterator<Item = &'a ScalarExprSpec> {
+    std::iter::once(subject)
+        .chain(arms.iter().flat_map(|arm| [&arm.pattern, &arm.value]))
+        .chain(default.as_deref())
+}
+
+/// [`match_parts`], to rewrite each in place.
+pub(crate) fn match_parts_mut<'a>(
+    subject: &'a mut ScalarExprSpec,
+    arms: &'a mut [MatchArmSpec],
+    default: &'a mut Option<Box<ScalarExprSpec>>,
+) -> impl Iterator<Item = &'a mut ScalarExprSpec> {
+    std::iter::once(subject)
+        .chain(
+            arms.iter_mut()
+                .flat_map(|arm| [&mut arm.pattern, &mut arm.value]),
+        )
+        .chain(default.as_deref_mut())
+}
+
 impl ScalarExprSpec {
     /// Size after conversion, including text in defaults and names as well
     /// as literals. Check depth before recursing through the expression.
-    #[cfg(test)]
     pub(crate) fn runtime_size(&self) -> ExpressionSize {
         self.measure(&mut Names::default())
     }
@@ -2292,6 +2356,21 @@ impl ScalarExprSpec {
                     then_expr,
                     else_expr,
                 } => condition.measure(names) + then_expr.measure(names) + else_expr.measure(names),
+                Self::Match {
+                    subject,
+                    arms,
+                    default,
+                } => {
+                    match_parts(subject, arms, default)
+                        .map(|expr| expr.measure(names))
+                        .sum::<Size>()
+                        + match_nodes(arms.len(), default.is_none())
+                        + arms
+                            .iter()
+                            .filter(|_| default.is_none())
+                            .map(|arm| arm.pattern.measure(names))
+                            .sum()
+                }
                 Self::NoMatch { subject, patterns } => {
                     subject.measure(names) + sum(patterns, names)
                 }
@@ -2352,6 +2431,24 @@ impl ScalarExprSpec {
                 condition.deeper_than(below)
                     || then_expr.deeper_than(below)
                     || else_expr.deeper_than(below)
+            }
+            // As deep as the `if` chain it stands for. The node itself adds no
+            // level, so a formula within the bound stays within it.
+            Self::Match {
+                subject,
+                arms,
+                default,
+            } => {
+                let mut left = levels;
+                subject.deeper_than(below)
+                    || arms.iter().any(|arm| {
+                        left = left.saturating_sub(1);
+                        arm.pattern.deeper_than(left.saturating_sub(1))
+                            || arm.value.deeper_than(left)
+                    })
+                    || default
+                        .as_ref()
+                        .map_or(left < 2, |default| default.deeper_than(left))
             }
             Self::NoMatch { subject, patterns } => {
                 subject.deeper_than(below)
@@ -2520,6 +2617,37 @@ impl ScalarExprSpec {
                 then_expr: Box::new(then_expr.to_model()?),
                 else_expr: Box::new(else_expr.to_model()?),
             }),
+            Self::Match {
+                subject,
+                arms,
+                default,
+            } => {
+                let mut chain = match default {
+                    Some(default) => default.to_model()?,
+                    None => ScalarExpr::NoMatch {
+                        subject: Box::new(ScalarExpr::MatchSubject),
+                        patterns: arms
+                            .iter()
+                            .map(|arm| arm.pattern.to_model())
+                            .collect::<Result<_, _>>()?,
+                    },
+                };
+                for arm in arms.iter().rev() {
+                    chain = ScalarExpr::If {
+                        condition: Box::new(JudgmentExpr::Comparison {
+                            left: ScalarExpr::MatchSubject,
+                            op: ComparisonOp::Eq,
+                            right: arm.pattern.to_model()?,
+                        }),
+                        then_expr: Box::new(arm.value.to_model()?),
+                        else_expr: Box::new(chain),
+                    };
+                }
+                Ok(ScalarExpr::Match {
+                    subject: Box::new(subject.to_model()?),
+                    arms: Box::new(chain),
+                })
+            }
             Self::NoMatch { subject, patterns } => Ok(ScalarExpr::NoMatch {
                 subject: Box::new(subject.to_model()?),
                 patterns: patterns
@@ -3614,6 +3742,8 @@ mod expression_size_tests {
                 then_expr,
                 else_expr,
             } => judgment_nodes(condition) + scalar_nodes(then_expr) + scalar_nodes(else_expr),
+            ScalarExpr::MatchSubject => 0,
+            ScalarExpr::Match { subject, arms } => scalar_nodes(subject) + scalar_nodes(arms),
             ScalarExpr::NoMatch { subject, patterns } => {
                 scalar_nodes(subject) + patterns.iter().map(scalar_nodes).sum::<u64>()
             }

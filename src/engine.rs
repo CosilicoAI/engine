@@ -416,6 +416,9 @@ pub(crate) fn relation_construct_outside_derived_relation(construct: &str) -> Ev
     ))
 }
 
+/// Conversion never builds this; a `model::Program` built directly could.
+pub(crate) const OUTSIDE_MATCH: &str = "a match subject outside a match";
+
 pub(crate) fn describe_match_operand(expr: &ScalarExpr) -> String {
     match expr {
         ScalarExpr::Literal(value) => describe_scalar_value(value),
@@ -863,6 +866,8 @@ pub struct Engine<'a> {
     execution_trace: HashMap<CacheKey, NodeExecutionTrace>,
     trace_index: HashMap<CacheKey, NodeTraceIndex>,
     active_evaluations: Vec<CacheKey>,
+    /// The subject's value of each `match` under evaluation, innermost last.
+    match_subjects: Vec<ScalarValue>,
     /// Whether to record the per-node trace. The bulk evaluator borrows this
     /// interpreter for per-entity relation work and never reads a trace.
     tracing: bool,
@@ -1233,6 +1238,7 @@ impl<'a> Engine<'a> {
             execution_trace: HashMap::new(),
             trace_index: HashMap::new(),
             active_evaluations: Vec::new(),
+            match_subjects: Vec::new(),
             tracing,
             derived_members: HashMap::new(),
             pending_members: HashMap::new(),
@@ -2739,6 +2745,19 @@ impl<'a> Engine<'a> {
                     self.eval_scalar_expr_inner(else_expr, entity_id, period, relation_context)
                 }
             }
+            ScalarExpr::Match { subject, arms } => {
+                let value =
+                    self.eval_scalar_expr_inner(subject, entity_id, period, relation_context)?;
+                self.match_subjects.push(value);
+                let result = self.eval_scalar_expr_inner(arms, entity_id, period, relation_context);
+                self.match_subjects.pop();
+                result
+            }
+            ScalarExpr::MatchSubject => Ok(self
+                .match_subjects
+                .last()
+                .cloned()
+                .ok_or_else(|| EvalError::TypeMismatch(OUTSIDE_MATCH.to_string()))?),
             ScalarExpr::NoMatch { subject, patterns } => {
                 let value =
                     self.eval_scalar_expr_inner(subject, entity_id, period, relation_context)?;
@@ -4080,6 +4099,7 @@ fn collect_scalar_trace_references(
         | ScalarExpr::Input(_)
         | ScalarExpr::InputOrElse { .. }
         | ScalarExpr::RoleInput { .. }
+        | ScalarExpr::MatchSubject
         | ScalarExpr::PeriodStart
         | ScalarExpr::PeriodEnd => {}
         ScalarExpr::Derived(name) => derived.push(TraceReference::Routed(name.clone())),
@@ -4163,6 +4183,10 @@ fn collect_scalar_trace_references(
             collect_judgment_trace_references(condition, derived, parameters);
             collect_scalar_trace_references(then_expr, derived, parameters);
             collect_scalar_trace_references(else_expr, derived, parameters);
+        }
+        ScalarExpr::Match { subject, arms } => {
+            collect_scalar_trace_references(subject, derived, parameters);
+            collect_scalar_trace_references(arms, derived, parameters);
         }
         ScalarExpr::NoMatch { subject, patterns } => {
             collect_scalar_trace_references(subject, derived, parameters);

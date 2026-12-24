@@ -990,6 +990,14 @@ enum Else<E> {
     },
 }
 
+/// Which rules, and which scalar bodies inlined on root rows, hold an
+/// over-periods reduction. A body is answered once, however many read it.
+#[derive(Default)]
+struct Reductions {
+    rules: Vec<bool>,
+    inlined: std::cell::RefCell<HashMap<usize, bool>>,
+}
+
 /// How a failed `match` names its rule, subject and arms, rendered at compile
 /// time from the model expressions the dense plan does not keep.
 #[derive(Clone, Debug)]
@@ -1922,7 +1930,7 @@ impl DenseCompiledProgram {
             let Some(&derived_index) = self.derived_index.get(output) else {
                 return Err(EvalError::UnknownDerived(output.clone()));
             };
-            if !reduces[derived_index] {
+            if !reduces.rules[derived_index] {
                 return Err(EvalError::LifetimeOutputWithoutReduction(output.clone()));
             }
         }
@@ -1968,8 +1976,8 @@ impl DenseCompiledProgram {
     /// lifetime execution to reduction outputs only. A rule is compiled after
     /// every rule it reads, so one pass in index order sees each dependency's
     /// answer before it is needed, however long the chain.
-    fn rules_reducing_over_periods(&self) -> Vec<bool> {
-        let mut reduces = Vec::with_capacity(self.derived.len());
+    fn rules_reducing_over_periods(&self) -> Reductions {
+        let mut reduces = Reductions::default();
         for derived in &self.derived {
             let reduction = match &derived.semantics {
                 CompiledSemantics::Scalar(expr) => self.scalar_reduces_over_periods(expr, &reduces),
@@ -1977,12 +1985,12 @@ impl DenseCompiledProgram {
                     self.judgment_reduces_over_periods(expr, &reduces)
                 }
             };
-            reduces.push(reduction);
+            reduces.rules.push(reduction);
         }
         reduces
     }
 
-    fn scalar_reduces_over_periods(&self, expr: &CompiledScalarExpr, reduces: &[bool]) -> bool {
+    fn scalar_reduces_over_periods(&self, expr: &CompiledScalarExpr, reduces: &Reductions) -> bool {
         match expr {
             CompiledScalarExpr::OverPeriods { .. } => true,
             CompiledScalarExpr::Literal(_)
@@ -1993,13 +2001,21 @@ impl DenseCompiledProgram {
             CompiledScalarExpr::Derived(index) => {
                 // Earlier in index order, so already decided: a rule is
                 // compiled after every rule it reads.
-                debug_assert!(*index < reduces.len(), "a rule reads a later rule");
-                reduces.get(*index).copied().unwrap_or(false)
+                debug_assert!(*index < reduces.rules.len(), "a rule reads a later rule");
+                reduces.rules.get(*index).copied().unwrap_or(false)
             }
-            // A body inlined on root rows compiles as a current-entity
-            // expression, which refuses an over-periods reduction, and only an
-            // aggregation or a relation's predicate reads one.
-            CompiledScalarExpr::Inline(_) => false,
+            // The subject of a `match`, or a rule inlined on root rows. The
+            // latter never reduces: it compiles as a current-entity
+            // expression, which refuses that.
+            CompiledScalarExpr::Inline(index) => {
+                if let Some(&reduction) = reduces.inlined.borrow().get(index) {
+                    return reduction;
+                }
+                let body = &self.inline_scalars[*index].body;
+                let reduction = self.scalar_reduces_over_periods(body, reduces);
+                reduces.inlined.borrow_mut().insert(*index, reduction);
+                reduction
+            }
             CompiledScalarExpr::ParameterLookup { index, .. }
             | CompiledScalarExpr::IntervalTable { input: index, .. } => {
                 self.scalar_reduces_over_periods(index, reduces)
@@ -2062,7 +2078,11 @@ impl DenseCompiledProgram {
         }
     }
 
-    fn judgment_reduces_over_periods(&self, expr: &CompiledJudgmentExpr, reduces: &[bool]) -> bool {
+    fn judgment_reduces_over_periods(
+        &self,
+        expr: &CompiledJudgmentExpr,
+        reduces: &Reductions,
+    ) -> bool {
         match expr {
             CompiledJudgmentExpr::Comparison { left, right, .. } => {
                 self.scalar_reduces_over_periods(left, reduces)
@@ -2071,10 +2091,10 @@ impl DenseCompiledProgram {
             CompiledJudgmentExpr::Derived(index) => {
                 // Earlier in index order, so already decided: a rule is
                 // compiled after every rule it reads.
-                debug_assert!(*index < reduces.len(), "a rule reads a later rule");
-                reduces.get(*index).copied().unwrap_or(false)
+                debug_assert!(*index < reduces.rules.len(), "a rule reads a later rule");
+                reduces.rules.get(*index).copied().unwrap_or(false)
             }
-            // See `scalar_reduces_over_periods`.
+            // Only a rule inlined on root rows, as above.
             CompiledJudgmentExpr::Inline(_) => false,
             CompiledJudgmentExpr::And(items)
             | CompiledJudgmentExpr::Or(items)
@@ -2583,6 +2603,8 @@ struct DenseCompiler<'a> {
     related_inline_judgments: Vec<InlineBody<CompiledRelatedJudgmentExpr>>,
     /// Each inlined body's index in the table its site and kind select.
     inline_index: HashMap<InlineSite, usize>,
+    /// The inlined subject of each `match` being compiled, innermost last.
+    match_subjects: Vec<usize>,
     /// The reads of inlined bodies (each a `references` increment) made by
     /// rules, bodies and derived relations' predicates still compiling. A
     /// rule that finishes keeps its reads. So does a body once it is
@@ -2663,6 +2685,7 @@ impl<'a> DenseCompiler<'a> {
             related_inline_scalars: Vec::new(),
             related_inline_judgments: Vec::new(),
             inline_index: HashMap::new(),
+            match_subjects: Vec::new(),
             inline_reads: Vec::new(),
             pending_fallback_reads: Vec::new(),
             #[cfg(test)]
@@ -3088,6 +3111,37 @@ impl<'a> DenseCompiler<'a> {
         Ok(index)
     }
 
+    /// Compile a `match`'s arms, which read its compiled `subject` as a body
+    /// inlined at each read: once per row, however many arms compare it.
+    fn with_match_subject<E, T>(
+        &mut self,
+        bodies: fn(&mut Self) -> &mut Vec<InlineBody<E>>,
+        subject: E,
+        arms: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let table = bodies(self);
+        let index = table.len();
+        table.push(InlineBody {
+            body: subject,
+            references: 0,
+            height: 0,
+        });
+        self.match_subjects.push(index);
+        let arms = arms(self);
+        self.match_subjects.pop();
+        arms
+    }
+
+    /// A read of the innermost `match`'s subject, which is in `table`: a
+    /// `match` around an aggregation is not innermost inside it.
+    fn read_match_subject(&mut self, table: InlineTable) -> Result<usize, DenseCompileError> {
+        let index = *self.match_subjects.last().ok_or_else(|| {
+            DenseCompileError::Unsupported(crate::engine::OUTSIDE_MATCH.to_string())
+        })?;
+        self.read_inline(table, index);
+        Ok(index)
+    }
+
     /// `rule`'s scalar body on root rows, compiled once.
     fn inline_current_scalar(
         &mut self,
@@ -3440,6 +3494,17 @@ impl<'a> DenseCompiler<'a> {
                     else_expr => Else::Expr(self.compile_scalar_expr(derived_name, else_expr)?),
                 }),
             }),
+            ScalarExpr::Match { subject, arms } => {
+                let subject = self.compile_scalar_expr(derived_name, subject)?;
+                self.with_match_subject(
+                    |compiler| &mut compiler.inline_scalars,
+                    subject,
+                    |compiler| compiler.compile_scalar_expr(derived_name, arms),
+                )
+            }
+            ScalarExpr::MatchSubject => Ok(CompiledScalarExpr::Inline(
+                self.read_match_subject(InlineTable::Scalars)?,
+            )),
             ScalarExpr::NoMatch { .. } => {
                 Err(DenseCompileError::Unsupported(NO_MATCH_OUTSIDE_IF.to_string()).into())
             }
@@ -3867,6 +3932,17 @@ impl<'a> DenseCompiler<'a> {
                     }
                 }),
             }),
+            ScalarExpr::Match { subject, arms } => {
+                let subject = self.compile_related_scalar(relation_index, subject)?;
+                self.with_match_subject(
+                    |compiler| &mut compiler.related_inline_scalars,
+                    subject,
+                    |compiler| compiler.compile_related_scalar(relation_index, arms),
+                )
+            }
+            ScalarExpr::MatchSubject => Ok(CompiledRelatedScalarExpr::Inline(
+                self.read_match_subject(InlineTable::RelatedScalars)?,
+            )),
             ScalarExpr::NoMatch { .. } => Err(DenseCompileError::Unsupported(
                 NO_MATCH_OUTSIDE_IF.to_string(),
             )),
@@ -4085,6 +4161,17 @@ impl<'a> DenseCompiler<'a> {
                     )?),
                 }),
             }),
+            ScalarExpr::Match { subject, arms } => {
+                let subject = self.compile_current_scalar_expr(derived_name, entity, subject)?;
+                self.with_match_subject(
+                    |compiler| &mut compiler.inline_scalars,
+                    subject,
+                    |compiler| compiler.compile_current_scalar_expr(derived_name, entity, arms),
+                )
+            }
+            ScalarExpr::MatchSubject => Ok(CompiledScalarExpr::Inline(
+                self.read_match_subject(InlineTable::Scalars)?,
+            )),
             ScalarExpr::NoMatch { .. } => Err(DenseCompileError::Unsupported(
                 NO_MATCH_OUTSIDE_IF.to_string(),
             )),
@@ -6737,7 +6824,7 @@ struct LifetimeExecutor<'a, N: DenseNum> {
     invariant_count_context: bool,
     /// For each compiled rule, whether it reduces over periods, so a top-N
     /// count can tell whether it has a per-period value.
-    reducing_rules: Vec<bool>,
+    reducing_rules: Reductions,
 }
 
 impl<N: DenseNum> Deferring for LifetimeExecutor<'_, N> {

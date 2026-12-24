@@ -529,6 +529,8 @@ struct BulkEvaluator<'a> {
     /// The reference interpreter, built on first use, for per-entity relation
     /// aggregation.
     engine: Option<Engine<'a>>,
+    /// The subject's column of each `match` under evaluation, innermost last.
+    match_subjects: Vec<ScalarColumn>,
     /// Expression levels on the stack since the driver's current task began.
     depth: usize,
     /// The level at which a rule's pending rows are deferred to the driver
@@ -598,6 +600,7 @@ impl<'a> BulkEvaluator<'a> {
             scalar_cache: HashMap::new(),
             judgment_cache: HashMap::new(),
             engine: None,
+            match_subjects: Vec::new(),
             depth: 0,
             suspend_depth: crate::depth::suspend_depth(),
             visits: 0,
@@ -979,6 +982,22 @@ impl<'a> BulkEvaluator<'a> {
             // The fallback of a `match` without `_`: every row that reaches it
             // fails with explain's error, and any failure sends the request to
             // explain, which names the rule.
+            ScalarExpr::Match { subject, arms } => {
+                let (values, mut errors) = self.eval_scalar_expr(subject, mask)?;
+                let live = mask.without(&errors)?;
+                self.match_subjects.push(values);
+                let result = self.eval_scalar_expr(arms, &live);
+                self.match_subjects.pop();
+                let (values, arm_errors) = result?;
+                errors.absorb(arm_errors);
+                Ok((values, errors))
+            }
+            ScalarExpr::MatchSubject => match self.match_subjects.last() {
+                Some(values) => Ok((values.clone(), RowErrors::new())),
+                None => {
+                    Err(EvalError::TypeMismatch(crate::engine::OUTSIDE_MATCH.to_string()).into())
+                }
+            },
             ScalarExpr::NoMatch { subject, patterns } => {
                 let (values, mut errors) = self.eval_scalar_expr(subject, mask)?;
                 for row in mask.without(&errors)?.rows() {

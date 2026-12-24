@@ -531,6 +531,15 @@ pub enum ScalarExpr {
         then_expr: Box<ScalarExpr>,
         else_expr: Box<ScalarExpr>,
     },
+    /// A `match` that evaluates its subject once. `arms` is the chain of `if`s
+    /// that any other `match` is, with [`Self::MatchSubject`] where that one
+    /// repeats the subject.
+    Match {
+        subject: Box<ScalarExpr>,
+        arms: Box<ScalarExpr>,
+    },
+    /// The subject's value in the innermost enclosing [`Self::Match`].
+    MatchSubject,
     /// The fallback of a `match` without a `_ =>` arm: an error naming the
     /// subject's value and the arms. Lowering places it as the innermost
     /// `else` of the match's comparison chain, so an evaluation reaches it
@@ -1105,6 +1114,7 @@ fn collect_input_slots_from_scalar_expr<'a>(expr: &'a ScalarExpr, slots: &mut Ha
     match expr {
         ScalarExpr::Literal(_)
         | ScalarExpr::Derived(_)
+        | ScalarExpr::MatchSubject
         | ScalarExpr::PeriodStart
         | ScalarExpr::PeriodEnd => {}
         ScalarExpr::InputForYear { input, .. } => {
@@ -1203,6 +1213,10 @@ fn collect_input_slots_from_scalar_expr<'a>(expr: &'a ScalarExpr, slots: &mut Ha
             collect_input_slots_from_scalar_expr(then_expr, slots);
             collect_input_slots_from_scalar_expr(else_expr, slots);
         }
+        ScalarExpr::Match { subject, arms } => {
+            collect_input_slots_from_scalar_expr(subject, slots);
+            collect_input_slots_from_scalar_expr(arms, slots);
+        }
         ScalarExpr::NoMatch { subject, patterns } => {
             collect_input_slots_from_scalar_expr(subject, slots);
             for pattern in patterns {
@@ -1250,6 +1264,7 @@ fn scalar_has_relation_construct(expr: &ScalarExpr, atoms_only: bool) -> bool {
         | ScalarExpr::InputOrElse { .. }
         | ScalarExpr::Derived(_)
         | ScalarExpr::InputForYear { .. }
+        | ScalarExpr::MatchSubject
         | ScalarExpr::PeriodStart
         | ScalarExpr::PeriodEnd
         | ScalarExpr::OnlyRelated { .. } => false,
@@ -1283,6 +1298,7 @@ fn scalar_has_relation_construct(expr: &ScalarExpr, atoms_only: bool) -> bool {
                 || scalar(then_expr)
                 || scalar(else_expr)
         }
+        ScalarExpr::Match { subject, arms } => scalar(subject) || scalar(arms),
         ScalarExpr::NoMatch { subject, patterns } => scalar(subject) || patterns.iter().any(scalar),
         ScalarExpr::OverPeriods { value, n, .. } => {
             scalar(value) || n.as_ref().is_some_and(|n| scalar(n))
