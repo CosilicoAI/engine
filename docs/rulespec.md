@@ -82,10 +82,23 @@ the next version produces the ordinary missing-parameter or missing-derived-
 version error. An `effective_to` before its `effective_from` is rejected when
 the program is compiled or a compiled artifact is loaded.
 
+A derived rule with one version and no `effective_to` keeps its
+`effective_from`: a period that starts earlier gets the missing-derived-version
+error. Write `effective_from: 0001-01-01` for a rule that applies in every
+period. Bulk-fast and dense execution evaluate both branches of a conditional
+and every operand of `and` and `or`, so they also give this error when a rule is
+only in a part that explain does not reach. Inside a relation predicate,
+bulk-fast stops at the deciding operand, as explain does; dense does not. Dense
+also gives the error for a rule that a relation reads when the relation has no
+members.
+
 Explain and bulk-fast execution honor bounded derived versions directly. The
-standalone `DenseCompiledProgram` compiler continues to reject every versioned
-derived formula, including a single bounded version; callers using that surface
-must use generic execution until dated-derived dense compilation is added.
+standalone `DenseCompiledProgram` compiler accepts a derived rule with one
+version and no `effective_to`, and checks its start for each executed period.
+Lifetime execution checks a rule inside a reduction in each period, and a rule
+outside a reduction in the last supplied period. The dense compiler continues
+to reject a derived rule with several versions or an `effective_to`; callers
+must use generic execution for those.
 
 RuleSpec files must not use top-level `relations:`. Runtime predicates are
 normal rule records:

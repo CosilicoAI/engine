@@ -1164,9 +1164,9 @@ pub fn lower_module(module: &Module) -> Result<ProgramSpec, FormulaError> {
         });
     }
 
-    // Second pass: derived outputs. Single-version derived outputs use the
-    // historical semantics field; multi-version outputs also carry dated
-    // semantics for runtime period selection.
+    // Second pass: derived outputs. Every output carries its dated versions for
+    // runtime period selection. The undated semantics field repeats the last
+    // version's formula.
     let ctx = LowerCtx {
         scalars: scalar_names,
         derived: derived_names,
@@ -1202,20 +1202,19 @@ pub fn lower_module(module: &Module) -> Result<ProgramSpec, FormulaError> {
                 }
             };
         let semantics = lower_semantics(&last.expr, &dtype)?;
-        let versions = if v.values.len() > 1 || last.end.is_some() {
-            v.values
-                .iter()
-                .map(|value| {
-                    Ok(DerivedVersionSpec {
-                        effective_from: value.start,
-                        effective_to: value.end,
-                        semantics: lower_semantics(&value.expr, &dtype)?,
-                    })
+        // Every declared version keeps its dates. A single version used to be
+        // dropped here, and the rule then answered before its commencement.
+        let versions = v
+            .values
+            .iter()
+            .map(|value| {
+                Ok(DerivedVersionSpec {
+                    effective_from: value.start,
+                    effective_to: value.end,
+                    semantics: lower_semantics(&value.expr, &dtype)?,
                 })
-                .collect::<Result<Vec<DerivedVersionSpec>, FormulaError>>()?
-        } else {
-            Vec::new()
-        };
+            })
+            .collect::<Result<Vec<DerivedVersionSpec>, FormulaError>>()?;
         program.derived.push(DerivedSpec {
             id: None,
             name: v.path.clone(),
