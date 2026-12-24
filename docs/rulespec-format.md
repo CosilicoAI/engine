@@ -437,9 +437,9 @@ The rule's own keys are:
   number `key`, `lower`, `upper`, and one value for each column under
   `values`. `lower: null` or `upper: null` is an open end; leaving the key
   out is an error. `lower_inclusive` and `upper_inclusive` on a row replace
-  the table's setting for that row. Put a number of more than 15 digits in
-  quotes: YAML reads a bare one with a decimal point as a floating-point
-  number, here as under a parameter's `values`.
+  the table's setting for that row. A number keeps the digits it is written
+  with, in quotes or not, here as under a parameter's `values` and in a
+  `formula` that is only a number.
 
 The rule also takes the descriptive keys every kind has: `entity`, `period`,
 `label`, `description`, `status`, `source`, `source_url`, `sources`,

@@ -1,0 +1,244 @@
+//! A bare number in a module keeps the digits it is written with (#80). YAML
+//! reads one that has a point or an exponent as an `f64`, which drops some.
+
+use std::collections::HashMap;
+use std::str::FromStr;
+
+use axiom_rules_engine::api::{CompiledExecutionRequest, execute_compiled_request};
+use axiom_rules_engine::compile::CompiledProgramArtifact as Artifact;
+use axiom_rules_engine::dense::{
+    DenseBatchSpec, DenseColumn, DenseCompiledProgram, DenseOutputValue,
+};
+use axiom_rules_engine::model::{Period, PeriodKind};
+use axiom_rules_engine::source::{ModuleSource, SourceError};
+use proptest::prelude::*;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+/// A table, a parameter and a rule that are one number, and an interval table,
+/// each holding `number`. The second cell is an alias of the first.
+fn module(number: &str) -> String {
+    format!(
+        "format: rulespec/v1
+rules:
+  - {{name: cells, kind: parameter, dtype: Decimal, indexed_by: n, versions: [
+      {{effective_from: 2026-01-01, values: {{1: &cell {number}, 2: *cell}}}}]}}
+  - name: whole
+    kind: parameter
+    dtype: Decimal
+    versions:
+      - effective_from: 2026-01-01
+        formula: {number}
+  - {{name: rule, kind: derived, entity: Person, dtype: Decimal, period: Month,
+     effective_from: 2026-01-01, formula: {number}}}
+  - name: lookup
+    kind: derived
+    entity: Person
+    dtype: Decimal
+    period: Month
+    versions:
+      - effective_from: 2026-01-01
+        formula: cells[2]
+  - name: bands
+    kind: interval_table
+    input: x
+    boundary_dtype: Decimal
+    columns: {{rate: {{dtype: Decimal}}}}
+    versions:
+      - effective_from: 2026-01-01
+        values:
+          - {{key: 1, lower: null, upper: {number}, values: {{rate: {number}}}}}
+          - {{key: 2, lower: {number}, upper: null, values: {{rate: 0}}}}
+"
+    )
+}
+
+/// What the artifact holds in each of those places.
+fn held(artifact: &Artifact) -> Vec<Value> {
+    let program = serde_json::to_value(&artifact.program).unwrap();
+    let parameter = |index: usize| &program["parameters"][index]["versions"][0]["values"];
+    let row = |index: usize| &program["interval_tables"][0]["versions"][0]["values"][index];
+    vec![
+        parameter(0)["1"]["value"].clone(),
+        parameter(0)["2"]["value"].clone(),
+        parameter(1)["0"]["value"].clone(),
+        row(0)["upper"].clone(),
+        row(0)["values"]["rate"]["value"].clone(),
+        row(1)["lower"].clone(),
+    ]
+}
+
+/// `lookup` and `rule` in explain, fast and dense.
+fn answers(artifact: Artifact) -> Vec<Decimal> {
+    let names = ["lookup", "rule"].map(str::to_string);
+    let mut values = Vec::new();
+    for mode in ["explain", "fast"] {
+        let request: CompiledExecutionRequest = serde_json::from_value(json!({
+            "mode": mode, "dataset": {}, "queries": [{"entity_id": "p", "outputs": names,
+            "period": {"period_kind": "month", "start": "2026-01-01", "end": "2026-02-01"}}]}))
+        .unwrap();
+        let response = execute_compiled_request(artifact.clone(), request).unwrap();
+        for name in &names {
+            let output = serde_json::to_value(&response.results[0].outputs[name]).unwrap();
+            values.push(output["value"]["value"].as_str().unwrap().parse().unwrap());
+        }
+    }
+    let dense = DenseCompiledProgram::from_artifact(&artifact, Some("Person")).unwrap();
+    let date = |text: &str| text.parse().unwrap();
+    let period = Period {
+        kind: PeriodKind::Month,
+        start: date("2026-01-01"),
+        end: date("2026-02-01"),
+    };
+    let batch = DenseBatchSpec {
+        row_count: 1,
+        inputs: HashMap::new(),
+        relations: HashMap::new(),
+    };
+    let result = dense.execute(&period, batch, &names).unwrap();
+    for name in &names {
+        match &result.outputs[name] {
+            DenseOutputValue::Scalar(DenseColumn::Decimal(column)) => values.push(column[0]),
+            other => panic!("{other:?}"),
+        }
+    }
+    values
+}
+
+/// Numbers that an `f64` cannot hold, and their plain digits.
+const LOST: [(&str, &str); 9] = [
+    ("1234567890123456.75", "1234567890123456.75"),
+    // YAML and Rust print the `f64` of this one differently.
+    ("600000000000000.3", "600000000000000.3"),
+    ("0.1234567890123456789", "0.1234567890123456789"),
+    (
+        "0.1000000000000000055511151231",
+        "0.1000000000000000055511151231",
+    ),
+    ("+0.30000000000000000001", "0.30000000000000000001"),
+    (".12345678901234567891", "0.12345678901234567891"),
+    ("9007199254740993.", "9007199254740993.0"),
+    ("1.2345678901234567891e-2", "0.012345678901234567891"),
+    (".12345678901234567891E+1", "1.2345678901234567891"),
+];
+
+#[test]
+fn a_bare_number_keeps_its_digits_wherever_one_is_read() {
+    for (written, digits) in LOST {
+        let artifact = Artifact::from_rulespec_str(&module(written)).unwrap();
+        let found = held(&artifact).iter().map(canonical).collect::<Vec<_>>();
+        assert_eq!(found, vec![canonical(&json!(digits)); 6], "{written}");
+        let exact = Decimal::from_str(digits).unwrap();
+        assert_eq!(answers(artifact), [exact; 6], "{written}");
+    }
+}
+
+/// The digits of a number and the power of ten they stand at, without spare
+/// zeros, read from its text alone: `-1.50e2` is `(true, "15", 1)`.
+fn canonical(number: &Value) -> (bool, String, i64) {
+    let text = number.as_str().expect("decimal text");
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let unsigned = mantissa.trim_start_matches(['+', '-']);
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let digits = format!("{whole}{fraction}");
+    let kept = digits.trim_end_matches('0');
+    let power = exponent.parse::<i64>().unwrap() - fraction.len() as i64;
+    let power = power + (digits.len() - kept.len()) as i64;
+    let digits = kept.trim_start_matches('0').to_string();
+    (mantissa.starts_with('-'), digits, power)
+}
+
+/// A number that YAML read exactly keeps the text its artifacts already have.
+#[test]
+fn a_number_yaml_read_exactly_is_stored_as_before() {
+    for (written, stored) in [
+        ("0.10", "0.1"),
+        ("7.50", "7.5"),
+        ("1000.", "1000.0"),
+        (".5e3", "500.0"),
+        ("0.0000025", "2.5e-6"),
+        ("123456789012345.6", "123456789012345.6"),
+    ] {
+        let artifact = Artifact::from_rulespec_str(&module(written)).unwrap();
+        let mut held = held(&artifact);
+        // A formula takes no exponent, so main gives it the plain digits.
+        assert_eq!(canonical(&held.remove(2)), canonical(&json!(stored)));
+        assert_eq!(held, vec![json!(stored); 5], "{written}");
+    }
+}
+
+/// The digits do not turn a number into quoted text, which a `Text` column takes.
+#[test]
+fn a_long_number_is_still_a_number() {
+    let text = module(LOST[0].0).replace("rate: {dtype: Decimal}", "rate: {dtype: Text}");
+    let error = Artifact::from_rulespec_str(&text).unwrap_err().to_string();
+    let expected = "column `rate` holds text, not 1234567890123456.75";
+    assert!(error.contains(expected), "{error}");
+}
+
+struct Modules([(&'static str, String); 2]);
+
+impl ModuleSource for Modules {
+    fn load(&self, target: &str) -> Result<Option<String>, SourceError> {
+        let found = self.0.iter().find(|(name, _)| *name == target);
+        Ok(found.map(|(_, text)| text.clone()))
+    }
+}
+
+/// An imported module, and a composition with one.
+#[test]
+fn every_loader_keeps_the_digits() {
+    let (written, digits) = LOST[0];
+    let root = "format: rulespec/v1\nimports: ['us:policies/example/numbers']\nrules: []\n";
+    let modules = Modules([
+        ("us:policies/example/root", root.to_string()),
+        ("us:policies/example/numbers", module(written)),
+    ]);
+    let artifact = Artifact::from_rulespec_with_source(modules.0[0].0, &modules).unwrap();
+    assert_eq!(held(&artifact), vec![json!(digits); 6]);
+
+    let directory = std::env::temp_dir().join(format!("written-decimals-{}", std::process::id()));
+    let directory = directory.canonicalize().unwrap_or(directory);
+    let checkout = directory.join("rulespec-us");
+    std::fs::create_dir_all(checkout.join("us/policies/example")).unwrap();
+    std::fs::write(
+        checkout.join("us/policies/example/numbers.yaml"),
+        "format: rulespec/v1\nrules: []\n",
+    )
+    .unwrap();
+    let program = directory.join("composition.yaml");
+    let composition = module(written).replace(
+        "rules:\n",
+        "module: {kind: composition}\nimports: ['us:policies/example/numbers']\nrules:\n",
+    );
+    std::fs::write(&program, composition).unwrap();
+    let roots = axiom_rules_engine::rulespec::CanonicalRuleSpecRoots::new([&checkout]).unwrap();
+    let composed = Artifact::from_composed_rulespec_file(&program, &roots);
+    std::fs::remove_dir_all(&directory).unwrap();
+    assert_eq!(held(&composed.unwrap()), vec![json!(digits); 6]);
+}
+
+proptest! {
+    /// Whatever its digits, sign and exponent, up to what a `Decimal` holds.
+    #[test]
+    fn a_cell_holds_the_number_that_was_written(
+        whole in "[1-9][0-9]{0,17}", fraction in "[0-9]{1,10}", exponent in -9_i32..=1,
+        negative in any::<bool>(), scientific in any::<bool>(),
+    ) {
+        let sign = if negative { "-" } else { "" };
+        let exponent = if scientific { format!("e{exponent}") } else { String::new() };
+        let written = format!("{sign}{whole}.{fraction}{exponent}");
+        let artifact = Artifact::from_rulespec_str(&format!(
+            "format: rulespec/v1
+rules: [{{name: cells, kind: parameter, dtype: Decimal, indexed_by: n, versions: [
+  {{effective_from: 2026-01-01, values: {{1: {written}}}}}]}}]
+"
+        ))
+        .unwrap();
+        let program = serde_json::to_value(&artifact.program).unwrap();
+        let cell = &program["parameters"][0]["versions"][0]["values"]["1"]["value"];
+        // A whole number is stored as an integer.
+        let cell = cell.as_str().map_or_else(|| json!(cell.to_string()), |text| json!(text));
+        prop_assert_eq!(canonical(&cell), canonical(&json!(written)));
+    }
+}

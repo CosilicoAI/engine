@@ -26,7 +26,9 @@ use crate::engine::EvalError;
 use crate::formula::dtype_named;
 use crate::model::{DType, ScalarValue};
 use crate::number::{Number, read_decimal};
-use crate::rulespec::{FIRST_FORMULA_DATE, LAST_FORMULA_DATE, RuleDefinition, RuleVersion};
+use crate::rulespec::{
+    FIRST_FORMULA_DATE, LAST_FORMULA_DATE, RuleDefinition, RuleVersion, written_number,
+};
 use crate::spec::{DTypeSpec, ProgramSpec, ScalarValueSpec, SpecError, bounded_for_error};
 
 // ---------------------------------------------------------------------------
@@ -1960,7 +1962,10 @@ fn read_row(
             Value::Null => Ok(None),
             Value::Number(number) => Ok(Some(number.to_string())),
             Value::String(text) => Ok(Some(text.clone())),
-            _ => Err(at.refuse(Code::BoundType, format!("`{side}` is not a number"))),
+            _ => match written_number(value) {
+                Some(number) => Ok(Some(number.to_string())),
+                None => Err(at.refuse(Code::BoundType, format!("`{side}` is not a number"))),
+            },
         }
     };
     let inclusive = |key: &str| {
@@ -2078,6 +2083,9 @@ impl At<'_> {
             }
             _ => ScalarValueSpec::Decimal { value: text },
         };
+        if let Some(written) = written_number(value) {
+            return Ok(number(written.to_string()));
+        }
         Ok(match value {
             Value::Bool(value) => ScalarValueSpec::Bool { value: *value },
             Value::Number(value) => number(value.to_string()),

@@ -4,6 +4,23 @@ Short decision log for architecture choices. Publicly and internally, this is
 the Axiom Rules Engine; the Rust crate and executable are `axiom-rules-engine`. One
 entry per decision, most recent first.
 
+## 2026-12-24 — A bare number in a module keeps the digits it is written with
+
+**Decision.** A number without quotes under `values`, or alone in a `formula`,
+is the decimal its text spells. When YAML's `f64` holds another number, the
+loader reads the module's text again and puts the written digits in the artifact.
+A number the `f64` holds keeps the text its artifacts already have.
+
+**Why.** YAML reads a number with a point or an exponent as an `f64`, so
+`1234567890123456.75` compiled to `1234567890123456.8` without a word (#80), where
+a program supplied directly refuses such a number. Refusing would stop modules
+whose numbers are exact, and storing every number as written would change
+artifacts for spelling alone (`0.10` for `0.1`).
+
+**Consequences.** Digits past the 28th decimal place still round, as they do in
+quotes. A module that no loader reads, as when a Rust caller deserializes a
+`RulesDocument` itself, still gets YAML's number.
+
 ## 2026-12-24 — A compile lists the inputs nothing declares
 
 **Decision.** `compile` and `compile-composed` list each input that no

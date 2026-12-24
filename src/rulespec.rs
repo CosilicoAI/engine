@@ -2235,6 +2235,30 @@ impl RulesDocument {
         }
     }
 
+    /// Give each number in a formula or under `values` the digits `source`
+    /// writes ([`WrittenNumbers`]), in `raw` and in the rules read from it.
+    fn read_written_numbers(
+        &mut self,
+        source: &str,
+        raw: &mut serde_yaml::Value,
+    ) -> Result<(), RuleSpecError> {
+        use serde::de::DeserializeSeed;
+        let written = WrittenNumbers {
+            node: &mut *raw,
+            place: WrittenPlace::Module,
+        };
+        if !written.deserialize(serde_yaml::Deserializer::from_str(source))? {
+            return Ok(());
+        }
+        let rules = raw.get("rules").and_then(serde_yaml::Value::as_sequence);
+        self.rules = rules
+            .into_iter()
+            .flatten()
+            .map(|rule| serde_yaml::from_value(rule.clone()))
+            .collect::<Result<_, _>>()?;
+        Ok(())
+    }
+
     fn check_keys(&mut self, raw: &serde_yaml::Value, path: &str) -> Result<(), RuleSpecError> {
         self.check_module_keys(raw, path);
         let Some(rules) = raw.get("rules").and_then(serde_yaml::Value::as_sequence) else {
@@ -2331,6 +2355,121 @@ fn validate_recursive_corpus_contract(
     })?;
     validate_recursive_corpus_value(&value, path)?;
     Ok(value)
+}
+
+/// Reads a module's text again beside the tree YAML made of it, to put back
+/// the digits YAML lost (#80). YAML hands over a number that has a point or an
+/// exponent as an `f64`, which keeps about seventeen of them. A number that
+/// the `f64` changed becomes a [`written_number`]. Every other number stays as
+/// it was, and so does its artifact.
+struct WrittenNumbers<'t> {
+    node: &'t mut serde_yaml::Value,
+    place: WrittenPlace,
+}
+
+/// Tags a number that [`WrittenNumbers`] put in the tree, to keep it apart from
+/// quoted text. No module can write it, since a YAML tag has no space.
+const WRITTEN_NUMBER: &str = "!written number";
+
+/// The plain digits a module writes for a number that no `f64` holds.
+pub(crate) fn written_number(value: &serde_yaml::Value) -> Option<&str> {
+    match value {
+        serde_yaml::Value::Tagged(number) if number.tag == WRITTEN_NUMBER => number.value.as_str(),
+        _ => None,
+    }
+}
+
+/// Where in a module the reader is. Only a formula and what `values` holds,
+/// a map of cells or rows of them, are read as decimals.
+#[derive(Clone, Copy)]
+enum WrittenPlace {
+    Module,
+    Rule,
+    Version,
+    Decimals,
+}
+
+impl WrittenPlace {
+    fn under(self, key: &serde_yaml::Value) -> Option<Self> {
+        match (self, key.as_str()) {
+            (Self::Decimals, _) => Some(Self::Decimals),
+            (Self::Module, Some("rules")) => Some(Self::Rule),
+            (Self::Rule, Some("versions")) => Some(Self::Version),
+            (Self::Rule | Self::Version, Some("formula")) | (Self::Version, Some("values")) => {
+                Some(Self::Decimals)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for WrittenNumbers<'_> {
+    /// Whether any number changed.
+    type Value = bool;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, text: D) -> Result<bool, D::Error> {
+        match self.node {
+            serde_yaml::Value::Mapping(_) => text.deserialize_map(self),
+            serde_yaml::Value::Sequence(_) => text.deserialize_seq(self),
+            serde_yaml::Value::Number(number) if number.is_f64() => text.deserialize_str(self),
+            _ => serde::de::IgnoredAny::deserialize(text).map(|_| false),
+        }
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for WrittenNumbers<'_> {
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("the module YAML read before")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut text: A) -> Result<bool, A::Error> {
+        let mut changed = false;
+        for (key, node) in self.node.as_mapping_mut().into_iter().flatten() {
+            text.next_key::<serde::de::IgnoredAny>()?;
+            changed |= match self.place.under(key) {
+                Some(place) => text.next_value_seed(WrittenNumbers { node, place })?,
+                None => text.next_value::<serde::de::IgnoredAny>().map(|_| false)?,
+            };
+        }
+        Ok(changed)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut text: A) -> Result<bool, A::Error> {
+        let mut changed = false;
+        for node in self.node.as_sequence_mut().into_iter().flatten() {
+            let place = self.place;
+            changed |= text.next_element_seed(WrittenNumbers { node, place })? == Some(true);
+        }
+        Ok(changed)
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<bool, E> {
+        // YAML also takes `.5e3` and `1.e3`, which `read_decimal` does not, so
+        // the point gets a digit on each side.
+        let (mantissa, exponent) = text.split_at(text.find(['e', 'E']).unwrap_or(text.len()));
+        let digits = mantissa.trim_start_matches(['+', '-']);
+        let sign = &mantissa[..mantissa.len() - digits.len()];
+        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+        let fraction = if fraction.is_empty() { "0" } else { fraction };
+        let Some(written) = read_decimal(&format!("{sign}0{whole}.{fraction}{exponent}")) else {
+            return Ok(false);
+        };
+        // The text that artifacts hold. Rust prints some `f64`s otherwise.
+        let read = match &*self.node {
+            serde_yaml::Value::Number(number) => read_decimal(&number.to_string()),
+            _ => None,
+        };
+        if read == Some(written) {
+            return Ok(false);
+        }
+        *self.node = serde_yaml::Value::Tagged(Box::new(serde_yaml::value::TaggedValue {
+            tag: serde_yaml::value::Tag::new(WRITTEN_NUMBER),
+            value: serde_yaml::Value::String(written.to_string()),
+        }));
+        Ok(true)
+    }
 }
 
 fn validate_recursive_corpus_value(
@@ -2517,8 +2656,9 @@ pub fn lower_rulespec_str_with_options(
     reject_removed_extends(source, "<memory>")?;
     reject_removed_schema_discriminator(source, "<memory>")?;
     reject_atomic_metadata_declarations(source, "<memory>")?;
-    let raw = validate_recursive_corpus_contract(source, "<memory>")?;
+    let mut raw = validate_recursive_corpus_contract(source, "<memory>")?;
     let mut document: RulesDocument = serde_yaml::from_str(source)?;
+    document.read_written_numbers(source, &mut raw)?;
     document.check_keys(&raw, "<memory>")?;
     drop(raw);
     document.validate_atomic_module_metadata("<memory>")?;
@@ -2589,9 +2729,10 @@ pub fn load_composed_rulespec_file_with_options(
         error,
     })?;
     validate_composed_program_discriminator(path, &source)?;
-    let raw = validate_recursive_corpus_contract(&source, &path.display().to_string())?;
+    let mut raw = validate_recursive_corpus_contract(&source, &path.display().to_string())?;
 
     let mut document: RulesDocument = serde_yaml::from_str(&source)?;
+    document.read_written_numbers(&source, &mut raw)?;
     document.check_keys(&raw, &path.display().to_string())?;
     drop(raw);
     document.validate_module_metadata(&path.display().to_string())?;
@@ -2739,13 +2880,14 @@ fn load_rulespec_document_from_source(
         #[cfg(feature = "fs")]
         ModuleSurface::Composed => validate_composed_dependency_metadata(&text, target)?,
     }
-    let raw = validate_recursive_corpus_contract(&text, target)?;
+    let mut raw = validate_recursive_corpus_contract(&text, target)?;
     context.stack.push(target.to_string());
     let mut document: RulesDocument =
         serde_yaml::from_str(&text).map_err(|error| RuleSpecError::ModuleYaml {
             target: target.to_string(),
             error,
         })?;
+    document.read_written_numbers(&text, &mut raw)?;
     document.check_keys(&raw, target)?;
     drop(raw);
     match surface {
@@ -6394,9 +6536,12 @@ where
         serde_yaml::Value::String(value) => Ok(Some(value)),
         serde_yaml::Value::Bool(value) => Ok(Some(value.to_string())),
         serde_yaml::Value::Number(value) => Ok(Some(value.to_string())),
-        other => Err(serde::de::Error::custom(format!(
-            "expected scalar string-like value, got {other:?}"
-        ))),
+        other => match written_number(&other) {
+            Some(number) => Ok(Some(number.to_string())),
+            None => Err(serde::de::Error::custom(format!(
+                "expected scalar string-like value, got {other:?}"
+            ))),
+        },
     }
 }
 
@@ -6484,9 +6629,14 @@ fn scalar_value_from_yaml<E: serde::de::Error>(
                 Ok(ScalarValueSpec::Text { value })
             }
         }
-        other => Err(serde::de::Error::custom(format!(
-            "expected scalar parameter value, got {other:?}"
-        ))),
+        other => match written_number(&other) {
+            Some(number) => Ok(ScalarValueSpec::Decimal {
+                value: number.to_string(),
+            }),
+            None => Err(serde::de::Error::custom(format!(
+                "expected scalar parameter value, got {other:?}"
+            ))),
+        },
     }
 }
 
