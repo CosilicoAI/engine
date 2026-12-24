@@ -78,11 +78,17 @@ records such as `proof` inside rule `metadata`. The keys that only an interval
 table takes (`input`, `boundary_dtype`, `rows`, `columns` and `allow_gaps`) are
 unknown on a rule of any other kind.
 
-A rule may fail to lower because it lacks something it must declare: its `kind`,
-a formula version, a start date, `indexed_by`, its relation block, or a field of
-that block. That error also lists the rule's unknown keys, since a misspelled or
-misplaced key is often the cause. Other errors about a rule, such as an
-unsupported kind or a formula that does not parse, do not list them.
+When lowering fails, a missing declaration error that carries unknown keys
+lists them for that rule in that module. Other lowering failures print the
+keys to standard error and keep their original Rust error variant. A failure
+while lowering a single rule reports that rule's keys. A failure involving
+the merged program, such as a `sets` mismatch, can report keys from several
+modules. Strict validation includes the keys in its diagnostic report.
+If a table version lacks values, the error also names unknown keys in that
+version.
+
+Rust callers using struct literals should account for `RuleDefinition.metadata`
+and the public, doc-hidden `RulesDocument.key_diagnostics` field.
 
 The `compile` and `compile-composed` commands print the warning when the compile
 succeeds. A module that lowers and then fails to compile gives only the compile
@@ -873,11 +879,11 @@ imported module target before asking `ModuleSource` to load it or attaching
 it to any rules. The qualified id, including the module target, must also
 fit. The engine checks merged declarations before lowering formulas and
 checks inferred input slots when measuring the resulting expressions. Name
-errors show up to the first 64 bytes, ending on a whole character. When a
-diagnostic quotes a module target, import, invalid relation reference,
+errors show up to the first 64 bytes, ending on a whole character. Other
+diagnostics that quote a module target, import, invalid relation reference,
 corpus citation path, interpretation id or field, source digest, public
 rule id, artifact key, engine commit or decimal literal longer than 1,024
-bytes, it shows a prefix of up to 64 bytes and the total byte length.
+bytes show a prefix of up to 64 bytes and the total byte length.
 
 A formula nests at most 128 levels (`rulespec::MAX_FORMULA_DEPTH`). A deeper
 one fails with `formula nests more than 128 levels deep; split it into
@@ -934,8 +940,8 @@ version and derived relation predicate using the ids its reads resolve to.
 This includes imported names and reads inside aggregate predicates. A
 member alias resolves directly to its filter's id. Derived relation bodies
 skip aliases. A read that stays as written or fails resolution costs its
-original byte length. If the expression fits, a failed lookup reports the
-usual relation error. A refusal leaves all names unchanged.
+original byte length. If every expression fits, a failed lookup reports
+the usual relation error. A refusal leaves all names unchanged.
 
 Before the first `sets` copy, the engine checks the bound expressions.
 It counts each selected-year input at its qualified `<module>#input.<slot>`

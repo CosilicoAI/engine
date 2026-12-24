@@ -1,3 +1,8 @@
+//! Rust callers constructing RuleSpec structs with literals must account for
+//! both `RuleDefinition.metadata` and the public, doc-hidden
+//! `RulesDocument.key_diagnostics`. The latter holds loader diagnostics and
+//! is not part of the compiled program.
+
 use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 

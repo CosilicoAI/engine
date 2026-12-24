@@ -726,7 +726,7 @@ fn dense_sum_related_over_derived_matches_explain_mode() {
 }
 
 #[test]
-fn rulespec_bounds_declarations_before_rewriting_member_aliases() {
+fn rulespec_limits_relation_rule_and_input_names_to_1024_bytes() {
     use axiom_rules_engine::rulespec::RulesDocument;
 
     let document = || serde_yaml::from_str::<RulesDocument>(FILTERED_ENTITY_RULESPEC).unwrap();
