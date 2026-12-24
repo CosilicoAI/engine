@@ -1431,10 +1431,10 @@ impl DerivedSpec {
 }
 
 /// Refuse a version that ends before it starts, and two that both claim a date:
-/// they start together, or one states an end on or after the other's start. A
-/// version without an end claims only its start: a later one takes over from it
-/// by starting later. `same` tells whether two versions, by position, say the
-/// same, which leaves nothing to choose.
+/// they start together, or one states an end on or after the other's later
+/// start. A version without an end claims only its start: a later one takes over
+/// from it by starting later. `same` tells whether two versions, by position,
+/// say the same, which leaves nothing to choose.
 fn validate_effective_ranges(
     rule: &str,
     versions: impl IntoIterator<Item = (NaiveDate, Option<NaiveDate>)>,

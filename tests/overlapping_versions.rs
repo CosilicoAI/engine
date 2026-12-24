@@ -180,3 +180,193 @@ proptest! {
         }
     }
 }
+
+/// The value of `amount` on `date`, answered by `mode` itself: a fast request
+/// that falls back to explain fails here.
+fn amount_on(mode: &str, versions: &[Dates<'_>], date: &str) -> Result<Value, String> {
+    let artifact = compile("derived", versions).map_err(|error| error.to_string())?;
+    let program = serde_json::to_value(&artifact.program).unwrap();
+    let mut asked = request(&program, date);
+    asked.mode = serde_json::from_value(json!(mode)).unwrap();
+    let response = execute_request(asked).map_err(|error| error.to_string())?;
+    let metadata = &response.metadata;
+    assert_eq!(metadata.actual_mode, metadata.requested_mode, "{date}");
+    let output = serde_json::to_value(&response.results[0].outputs["amount"]).unwrap();
+    Ok(output["value"]["value"].clone())
+}
+
+/// A parameter is checked by its own call, not by the derived rule's.
+#[test]
+fn a_requests_program_with_a_clashing_parameter_is_refused() {
+    let clash = program("parameters", &[("2026-01-01", None), ("2026-01-01", None)]);
+    let clash = serde_json::to_value(clash).unwrap();
+    let error = execute_request(request(&clash, "2026-01-01")).unwrap_err();
+    assert!(
+        error.to_string().contains("two versions for 2026-01-01"),
+        "{error}"
+    );
+}
+
+/// The version that overlaps is not the neighbour: an equal, shorter version
+/// sits between. A check of neighbours only would let this through.
+#[test]
+fn an_equal_version_between_does_not_hide_an_overlap() {
+    let mut program = program(
+        "parameters",
+        &[
+            ("2025-01-01", Some("2025-12-31")),
+            ("2025-03-01", Some("2025-04-30")),
+            ("2025-06-01", None),
+        ],
+    );
+    let versions = &mut program.parameters[0].versions;
+    versions[1].values = versions[0].values.clone();
+    let error = CompiledProgramArtifact::compile(program)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("starts on 2025-01-01 and ends on 2025-12-31, another on 2025-06-01"),
+        "{error}"
+    );
+}
+
+/// Versions that meet, one ending the day before the next starts, are fine,
+/// and each date reads its own.
+#[test]
+fn versions_that_meet_are_accepted() {
+    let versions = [("2026-07-01", None), ("2026-01-01", Some("2026-06-30"))];
+    compile("parameters", &versions).unwrap();
+    for mode in ["explain", "fast"] {
+        for (date, value) in [("2026-06-30", 2), ("2026-07-01", 1)] {
+            assert_eq!(
+                amount_on(mode, &versions, date).unwrap(),
+                json!(value),
+                "{mode} {date}"
+            );
+        }
+        let error = amount_on(mode, &versions, "2025-12-31").unwrap_err();
+        assert!(
+            error.contains("no formula version at 2025-12-31"),
+            "{mode}: {error}"
+        );
+    }
+}
+
+/// Fast picks its version by its own call, so it is asked as well as explain.
+#[test]
+fn fast_reads_an_interrupted_open_version_as_explain_does() {
+    let versions = [("2025-01-01", None), ("2026-01-01", Some("2026-06-30"))];
+    for (date, value) in [
+        ("2025-12-31", 1),
+        ("2026-01-01", 2),
+        ("2026-06-30", 2),
+        ("2026-07-01", 1),
+    ] {
+        for mode in ["explain", "fast"] {
+            assert_eq!(
+                amount_on(mode, &versions, date).unwrap(),
+                json!(value),
+                "{mode} {date}"
+            );
+        }
+    }
+}
+
+/// An end before its own start keeps its own error, beside a clash too.
+#[test]
+fn an_end_before_the_start_is_still_its_own_error() {
+    for kind in ["parameters", "derived"] {
+        let versions = [("2026-05-01", None), ("2026-05-01", Some("2026-04-30"))];
+        assert!(
+            matches!(
+                compile(kind, &versions),
+                Err(CompileError::Spec(SpecError::InvalidEffectiveRange { .. }))
+            ),
+            "{kind}"
+        );
+    }
+}
+
+/// Two declarations of one parameter that meet both stay. Where they overlap
+/// with different values, the merge refuses them with its own error.
+#[test]
+fn merging_two_declarations_answers_as_before() {
+    let merged = |first: Dates<'_>, second: Dates<'_>| {
+        let mut both = program("parameters", &[first]);
+        // `program` gives version `i` the value `i + 1`, so this one holds 2.
+        let mut other = program("parameters", &[("2000-01-01", Some("2000-01-01")), second]);
+        other.parameters[0].versions.remove(0);
+        both.parameters.append(&mut other.parameters);
+        CompiledProgramArtifact::compile(both)
+    };
+    let artifact = merged(("2025-01-01", Some("2025-12-31")), ("2026-01-01", None)).unwrap();
+    assert_eq!(artifact.program.parameters[0].versions.len(), 2);
+    for (first, second) in [
+        (("2025-01-01", None), ("2026-01-01", None)),
+        (("2025-01-01", None), ("2025-01-01", None)),
+        (("2025-01-01", Some("2026-01-01")), ("2026-01-01", None)),
+    ] {
+        assert!(
+            matches!(
+                merged(first, second),
+                Err(CompileError::ConflictingParameterDeclarations { .. })
+            ),
+            "{first:?} {second:?}"
+        );
+    }
+}
+
+/// A module still meets the loader's own error, which names the rule's file.
+#[test]
+fn a_module_keeps_the_loaders_error() {
+    let module = |first: &str| {
+        format!(
+            "format: rulespec/v1
+rules:
+  - name: amount
+    kind: derived
+    entity: Person
+    dtype: Integer
+    period: Year
+    versions:
+      - {first}
+        formula: 1
+      - effective_from: 2026-01-01
+        formula: 2
+"
+        )
+    };
+    for (first, message) in [
+        (
+            "effective_from: 2026-01-01",
+            "more than one version effective from 2026-01-01",
+        ),
+        (
+            "effective_from: 2025-01-01\n        effective_to: 2026-01-01",
+            "overlapping explicit version ranges",
+        ),
+    ] {
+        let error = CompiledProgramArtifact::from_rulespec_str(&module(first)).unwrap_err();
+        assert!(matches!(error, CompileError::RuleSpec { .. }), "{error:?}");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    CompiledProgramArtifact::from_rulespec_str(&module(
+        "effective_from: 2025-01-01\n        effective_to: 2025-12-31",
+    ))
+    .unwrap();
+}
+
+/// A stored artifact whose parameter was edited to clash no longer loads.
+#[test]
+fn a_stored_parameter_clash_is_refused_on_load() {
+    let versions = [("2025-01-01", Some("2025-12-31")), ("2026-01-01", None)];
+    let artifact = compile("parameters", &versions).unwrap();
+    let mut stored = serde_json::to_value(&artifact).unwrap();
+    CompiledProgramArtifact::from_json_str(&stored.to_string()).unwrap();
+    stored["program"]["parameters"][0]["versions"][0]["effective_to"] = json!("2026-01-01");
+    let error = CompiledProgramArtifact::from_json_str(&stored.to_string()).unwrap_err();
+    assert!(
+        error.to_string().contains("two versions for 2026-01-01"),
+        "{error}"
+    );
+}

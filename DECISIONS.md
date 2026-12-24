@@ -13,7 +13,7 @@ program all check it. A later version still takes over from one with no end, and
 the open one applies again after a bounded later one ends.
 
 **Why.** The last version listed won an equal start in silence, so its order
-changed a result (#124). The RuleSpec loader has refused both since #179, but a
+changed a result (#124). The RuleSpec loader has refused both since #130, but a
 stored artifact or a program supplied directly was not checked. Interval tables
 already had this rule.
 

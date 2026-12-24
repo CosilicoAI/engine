@@ -180,7 +180,9 @@ kind, such as a monthly calculation over complete annual observations.
 V2 selects every compiled derived formula and parameter-table version at
 `calculation_period.start`. Effective bounds are inclusive, and the active
 version with the latest start is selected. Compiling a program and loading an
-artifact refuse versions that claim the same date with different content. No active version is an error; explicit versions never fall back to a base formula.
+artifact refuse versions of one rule that claim the same date, except a
+parameter's versions that hold the same values. No active version is an error;
+explicit versions never fall back to a base formula.
 The whole selected parameter table governs all lookups. A missing historical key
 does not borrow from an older table. An
 [interval table](rulespec-format.md#interval-tables) is selected in the same
