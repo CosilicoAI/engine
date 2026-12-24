@@ -12,8 +12,10 @@ import yaml
 from axiom_rules_engine import AxiomRulesEngine, CompiledDenseProgram
 from axiom_rules_engine.cli import main
 from axiom_rules_engine.concepts import (
+    _formula_tokens,
     _infer_input_names,
     _parse_formula,
+    _without_outer_parentheses,
     discover_concepts,
     search_concepts,
     show_concept,
@@ -1732,6 +1734,109 @@ rules:
 
 
 @needs_binary
+@pytest.mark.parametrize(
+    ("label", "word", "kept"),
+    [
+        (spelling, word, kept)
+        for word in ("TRUE", "FALSE", "null", "Null", "NULL")
+        for spelling, kept in [
+            (word, False),
+            (f"'{word}'", True),
+            (f'"{word}"', True),
+            (f"!!str {word}", True),
+        ]
+    ]
+    + [("on", "on", True), ("tRUE", "tRUE", True), ("", "null", False)],
+)
+def test_a_bare_boolean_or_null_label_is_read_as_the_engine_reads_it(
+    tmp_path: Path, label: str, word: str, kept: bool
+) -> None:
+    # `TRUE` is the label `true` and `null` is none, so the import's rule is read.
+    root = canonical_root(tmp_path)
+    write_module(root, "leaf", {word: "earnings + 0"})
+    path = write_rulespec(
+        root,
+        "us/policies/top.yaml",
+        f"""
+format: rulespec/v1
+imports: ['us:policies/leaf']
+rules:
+  - name: amount
+    kind: parameter
+    dtype: Money
+    indexed_by: {label}
+    versions:
+      - effective_from: '2026-01-01'
+        formula: '3'
+  - name: total
+    kind: derived
+    entity: Household
+    dtype: Money
+    period: Month
+    versions:
+      - effective_from: '2026-01-01'
+        formula: {word} + wages
+""",
+    )
+
+    inputs = {word, "wages"} if kept else {"wages"}
+    assert module_inputs(root, "top") == inputs
+    # The label `true` is a request name that no formula reads.
+    requested = requested_inputs(root, path, "top", tmp_path / "artifact.json")
+    assert requested - {"true", "false"} == inputs
+
+
+@needs_binary
+@pytest.mark.parametrize("literal", ["35", '"a"', "true"])
+@pytest.mark.parametrize("pairs", [0, 1, 115, 127, 128])
+def test_an_imported_literal_is_a_parameter_however_deep_its_parentheses(
+    tmp_path: Path, literal: str, pairs: int
+) -> None:
+    root = canonical_root(tmp_path)
+    members, rate = IMPORTED_RULES[0], dict(IMPORTED_RULES[1])
+    formula = "(" * pairs + literal + ")" * pairs
+    rate["versions"] = [{"effective_from": "2026-01-01", "formula": formula}]
+    write_module(root, "leaf", {}, rules=[rate])
+    path = write_module(
+        root,
+        "top",
+        {"total": "sum(members.rate)"},
+        imports=["us:policies/leaf"],
+        rules=[members],
+    )
+
+    # A related field reads an input of its name unless a derived rule has it.
+    if pairs < 128:
+        assert module_inputs(root, "top") == {"rate"}
+        requested = requested_inputs(root, path, "top", tmp_path / "artifact.json")
+        assert requested == {"rate"}
+    else:
+        with pytest.raises(RuntimeError, match="nests more than 128 levels deep"):
+            requested_inputs(root, path, "top", tmp_path / "artifact.json")
+
+
+@pytest.mark.parametrize(
+    ("formula", "stripped"),
+    [
+        ("((a))", "a"),
+        ("(a) + (b)", "(a) + (b)"),
+        ("((a) + (b))", "(a) + (b)"),
+        ("(a", "(a"),
+        ("a)", "a)"),
+        ("(a))", "(a))"),
+        ("()", ""),
+        ("", ""),
+        ("(" * 127 + "a" + ")" * 127, "a"),
+        ("(" * 128 + "a" + ")" * 128, "(" * 128 + "a" + ")" * 128),
+    ],
+)
+def test_only_parentheses_around_the_whole_formula_are_stripped(
+    formula: str, stripped: str
+) -> None:
+    assert _without_outer_parentheses(_formula_tokens(formula)) == _formula_tokens(stripped)
+
+
+@needs_binary
 @pytest.mark.parametrize("label", [["size"], {"size": 1}])
 def test_a_label_that_is_not_one_value_is_refused(tmp_path: Path, label: object) -> None:
     root = canonical_root(tmp_path)
@@ -1956,7 +2061,7 @@ def test_concepts_skip_a_root_level_programs_folder(tmp_path: Path) -> None:
 
 
 @needs_binary
-@pytest.mark.parametrize("case", ["file", "symlink", "nested symlink", "fifo", "name", "case"])
+@pytest.mark.parametrize("case", ["file", "symlink", "nested symlink", "file symlink", "fifo", "name", "case"])
 def test_concepts_refuse_the_programs_folder_the_engine_refuses(
     tmp_path: Path, case: str
 ) -> None:
@@ -1973,6 +2078,10 @@ def test_concepts_refuse_the_programs_folder_the_engine_refuses(
         case "nested symlink":
             (programs / "us").mkdir(parents=True)
             (programs / "us/snap").symlink_to(elsewhere)
+        case "file symlink":
+            programs.mkdir()
+            (elsewhere / "spec.yaml").write_text("")
+            (programs / "spec.yaml").symlink_to(elsewhere / "spec.yaml")
         case "fifo":
             programs.mkdir()
             os.mkfifo(programs / "pipe")
@@ -1989,6 +2098,7 @@ def test_concepts_refuse_the_programs_folder_the_engine_refuses(
         "file": "must be a directory",
         "symlink": "symlink is forbidden",
         "nested symlink": "symlink is forbidden",
+        "file symlink": "symlink is forbidden",
         "fifo": "special path is forbidden",
         "name": "non-UTF-8 path is forbidden",
         "case": "case-aliased reserved path is forbidden",

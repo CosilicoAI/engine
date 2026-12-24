@@ -61,6 +61,11 @@ FORMULA_KEYWORDS = {
     "to",
     "true",
 }
+# The bare words `serde_yaml` reads as booleans. PyYAML reads others too.
+YAML_BOOLEANS = {"FALSE", "False", "TRUE", "True", "false", "true"}
+# `MAX_FORMULA_DEPTH` in src/formula.rs. A literal is one level, so the engine
+# reads at most one pair of parentheses fewer around it.
+MAX_FORMULA_DEPTH = 128
 BOOLEAN_KEYWORDS = {"False", "True", "false", "true"}
 COMPARISONS = ("<", ">", "<=", ">=", "==", "!=")
 PREDICATE_TERMS = {"anchor", "candidate"}
@@ -807,12 +812,31 @@ def _parse_formula(formula: Any) -> _ParsedFormula:
     elif isinstance(formula, (bool, int)):
         formula = str(formula)
     tokens = _formula_tokens(formula) if isinstance(formula, str) else []
-    parser = _FormulaParser(tokens)
+    parser = _FormulaParser(_without_outer_parentheses(tokens))
     try:
         expr = parser.parse_formula()
     except (_FormulaRefused, RecursionError):
         expr = None
     return _ParsedFormula(tokens, expr, parser.variables)
+
+
+def _without_outer_parentheses(tokens: list[str]) -> list[str]:
+    """``tokens`` without the parentheses around the whole formula. The parser
+    recurses into each pair, and Python's stack would end before the engine's
+    bound does. More pairs than the engine reads are left as they are."""
+    opened: list[int] = []
+    closes: dict[int, int] = {}
+    for position, token in enumerate(tokens):
+        if token == "(":
+            opened.append(position)
+        elif token == ")" and opened:
+            closes[opened.pop()] = position
+    pairs = 0
+    while closes.get(pairs) == len(tokens) - 1 - pairs:
+        pairs += 1
+    if pairs >= MAX_FORMULA_DEPTH:
+        return tokens
+    return tokens[pairs : len(tokens) - pairs]
 
 
 def _formula_inputs(
@@ -1147,14 +1171,21 @@ def _read_by_name(name: str, scope: _FormulaScope, inputs: set[str]) -> None:
 
 
 class _RuleSpecLoader(yaml.SafeLoader):
-    """`yaml.SafeLoader`, but a table's `indexed_by` label keeps its spelling. The
-    engine reads a bare `on`, `off`, `yes` or `no` as that word, not a boolean."""
+    """`yaml.SafeLoader`, but it reads an `indexed_by` label as the engine does
+    (`deserialize_optional_string_like` in src/rulespec.rs): a null is no label,
+    `TRUE` is the text `true`, and a bare `on`, `off`, `yes` or `no` is a word.
+    Any other label keeps its spelling."""
 
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
         mapping = super().construct_mapping(node, deep=deep)
         for key, value in node.value:
             if key.value == "indexed_by":
-                mapping["indexed_by"] = value.value
+                label = value.value
+                if value.tag == "tag:yaml.org,2002:null":
+                    label = None
+                elif value.tag == "tag:yaml.org,2002:bool" and label in YAML_BOOLEANS:
+                    label = label.lower()
+                mapping["indexed_by"] = label
         return mapping
 
 
