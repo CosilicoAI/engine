@@ -266,6 +266,62 @@ def test_a_deep_formula_can_hold_the_clients_own_value(position: int) -> None:
     assert Decimal(result.outputs[f"{MODULE}#total"].value.value) == 3 * 127 + 123
 
 
+def _lying(kind: type, base: type, **body: object) -> type:
+    """A subclass of ``base`` that says it equals ``kind``."""
+    meta = type(
+        "_Liar",
+        (type(base),),
+        {
+            "__eq__": lambda cls, other: other is kind,
+            "__hash__": lambda cls: hash(kind),
+        },
+    )
+    return meta("Impostor", (base,), {"__module__": __name__, **body})
+
+
+@pytest.mark.parametrize("kind", [str, int, float, bool, type(None), date, list, tuple])
+def test_a_class_that_claims_to_equal_a_plain_type_is_refused(kind: type) -> None:
+    impostor = _lying(kind, dict if kind in (list, tuple) else str)
+    assert impostor == kind and impostor is not kind
+    with pytest.raises(ValueError, match="only plain JSON values.*not Impostor"):
+        _request_json(_deep_request(BOUND, note=impostor()))
+
+
+@pytest.mark.parametrize("kind", [str, int])
+def test_a_key_whose_class_claims_to_equal_a_plain_type_is_refused(kind: type) -> None:
+    key = _lying(kind, str)("a")
+    with pytest.raises(ValueError, match="only plain JSON values"):
+        _request_json(_deep_request(BOUND, note={key: 1}))
+
+
+def test_a_model_whose_class_claims_to_equal_the_clients_own_is_refused() -> None:
+    impostor = _lying(ScalarValue, _Cents)
+    assert impostor in {ScalarValue}
+    with pytest.raises(ValueError, match="only plain JSON values.*not Impostor"):
+        _request_json(_deep_request(BOUND, note=impostor(value=12_345)))
+
+
+def test_the_size_counts_every_value_that_is_written() -> None:
+    # The dictionary, the list and its two numbers, and the None.
+    assert _plain_size({"a": [1, 2], "b": None}, {}) == 5
+    # The outer list, and the inner list and its two numbers, twice.
+    shared = [1, 2]
+    assert _plain_size([shared, shared], {}) == 7
+    # The model and its two fields.
+    assert _plain_size(ScalarValue(kind="integer", value=1), {}) == 3
+
+
+@pytest.mark.parametrize("hidden", ["1", "NaN", '"\\ud800"'])
+def test_a_deep_artifact_that_repeats_a_key_is_refused(hidden: str) -> None:
+    deep = "[" * 300 + "]" * 300
+    for text in (
+        f'{{"deep": {deep}, "twice": {hidden}, "twice": 1}}',
+        f'{{"deep": {deep}, "inner": {{"twice": {hidden}, "twice": 1}}}}',
+    ):
+        with pytest.raises(ValueError, match="the artifact repeats the key 'twice'"):
+            _read_compiled(text)
+
+
 def test_the_size_cap_is_the_most_a_deep_request_holds(monkeypatch) -> None:
     request = _deep_request(BOUND)
     size = _plain_size(request, {})

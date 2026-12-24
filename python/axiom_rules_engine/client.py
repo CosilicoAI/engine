@@ -80,8 +80,8 @@ def _request_json(request: BaseModel) -> str:
 _MAX_DEEP_VALUES = 50_000_000
 
 
-# The client's own models, by identity: only these write in Python as in JSON.
-_MODELS = frozenset(
+# The client's own models: only these write in Python as in JSON.
+_MODELS = tuple(
     model
     for model in vars(models).values()
     if isinstance(model, type) and issubclass(model, BaseModel)
@@ -96,22 +96,33 @@ def _plain(value: date | BaseModel) -> object:
     return value.model_dump(exclude_none=True)
 
 
+def _is_any(kind: type, types: tuple[type, ...]) -> bool:
+    """Whether ``kind`` is one of ``types`` itself. ``in`` would also ask the
+    class whether it equals one, and a class can answer what it likes."""
+    return any(kind is each for each in types)
+
+
 def _plain_size(value: object, sizes: dict[int, int]) -> int:
-    """Count the values ``value`` writes, and refuse one that pydantic's JSON
-    and the standard library's could write differently. Exact types only: a
-    subclass or another model may have a serializer of its own, and pydantic has
-    by now used up any iterator. ``sizes`` keeps each container's count by its
-    id, so a shared one is walked once."""
+    """Count the values in ``value``, and refuse one that pydantic's JSON and the
+    standard library's could write differently. Exact types only: a subclass or
+    another model may have a serializer of its own, and pydantic has by now used
+    up any iterator.
+
+    A list, dictionary or model counts as one, plus what each of its items or
+    fields counts. Keys don't count, and a field that is ``None`` does. A shared
+    part counts each time it appears, as it is written, but is walked once:
+    ``sizes`` keeps each container's count by its id.
+    """
     kind = type(value)
-    if kind in (str, int, float, bool, type(None), date):
+    if _is_any(kind, (str, int, float, bool, type(None), date)):
         return 1
     if id(value) in sizes:
         return sizes[id(value)]
-    if kind in (list, tuple):
+    if _is_any(kind, (list, tuple)):
         children = value
-    elif kind is dict and all(type(key) in (str, int) for key in value):
+    elif kind is dict and all(_is_any(type(key), (str, int)) for key in value):
         children = value.values()
-    elif kind in _MODELS:
+    elif _is_any(kind, _MODELS):
         children = [*vars(value).values(), *(value.model_extra or {}).values()]
     else:
         raise ValueError(
@@ -125,6 +136,19 @@ def _plain_size(value: object, sizes: dict[int, int]) -> int:
     return size
 
 
+class _RepeatedKey(ValueError):
+    pass
+
+
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    held: dict[str, object] = {}
+    for key, value in pairs:
+        if key in held:
+            raise _RepeatedKey(f"the artifact repeats the key {key[:64]!r} in one object")
+        held[key] = value
+    return held
+
+
 def _read_compiled(text: str) -> CompiledProgram:
     """Read an artifact, however deep its program nests. Pydantic's own JSON
     reader stops at about 200 levels, and the standard library's doesn't."""
@@ -134,10 +158,13 @@ def _read_compiled(text: str) -> CompiledProgram:
         if "recursion limit exceeded" not in str(error.errors()[0].get("ctx")):
             raise
         try:
-            artifact = json.loads(text)
+            # A repeated key would hide its first value from the checks below.
+            artifact = json.loads(text, object_pairs_hook=_unique_keys)
             # Refuses what the engine refuses and the standard library reads: an
             # escaped surrogate, NaN and an infinity.
             json.dumps(artifact, ensure_ascii=False, allow_nan=False).encode()
+        except _RepeatedKey:
+            raise
         except (ValueError, RecursionError):
             raise error from None
         return CompiledProgram.model_validate(artifact)
