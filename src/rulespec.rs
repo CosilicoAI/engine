@@ -1883,7 +1883,7 @@ fn field_names<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
 
 fn suggestion(key: &str, names: &[&str]) -> String {
     // The spelling does not tell which end of the period the author meant.
-    if key.starts_with("effective") && names.contains(&"effective_from") {
+    if key.starts_with("effective") && names.contains(&"effective_to") {
         return "; use `effective_from` for the first day or `effective_to` for the last day"
             .to_string();
     }
@@ -1933,14 +1933,27 @@ fn has_merge(value: &serde_yaml::Value) -> bool {
 /// them as it does a rule's `metadata`.
 const MODULE_TOOL_KEYS: [&str; 2] = ["proof_validation", "deferred_outputs"];
 
-/// Whether a rule of this kind reads the field `key` of [`RuleDefinition`].
-/// A `source_relation` block is read on every kind.
-fn kind_reads(kind: Option<&RuleKind>, key: &str) -> bool {
+/// Whether `rule` reads its field `key`, which its kind decides. An interval
+/// table's own reader checks its fields.
+fn rule_reads(rule: &RuleDefinition, key: &str) -> bool {
+    use RuleKind::{DataRelation, DerivedRelation, SourceRelation};
+    let kind = rule.kind.as_ref();
     match key {
-        "data_relation" => matches!(kind, None | Some(RuleKind::DataRelation)),
-        "derived_relation" => matches!(kind, None | Some(RuleKind::DerivedRelation)),
-        "versions" | "formula" | "effective_from" | "from" | "effective_to" | "to" => {
-            !matches!(kind, Some(RuleKind::DataRelation))
+        "data_relation" => matches!(kind, None | Some(DataRelation)),
+        "derived_relation" => matches!(kind, None | Some(DerivedRelation)),
+        // `sets` applies whatever the kind of the rule that states it.
+        "source_relation" => {
+            matches!(kind, None | Some(SourceRelation))
+                || rule
+                    .source_relation
+                    .as_ref()
+                    .is_some_and(|source| source.relation_type == Some(SourceRelationType::Sets))
+        }
+        // Executable fields are an error on a source relation.
+        "versions" | "formula" => !matches!(kind, Some(DataRelation)),
+        "effective_from" | "from" => !matches!(kind, Some(DataRelation | SourceRelation)),
+        "effective_to" | "to" => {
+            !matches!(kind, Some(DataRelation | DerivedRelation | SourceRelation))
         }
         _ => true,
     }
@@ -1957,6 +1970,18 @@ impl KeyCheck<'_> {
     /// Report each key of the mapping `node`, written at `at`, that is not in
     /// `fields`. Anything but a mapping has no keys to report.
     fn check(&mut self, node: &serde_yaml::Value, at: &str, fields: &[&str]) {
+        self.check_except(node, at, fields, &[]);
+    }
+
+    /// [`Self::check`], passing over the keys in `unread` without offering
+    /// one as a correction.
+    fn check_except(
+        &mut self,
+        node: &serde_yaml::Value,
+        at: &str,
+        fields: &[&str],
+        unread: &[&str],
+    ) {
         for key in node.as_mapping().into_iter().flat_map(|map| map.keys()) {
             let spelling = key.as_str().map(str::to_owned).unwrap_or_else(|| {
                 serde_yaml::to_string(key)
@@ -1964,7 +1989,7 @@ impl KeyCheck<'_> {
                     .trim()
                     .to_owned()
             });
-            if !fields.contains(&spelling.as_str()) {
+            if !fields.contains(&spelling.as_str()) && !unread.contains(&spelling.as_str()) {
                 self.report(&spelling, at, "unknown key", &suggestion(&spelling, fields));
             }
         }
@@ -1985,6 +2010,20 @@ impl KeyCheck<'_> {
             occurrences: 1,
             message: format!("{owner}: {what} {key:?}{hint}"),
         });
+    }
+
+    /// Report each key in `unread` that `node` gives a value.
+    fn report_unread(
+        &mut self,
+        node: &serde_yaml::Value,
+        at: &str,
+        unread: &[&str],
+        rule: &RuleDefinition,
+    ) {
+        let kind = rule.kind.as_ref().map_or("", RuleKind::as_str);
+        for key in unread.iter().filter(|key| has_value(node, key)) {
+            self.report(key, at, &format!("`kind: {kind}` does not read key"), "");
+        }
     }
 
     fn check_each(&mut self, list: &serde_yaml::Value, at: &str, fields: &[&str]) {
@@ -2085,16 +2124,9 @@ impl RulesDocument {
             let (rule_fields, unread): (Vec<&str>, Vec<&str>) = field_names::<RuleDefinition>()
                 .iter()
                 .filter(|key| !crate::interval_table::OWN_RULE_KEYS.contains(key))
-                .partition(|key| kind_reads(rule.kind.as_ref(), key));
-            let known: Vec<&str> = rule_fields.iter().chain(&unread).copied().collect();
-            keys.check(node, &at, &known);
-            for key in unread {
-                if has_value(node, key) {
-                    let kind = rule.kind.as_ref().map_or("", RuleKind::as_str);
-                    let what = format!("`kind: {kind}` does not read key");
-                    keys.report(key, &at, &what, "");
-                }
-            }
+                .partition(|key| rule_reads(rule, key));
+            keys.check_except(node, &at, &rule_fields, &unread);
+            keys.report_unread(node, &at, &unread, rule);
             keys.check_blocks(node, &at);
             if rule.versions.is_empty() {
                 continue;
@@ -2112,7 +2144,14 @@ impl RulesDocument {
                     return Err(invalid(format!("{prefix}.formula conflicts with values")));
                 }
                 let start = keys.found.len();
-                keys.check(&versions[j], &prefix, version_fields);
+                if matches!(rule.kind, Some(RuleKind::DerivedRelation)) {
+                    let unread = ["effective_to", "to"];
+                    let read = ["effective_from", "from", "formula", "values"];
+                    keys.check_except(&versions[j], &prefix, &read, &unread);
+                    keys.report_unread(&versions[j], &prefix, &unread, rule);
+                } else {
+                    keys.check(&versions[j], &prefix, version_fields);
+                }
                 if table && version.values.is_empty() {
                     let mut message = format!("{prefix} needs non-empty values");
                     for diagnostic in &keys.found[start..] {

@@ -83,8 +83,12 @@ The same warning names an unknown key at the document root and in `module`,
 `arguments[]`, `derived_relation`, and `source_relation` with its `basis` and
 `amendment`. In `module`, `proof_validation` and `deferred_outputs` are records
 that tools keep, and give no warning. The warning also names a field that the
-rule's kind does not read: a date, `formula` or `versions` on a `data_relation`,
-and a `data_relation` or `derived_relation` block on another kind. What
+rule's kind does not read: a date on a `data_relation` or `source_relation`,
+`formula` or `versions` on a `data_relation`, an end date on a
+`derived_relation`, a `data_relation` or `derived_relation` block on another
+kind, and a `source_relation` block on another kind unless its type is `sets`. A
+derived relation holds at every date, so its start date has no effect either;
+that is not reported, because every such rule states one. What
 `inputs`, `metadata` and `verification` hold is not checked.
 
 When lowering fails, a missing declaration error that carries unknown keys
