@@ -1882,10 +1882,15 @@ fn field_names<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
 }
 
 fn suggestion(key: &str, names: &[&str]) -> String {
-    // The spelling does not tell which end of the period the author meant.
-    if key.starts_with("effective") && names.contains(&"effective_to") {
-        return "; use `effective_from` for the first day or `effective_to` for the last day"
-            .to_string();
+    // The spelling does not tell which end of the period the author meant, so
+    // where only the first day is read, naming it could mislead.
+    if key.starts_with("effective") && names.contains(&"effective_from") {
+        return if names.contains(&"effective_to") {
+            "; use `effective_from` for the first day or `effective_to` for the last day"
+                .to_string()
+        } else {
+            String::new()
+        };
     }
     // Field names are ASCII. Bound the edit distance work for long keys.
     let closest = names
@@ -3789,6 +3794,12 @@ impl RulesDocument {
                 return error;
             };
             let path = rule.origin_target.as_deref().unwrap_or(root_path);
+            // A module's own keys, such as a misspelt `imports`, may be why.
+            for found in &self.key_diagnostics {
+                if found.path == path && found.rule.is_empty() {
+                    emit_rule_spec_diagnostics(std::slice::from_ref(found));
+                }
+            }
             let diagnostics: Vec<_> = self
                 .key_diagnostics
                 .iter()
@@ -3822,12 +3833,6 @@ impl RulesDocument {
                     error: Box::new(error),
                     keys: RuleSpecDiagnosticReport { diagnostics },
                 };
-            }
-            // A module's own keys, such as a misspelt `imports`, may be why.
-            for found in &self.key_diagnostics {
-                if found.path == path && found.rule.is_empty() {
-                    emit_rule_spec_diagnostics(std::slice::from_ref(found));
-                }
             }
             emit_rule_spec_diagnostics(&diagnostics);
             error

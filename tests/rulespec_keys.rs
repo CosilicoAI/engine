@@ -575,6 +575,14 @@ rules:
         None,
         &["does not read key \"rules[1].versions[0].effective_to\""],
     );
+    // A misspelt end date is not corrected to the start date.
+    let misspelt = version.replace("formula", "effective_until: 2025-01-31, formula");
+    let lowered = lower_rulespec_str_with_options(
+        &filtered(&misspelt),
+        RuleSpecLoweringOptions { strict: false },
+    );
+    let message = lowered.unwrap().diagnostics[0].message.clone();
+    assert!(message.ends_with(".effective_until\""), "{message}");
     exercise(
         &filtered("from: 2025-01-01\n    to: 2025-01-31\n    formula: age < 18"),
         None,
