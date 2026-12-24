@@ -984,6 +984,9 @@ The default serde_json limit of 128 levels used to reject artifacts
 `compile` had just written, including a sum of 62 terms, an `and` chain
 of 61 terms and an `elif` chain of 119 branches. A host that reads or writes an artifact with its own
 JSON library needs one that allows the same nesting.
+Pydantic doesn't, so the Python client's `compile` and `execute` fall back to
+the standard library's `json`. The models' own JSON methods still refuse such
+programs.
 
 ## The lowered expression vocabulary
 
