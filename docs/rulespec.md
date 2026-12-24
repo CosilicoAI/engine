@@ -85,9 +85,12 @@ the program is compiled or a compiled artifact is loaded.
 A derived rule with one version and no `effective_to` keeps its
 `effective_from`: a period that starts earlier gets the missing-derived-version
 error. Write `effective_from: 0001-01-01` for a rule that applies in every
-period. Bulk-fast and dense execution evaluate whole columns: both branches of
-a conditional and every operand of `and` and `or`. They also give this error
-when a rule is only in a part that explain does not reach.
+period. Bulk-fast and dense execution evaluate both branches of a conditional
+and every operand of `and` and `or`, so they also give this error when a rule is
+only in a part that explain does not reach. Inside a relation predicate,
+bulk-fast stops at the deciding operand, as explain does; dense does not. Dense
+also gives the error for a rule that a relation reads when the relation has no
+members.
 
 Explain and bulk-fast execution honor bounded derived versions directly. The
 standalone `DenseCompiledProgram` compiler accepts a derived rule with one

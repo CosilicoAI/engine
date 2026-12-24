@@ -372,10 +372,8 @@ rules:
 
 #[test]
 fn several_versions_and_end_dates_are_unchanged() {
-    let artifact = compile(
-        r#"
-format: rulespec/v1
-rules:
+    let header = "format: rulespec/v1\nrules:";
+    let two_versions = r#"
   - name: two_versions
     kind: derived
     entity: Household
@@ -386,6 +384,8 @@ rules:
         formula: income + 1
       - effective_from: 2026-01-01
         formula: income + 2
+"#;
+    let ended = r#"
   - name: ended
     kind: derived
     entity: Household
@@ -395,8 +395,8 @@ rules:
       - effective_from: 2025-01-01
         effective_to: 2025-12-31
         formula: income + 3
-"#,
-    );
+"#;
+    let artifact = compile(&format!("{header}{two_versions}{ended}"));
     let dataset = income_dataset();
     for mode in [ExecutionMode::Explain, ExecutionMode::Fast] {
         let run = |on: &str, output: &str| generic(&artifact, mode.clone(), &dataset, on, output);
@@ -411,13 +411,17 @@ rules:
         assert_eq!(run("2025-12-31", "ended"), Ok(Answer::Number(53.0)));
         assert_eq!(run("2026-01-01", "ended"), missing("2026-01-01", "ended"));
     }
-    let error = DenseCompiledProgram::from_artifact(&artifact, Some("Household"))
-        .expect_err("dense still refuses these rules")
-        .to_string();
-    assert!(
-        error.contains("versioned derived formulas in"),
-        "unexpected error: {error}"
-    );
+    // One rule per module, so that each shape causes its own refusal.
+    for (name, rule) in [("two_versions", two_versions), ("ended", ended)] {
+        let artifact = compile(&format!("{header}{rule}"));
+        let error = DenseCompiledProgram::from_artifact(&artifact, Some("Household"))
+            .expect_err("dense still refuses this rule")
+            .to_string();
+        assert!(
+            error.contains(&format!("versioned derived formulas in `{name}`")),
+            "unexpected error: {error}"
+        );
+    }
 }
 
 /// Dense inlines the rules that a relation reads instead of giving them a
@@ -604,6 +608,61 @@ fn a_rule_read_through_a_relation_keeps_its_start_date() {
     }
 }
 
+/// Dense evaluates a whole relation predicate, also for a relation without
+/// members. Explain and fast stop at the operand that decides.
+#[test]
+fn only_dense_refuses_a_relation_rule_that_no_member_reaches() {
+    let artifact = compile(&relation_rules("member_rank"));
+    let on = "2026-06-30";
+
+    let mut no_members = relation_dataset();
+    no_members.relations.clear();
+    let mut no_members_batch = relation_batch();
+    for relation in no_members_batch.relations.values_mut() {
+        relation.offsets = vec![0, 0];
+        relation.inputs = HashMap::from([
+            ("has_ssn".to_string(), DenseColumn::Bool(Vec::new())),
+            ("age".to_string(), DenseColumn::Integer(Vec::new())),
+        ]);
+    }
+
+    // The household is not open, so no member reaches `member_rank`.
+    let mut closed = relation_dataset();
+    for input in &mut closed.inputs {
+        if input.name == "application_active" {
+            input.value = ScalarValueSpec::Bool { value: false };
+        }
+    }
+    let mut closed_batch = relation_batch();
+    closed_batch.inputs.insert(
+        "application_active".to_string(),
+        DenseColumn::Bool(vec![false]),
+    );
+
+    for (case, dataset, batch) in [
+        ("no members", no_members, no_members_batch),
+        ("closed household", closed, closed_batch),
+    ] {
+        for mode in [ExecutionMode::Explain, ExecutionMode::Fast] {
+            assert_eq!(
+                generic(&artifact, mode.clone(), &dataset, on, "unit_size"),
+                Ok(Answer::Number(0.0)),
+                "{case}: {mode:?}"
+            );
+        }
+        assert_eq!(
+            dense(&artifact, "Unit", &batch, on, "unit_size"),
+            Err(("member_rank".to_string(), date(on))),
+            "{case}: dense"
+        );
+        assert_eq!(
+            dense(&artifact, "Unit", &batch, START, "unit_size"),
+            Ok(Answer::Number(0.0)),
+            "{case}: dense from the start"
+        );
+    }
+}
+
 #[test]
 fn lifetime_execution_checks_start_dates() {
     let module = |amount_start: &str, total_start: &str| {
@@ -625,34 +684,46 @@ rules:
     versions:
       - effective_from: {total_start}
         formula: sum_over_periods(period_amount)
+  - name: enough
+    kind: derived
+    entity: Household
+    dtype: Judgment
+    versions:
+      - effective_from: {total_start}
+        formula: sum_over_periods(period_amount) >= 100
 "#
         )
     };
-    let run = |rulespec: &str| {
+    let run = |rulespec: &str, output: &str| {
         let plan = DenseCompiledProgram::from_artifact(&compile(rulespec), Some("Household"))
             .expect("dense compilation succeeds");
         plan.execute_lifetime(
             &[model_day("2025-01-01"), model_day("2026-01-01")],
             vec![income_batch(), income_batch()],
-            &["total".to_string()],
+            &[output.to_string()],
         )
-        .map(|result| dense_answer(&result.outputs["total"]))
+        .map(|result| dense_answer(&result.outputs[output]))
         .map_err(missing_version)
     };
-    // A rule inside a reduction is checked in each period.
-    assert_eq!(
-        run(&module("2026-01-01", "0001-01-01")),
-        Err(("period_amount".to_string(), date("2025-01-01")))
-    );
-    // A rule outside a reduction is checked in the last period.
-    assert_eq!(
-        run(&module("0001-01-01", "2026-01-02")),
-        Err(("total".to_string(), date("2026-01-01")))
-    );
-    assert_eq!(
-        run(&module("2025-01-01", "2026-01-01")),
-        Ok(Answer::Number(102.0))
-    );
+    for (output, expected) in [
+        ("total", Answer::Number(102.0)),
+        ("enough", Answer::Holds(true)),
+    ] {
+        // A rule inside a reduction is checked in each period.
+        assert_eq!(
+            run(&module("2026-01-01", "0001-01-01"), output),
+            Err(("period_amount".to_string(), date("2025-01-01")))
+        );
+        // A rule outside a reduction is checked in the last period.
+        assert_eq!(
+            run(&module("0001-01-01", "2026-01-02"), output),
+            Err((output.to_string(), date("2026-01-01")))
+        );
+        assert_eq!(
+            run(&module("2025-01-01", "2026-01-01"), output),
+            Ok(expected)
+        );
+    }
 }
 
 #[test]

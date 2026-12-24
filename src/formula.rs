@@ -1164,9 +1164,9 @@ pub fn lower_module(module: &Module) -> Result<ProgramSpec, FormulaError> {
         });
     }
 
-    // Second pass: derived outputs. Single-version derived outputs use the
-    // historical semantics field; multi-version outputs also carry dated
-    // semantics for runtime period selection.
+    // Second pass: derived outputs. Every output carries its dated versions for
+    // runtime period selection. The undated semantics field repeats the last
+    // version's formula.
     let ctx = LowerCtx {
         scalars: scalar_names,
         derived: derived_names,
