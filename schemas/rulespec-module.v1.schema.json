@@ -38,6 +38,81 @@
         "null"
       ]
     },
+    "inputs": {
+      "additionalProperties": {
+        "if": {
+          "required": [
+            "election"
+          ],
+          "type": "object"
+        },
+        "then": {
+          "properties": {
+            "election": {
+              "additionalProperties": false,
+              "description": "The input is a choice the law gives `actor` under `provision`. The engine evaluates the value it is given and never defaults one.",
+              "properties": {
+                "actor": {
+                  "description": "The entity kind that makes the choice.",
+                  "pattern": "^[A-Z][A-Za-z0-9]*$",
+                  "type": "string"
+                },
+                "provision": {
+                  "description": "The corpus citation path of the provision that gives the choice.",
+                  "pattern": "^[a-z]{2,3}(?:-[a-z0-9]+)*/[a-z][a-z0-9-]*(?:/[A-Za-z0-9](?:[A-Za-z0-9 .:\\-–]*[A-Za-z0-9.:\\-–])?)+$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "actor",
+                "provision"
+              ],
+              "type": "object"
+            }
+          }
+        }
+      },
+      "description": "Declarations about the module's inputs. Inert except `election`: a list of entries with `name`, or a mapping from name to entry.",
+      "items": {
+        "if": {
+          "required": [
+            "election"
+          ],
+          "type": "object"
+        },
+        "then": {
+          "properties": {
+            "election": {
+              "additionalProperties": false,
+              "description": "The input is a choice the law gives `actor` under `provision`. The engine evaluates the value it is given and never defaults one.",
+              "properties": {
+                "actor": {
+                  "description": "The entity kind that makes the choice.",
+                  "pattern": "^[A-Z][A-Za-z0-9]*$",
+                  "type": "string"
+                },
+                "provision": {
+                  "description": "The corpus citation path of the provision that gives the choice.",
+                  "pattern": "^[a-z]{2,3}(?:-[a-z0-9]+)*/[a-z][a-z0-9-]*(?:/[A-Za-z0-9](?:[A-Za-z0-9 .:\\-–]*[A-Za-z0-9.:\\-–])?)+$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "actor",
+                "provision"
+              ],
+              "type": "object"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      }
+    },
     "module": {
       "additionalProperties": true,
       "description": "Descriptive, inert module metadata. Never affects lowering, compilation, or execution.",
@@ -68,6 +143,209 @@
             "object",
             "null"
           ]
+        },
+        "interpretations": {
+          "description": "Descriptive readings adopted where source text is ambiguous, conflicting, or read other than literally. Never affects execution. Interpretation IDs must be unique within the module, alternative IDs must be unique within each interpretation, and affects must name rules defined in the same document. These identity and reference constraints require engine load-time validation. Corpus excerpt verification is the encoder's responsibility.",
+          "items": {
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "ruling"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "confirmation"
+                      ]
+                    }
+                  ]
+                },
+                "properties": {
+                  "status": {
+                    "const": "open"
+                  }
+                }
+              },
+              {
+                "not": {
+                  "required": [
+                    "confirmation"
+                  ]
+                },
+                "properties": {
+                  "status": {
+                    "const": "ruled"
+                  }
+                },
+                "required": [
+                  "ruling"
+                ]
+              },
+              {
+                "properties": {
+                  "status": {
+                    "enum": [
+                      "confirmed",
+                      "contradicted"
+                    ]
+                  }
+                },
+                "required": [
+                  "ruling",
+                  "confirmation"
+                ]
+              }
+            ],
+            "properties": {
+              "affects": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "alternatives": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "effect": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                      "type": "string"
+                    },
+                    "reading": {
+                      "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "reading"
+                  ],
+                  "type": "object"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "basis": {
+                "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                "type": "string"
+              },
+              "confirmation": {
+                "additionalProperties": false,
+                "properties": {
+                  "by": {
+                    "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                    "type": "string"
+                  },
+                  "date": {
+                    "format": "date",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                    "type": "string"
+                  },
+                  "excerpt": {
+                    "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                    "type": "string"
+                  },
+                  "record": {
+                    "pattern": "^https://",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "by",
+                  "date",
+                  "excerpt"
+                ],
+                "type": "object"
+              },
+              "id": {
+                "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                "type": "string"
+              },
+              "question": {
+                "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                "type": "string"
+              },
+              "reading": {
+                "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                "type": "string"
+              },
+              "ruling": {
+                "additionalProperties": false,
+                "properties": {
+                  "by": {
+                    "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                    "type": "string"
+                  },
+                  "date": {
+                    "format": "date",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                    "type": "string"
+                  },
+                  "record": {
+                    "pattern": "^https://",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "by",
+                  "date",
+                  "record"
+                ],
+                "type": "object"
+              },
+              "status": {
+                "enum": [
+                  "open",
+                  "ruled",
+                  "confirmed",
+                  "contradicted"
+                ],
+                "type": "string"
+              },
+              "texts": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "corpus_citation_path": {
+                      "pattern": "^[a-z]{2,3}(?:-[a-z0-9]+)*/[a-z][a-z0-9-]*(?:/[A-Za-z0-9](?:[A-Za-z0-9 .:\\-–]*[A-Za-z0-9.:\\-–])?)+$",
+                      "type": "string"
+                    },
+                    "excerpt": {
+                      "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "corpus_citation_path",
+                    "excerpt"
+                  ],
+                  "type": "object"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "question",
+              "texts",
+              "reading",
+              "alternatives",
+              "basis",
+              "status",
+              "affects"
+            ],
+            "type": "object"
+          },
+          "type": "array"
         },
         "kind": {
           "type": "string"
@@ -179,6 +457,79 @@
     "rules": {
       "items": {
         "additionalProperties": true,
+        "else": {
+          "properties": {
+            "versions": {
+              "description": "Dated entries. Beside a non-empty list, the loader rejects a rule-level `effective_from`, `from`, `effective_to`, `to` or `formula`.",
+              "items": {
+                "additionalProperties": true,
+                "properties": {
+                  "effective_from": {
+                    "format": "date",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                    "type": "string"
+                  },
+                  "effective_to": {
+                    "format": "date",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                    "type": "string"
+                  },
+                  "formula": {
+                    "description": "String, or a bool/number coerced to string on load; null clears the field.",
+                    "type": [
+                      "string",
+                      "boolean",
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "from": {
+                    "format": "date",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                    "type": "string"
+                  },
+                  "to": {
+                    "format": "date",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                    "type": "string"
+                  },
+                  "values": {
+                    "additionalProperties": {
+                      "type": [
+                        "string",
+                        "number",
+                        "boolean"
+                      ]
+                    },
+                    "description": "Indexed parameter table: integer keys (as strings in JSON) to bare scalar values. Distinct from the tagged ScalarValueSpec in compiled artifacts. If any version of a rule has `values`, the loader rejects a version that has no values or that has a `formula`.",
+                    "propertyNames": {
+                      "pattern": "^-?\\d+$"
+                    },
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          }
+        },
+        "if": {
+          "properties": {
+            "kind": {
+              "const": "interval_table"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
         "properties": {
           "arity": {
             "description": "Deserializes, but lowering rejects top-level arity — use data_relation.arity / derived_relation.arity.",
@@ -278,10 +629,44 @@
                 ]
               },
               "source": {
-                "type": "string"
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_path": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "from_slot": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "relation": {
+                      "type": "string"
+                    },
+                    "to_slot": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "relation",
+                    "from_slot",
+                    "to_slot"
+                  ],
+                  "type": "object"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
               },
               "source_relation": {
-                "type": "string"
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "type": [
@@ -350,9 +735,10 @@
             ]
           },
           "kind": {
-            "description": "Rule kind. Known: parameter, derived, data_relation, derived_relation, source_relation. Any other string deserializes but fails at lowering (RuleKind::Unsupported).",
+            "description": "Rule kind. Known: parameter, interval_table, derived, data_relation, derived_relation, source_relation. Any other string deserializes but fails at lowering (RuleKind::Unsupported).",
             "examples": [
               "parameter",
+              "interval_table",
               "derived",
               "data_relation",
               "derived_relation",
@@ -369,6 +755,7 @@
               "null"
             ]
           },
+          "metadata": true,
           "name": {
             "type": "string"
           },
@@ -559,66 +946,255 @@
               "null"
             ]
           },
-          "verification": true,
-          "versions": {
-            "items": {
-              "additionalProperties": true,
-              "properties": {
-                "effective_from": {
-                  "format": "date",
-                  "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                  "type": "string"
-                },
-                "effective_to": {
-                  "format": "date",
-                  "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                  "type": "string"
-                },
-                "formula": {
-                  "description": "String, or a bool/number coerced to string on load; null clears the field.",
-                  "type": [
-                    "string",
-                    "boolean",
-                    "number",
-                    "null"
-                  ]
-                },
-                "from": {
-                  "format": "date",
-                  "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                  "type": "string"
-                },
-                "to": {
-                  "format": "date",
-                  "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                  "type": "string"
-                },
-                "values": {
-                  "additionalProperties": {
-                    "type": [
-                      "string",
-                      "number",
-                      "boolean"
-                    ]
-                  },
-                  "description": "Indexed parameter table: integer keys (as strings in JSON) to bare scalar values. Distinct from the tagged ScalarValueSpec in compiled artifacts.",
-                  "propertyNames": {
-                    "pattern": "^-?\\d+$"
-                  },
-                  "type": "object"
-                }
-              },
-              "type": "object"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          }
+          "verification": true
         },
         "required": [
           "name"
         ],
+        "then": {
+          "additionalProperties": false,
+          "properties": {
+            "allow_gaps": {
+              "description": "Whether the law leaves values between two rows uncovered. Without it a gap is refused.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "boundary_dtype": {
+              "description": "The type of `lower` and `upper`.",
+              "enum": [
+                "Money",
+                "money",
+                "Rate",
+                "rate",
+                "Decimal",
+                "decimal",
+                "float",
+                "Integer",
+                "integer",
+                "int"
+              ],
+              "type": "string"
+            },
+            "columns": {
+              "additionalProperties": {
+                "additionalProperties": false,
+                "properties": {
+                  "dtype": {
+                    "enum": [
+                      "Money",
+                      "money",
+                      "Rate",
+                      "rate",
+                      "Decimal",
+                      "decimal",
+                      "float",
+                      "Integer",
+                      "integer",
+                      "int",
+                      "Boolean",
+                      "Bool",
+                      "boolean",
+                      "bool",
+                      "Text",
+                      "text",
+                      "String",
+                      "string",
+                      "Date",
+                      "date"
+                    ],
+                    "type": "string"
+                  },
+                  "unit": {
+                    "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "dtype"
+                ],
+                "type": "object"
+              },
+              "propertyNames": {
+                "not": {
+                  "enum": [
+                    "corpus_citation_path",
+                    "corpus_citation_paths",
+                    "source_sha256",
+                    "source_verification"
+                  ]
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "description": true,
+            "entity": true,
+            "input": {
+              "description": "What the bounds measure.",
+              "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+              "type": "string"
+            },
+            "kind": true,
+            "label": true,
+            "metadata": true,
+            "name": true,
+            "period": true,
+            "rows": {
+              "additionalProperties": false,
+              "description": "Which bounds a row includes unless it says otherwise: the lower and not the upper, when this is left out.",
+              "properties": {
+                "lower_inclusive": {
+                  "type": "boolean"
+                },
+                "upper_inclusive": {
+                  "type": "boolean"
+                }
+              },
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "source": true,
+            "source_url": true,
+            "sources": true,
+            "status": true,
+            "verification": true,
+            "versions": {
+              "items": {
+                "additionalProperties": false,
+                "not": {
+                  "required": [
+                    "effective_to",
+                    "to"
+                  ]
+                },
+                "oneOf": [
+                  {
+                    "required": [
+                      "effective_from"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "from"
+                    ]
+                  }
+                ],
+                "properties": {
+                  "effective_from": {
+                    "format": "date",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                    "type": "string"
+                  },
+                  "effective_to": {
+                    "oneOf": [
+                      {
+                        "format": "date",
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "from": {
+                    "format": "date",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                    "type": "string"
+                  },
+                  "to": {
+                    "oneOf": [
+                      {
+                        "format": "date",
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "values": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "key": {
+                          "description": "Names the row; `table.band(x)` gives it. Unique within a version.",
+                          "maximum": 9223372036854775807,
+                          "minimum": -9223372036854775808,
+                          "type": "integer"
+                        },
+                        "lower": {
+                          "description": "The row's lower bound; null for an open end.",
+                          "type": [
+                            "number",
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "lower_inclusive": {
+                          "description": "Whether this row includes its lower bound, when it differs from the table's default.",
+                          "type": "boolean"
+                        },
+                        "upper": {
+                          "description": "The row's upper bound; null for an open end.",
+                          "type": [
+                            "number",
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "upper_inclusive": {
+                          "description": "Whether this row includes its upper bound, when it differs from the table's default.",
+                          "type": "boolean"
+                        },
+                        "values": {
+                          "additionalProperties": {
+                            "type": [
+                              "string",
+                              "number",
+                              "boolean"
+                            ]
+                          },
+                          "description": "One value for each of the table's columns.",
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "key",
+                        "lower",
+                        "upper"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "values"
+                ],
+                "type": "object"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "input",
+            "boundary_dtype"
+          ]
+        },
         "type": "object"
       },
       "type": [

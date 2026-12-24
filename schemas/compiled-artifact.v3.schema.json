@@ -1,0 +1,4334 @@
+{
+  "$defs": {
+    "ArtifactProgram": {
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "extends"
+            ]
+          }
+        }
+      ],
+      "description": "`ProgramSpec` plus `interface`, as written inside an artifact.",
+      "properties": {
+        "derived": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/DerivedSpec"
+          },
+          "type": "array"
+        },
+        "input_declarations": {
+          "description": "As `ProgramSpec`'s field of the same name, last of its fields so the\ntwo serialize in the same order.",
+          "items": {
+            "$ref": "#/$defs/InputDeclarationSpec"
+          },
+          "type": "array"
+        },
+        "interface": {
+          "$ref": "#/$defs/ProgramInterface",
+          "description": "The program's entity roster, input slots and relations, derived from the program; the loader re-derives it and refuses an artifact whose block differs. Execution never reads it."
+        },
+        "interval_tables": {
+          "items": {
+            "$ref": "#/$defs/IntervalTableSpec"
+          },
+          "type": "array"
+        },
+        "module": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModuleMetadata"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Module-level metadata (source pinning, encoding provenance,\nvalidation status) carried through RuleSpec lowering for tooling and\nartifact pass-through. Load/compile boundaries validate it; execution\nsemantics do not depend on it."
+        },
+        "parameters": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/IndexedParameterSpec"
+          },
+          "type": "array"
+        },
+        "relations": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RelationSpec"
+          },
+          "type": "array"
+        },
+        "selected_year_inputs": {
+          "description": "As `ProgramSpec`'s field of the same name, first so the two serialize\nin the same order.",
+          "items": {
+            "$ref": "#/$defs/SelectedYearInput"
+          },
+          "type": "array"
+        },
+        "units": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/UnitSpec"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "interface"
+      ],
+      "type": "object"
+    },
+    "ComparisonOpSpec": {
+      "enum": [
+        "lt",
+        "lte",
+        "gt",
+        "gte",
+        "eq",
+        "ne"
+      ],
+      "type": "string"
+    },
+    "CompiledInputCatalogEntry": {
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "canonical_request_name": {
+          "pattern": "^(?:[A-Za-z_][A-Za-z0-9_]*|[a-z]{2}(?:-[a-z0-9]+)*:(?:legislation|policies|regulations|statutes)/(?:[A-Za-z0-9_.~-]+/)*[A-Za-z0-9_.~-]+#input\\.[A-Za-z_][A-Za-z0-9_]*)$",
+          "type": "string"
+        },
+        "request_names": {
+          "items": {
+            "pattern": "^(?:[A-Za-z_][A-Za-z0-9_]*|[a-z]{2}(?:-[a-z0-9]+)*:(?:legislation|policies|regulations|statutes)/(?:[A-Za-z0-9_.~-]+/)*[A-Za-z0-9_.~-]+#input\\.[A-Za-z_][A-Za-z0-9_]*)$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "slot": {
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "slot",
+        "canonical_request_name",
+        "request_names"
+      ],
+      "type": "object"
+    },
+    "CompiledProgramMetadata": {
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "evaluation_order": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "fast_path": {
+          "$ref": "#/$defs/FastPathMetadata",
+          "description": "Advisory: the compiling engine's static scan for constructs bulk fast\nmode declines or cannot answer, one blocker per occurrence. Execution\nnever reads it. Fast mode decides per request and reports\nany fallback in the response's `metadata.fallback_reason`. A later\nengine whose fast mode has since gained a listed construct still loads\nthe artifact and keeps this value unchanged, with a\n`stale_fast_path_metadata` diagnostic."
+        },
+        "input_catalog": {
+          "default": [],
+          "description": "Required in format 3. Defaulted only so a format-2 artifact that\npredates the catalog can be read at all: the format-2 compatibility\nloader fills an absent one from the embedded program. A catalog that\nIS present is still checked against the program, so an explicit `[]`\nremains a mismatch rather than a way to skip the check.",
+          "items": {
+            "$ref": "#/$defs/CompiledInputCatalogEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "evaluation_order",
+        "fast_path",
+        "input_catalog"
+      ],
+      "type": "object"
+    },
+    "DTypeBasis": {
+      "oneOf": [
+        {
+          "const": "usage",
+          "description": "Inferred from the read sites.",
+          "type": "string"
+        },
+        {
+          "const": "declared",
+          "description": "Reserved for the day RuleSpec declares input types.",
+          "type": "string"
+        }
+      ]
+    },
+    "DTypeSpec": {
+      "description": "Output data type. Canonical: judgment, bool, integer, decimal, text, date. Aliases (accepted, but not emitted): PascalCase forms and Money/money/Rate/rate for decimal.",
+      "enum": [
+        "judgment",
+        "Judgment",
+        "bool",
+        "Bool",
+        "Boolean",
+        "boolean",
+        "integer",
+        "Integer",
+        "decimal",
+        "Decimal",
+        "Money",
+        "money",
+        "Rate",
+        "rate",
+        "text",
+        "Text",
+        "date",
+        "Date"
+      ],
+      "type": "string"
+    },
+    "DerivedSpec": {
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "expr": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            },
+            "semantics": {
+              "const": "scalar",
+              "type": "string"
+            }
+          },
+          "required": [
+            "semantics",
+            "expr"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "expr": {
+              "$ref": "#/$defs/JudgmentExprSpec"
+            },
+            "semantics": {
+              "const": "judgment",
+              "type": "string"
+            }
+          },
+          "required": [
+            "semantics",
+            "expr"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "corpus_citation_path": {
+          "description": "Corpus provision path of the rule's origin module\n(`module.source_verification.corpus_citation_path`), carried per rule\nso artifact consumers can join the rule to its legal source.",
+          "pattern": "^[a-z]{2,3}(?:-[a-z0-9]+)*/[a-z][a-z0-9-]*(?:/[A-Za-z0-9](?:[A-Za-z0-9 .:\\-–]*[A-Za-z0-9.:\\-–])?)+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dtype": {
+          "$ref": "#/$defs/DTypeSpec"
+        },
+        "entity": {
+          "type": "string"
+        },
+        "id": {
+          "pattern": "^[a-z]{2}(?:-[a-z0-9]+)*:(?:legislation|policies|regulations|statutes)/(?:[A-Za-z0-9_.~-]+/)*[A-Za-z0-9_.~-]+#[A-Za-z0-9_.-]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "period": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rounding": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoundingModeSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Opt-in output-rounding mode. When present AND `unit` is a declared\ncurrency, the rule's output is rounded to the unit's `minor_units` under\nthis mode in every execution path. Absent means today's behavior (no\nrounding). Declaring it on a non-currency unit is a compile error."
+        },
+        "source": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_url": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "versions": {
+          "items": {
+            "$ref": "#/$defs/DerivedVersionSpec"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "entity",
+        "dtype"
+      ],
+      "type": "object"
+    },
+    "DerivedVersionSpec": {
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "expr": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            },
+            "semantics": {
+              "const": "scalar",
+              "type": "string"
+            }
+          },
+          "required": [
+            "semantics",
+            "expr"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "expr": {
+              "$ref": "#/$defs/JudgmentExprSpec"
+            },
+            "semantics": {
+              "const": "judgment",
+              "type": "string"
+            }
+          },
+          "required": [
+            "semantics",
+            "expr"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "effective_from": {
+          "format": "date",
+          "type": "string"
+        },
+        "effective_to": {
+          "format": "date",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "effective_from"
+      ],
+      "type": "object"
+    },
+    "EncodingProvenance": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "description": "Who and what produced the encoding: tool (`encoder`, for example\n`axiom-encode/0.2.645`), `model`, `run_id`, and human `reviewed_by`.\nAll fields optional; unknown subfields are rejected so typos do not\nsilently pass for provenance.",
+      "properties": {
+        "encoder": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reviewed_by": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "EngineBuild": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "description": "Which build of the engine compiled an artifact, stamped by `build.rs`.\nTwo builds with the same `engine_version` can differ here, and builds that\ndiffer here write artifacts that differ in this field alone.",
+      "if": {
+        "properties": {
+          "commit": {
+            "type": "null"
+          }
+        }
+      },
+      "properties": {
+        "commit": {
+          "description": "The commit the engine was built from (40 lowercase hex digits), or\nnull when the build could not know it.",
+          "pattern": "^[0-9a-f]{40}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dirty": {
+          "description": "Whether the engine's `src/`, `build.rs`, `Cargo.toml` or `Cargo.lock`\ndiffered from that commit; null when unknown, and always null when\n`commit` is.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "commit",
+        "dirty"
+      ],
+      "then": {
+        "properties": {
+          "dirty": {
+            "type": "null"
+          }
+        }
+      },
+      "type": "object"
+    },
+    "EntityInstances": {
+      "description": "Where a kind's instances come from.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "The caller supplies the instances.",
+          "properties": {
+            "source": {
+              "const": "supplied",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "A filtered entity whose ids are the ids of kind `of` (null when the\nprogram does not establish it); `via` names the derived relations\nthat filter to it.",
+          "properties": {
+            "of": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "source": {
+              "const": "alias",
+              "type": "string"
+            },
+            "via": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "source",
+            "via",
+            "of"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "The entity-free scope, `Scalar`.",
+          "properties": {
+            "source": {
+              "const": "unscoped",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ExtremeSpec": {
+      "description": "Which end an [`ScalarExprSpec::ExtremeRelated`] takes, mirroring\n[`crate::model::Extreme`].",
+      "enum": [
+        "min",
+        "max"
+      ],
+      "type": "string"
+    },
+    "FastPathMetadata": {
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "blockers": {
+          "description": "One `<rule>: <reason>` entry per occurrence of a construct bulk fast\nmode declines or cannot answer, in rule order, each rule's formula\nbefore its versions. It is a static scan: a construct only a dead\nbranch reaches never forces a fallback at runtime; nothing inside a\nrelation aggregation is listed, because fast mode evaluates those on\nthe explain interpreter; and date-valued literals, inputs and parameter\nvalues, which bulk fast mode also declines, are not listed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "compatible": {
+          "description": "True exactly when `blockers` is empty.",
+          "type": "boolean"
+        },
+        "strategy": {
+          "description": "Always `generic_bulk`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "strategy",
+        "compatible",
+        "blockers"
+      ],
+      "type": "object"
+    },
+    "IndexedParameterSpec": {
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "corpus_citation_path": {
+          "description": "Corpus provision path of the rule's origin module\n(`module.source_verification.corpus_citation_path`), carried per rule\nso artifact consumers can join the parameter to its legal source.",
+          "pattern": "^[a-z]{2,3}(?:-[a-z0-9]+)*/[a-z][a-z0-9-]*(?:/[A-Za-z0-9](?:[A-Za-z0-9 .:\\-–]*[A-Za-z0-9.:\\-–])?)+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "pattern": "^[a-z]{2}(?:-[a-z0-9]+)*:(?:legislation|policies|regulations|statutes)/(?:[A-Za-z0-9_.~-]+/)*[A-Za-z0-9_.~-]+#[A-Za-z0-9_.-]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "indexed_by": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_url": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "versions": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ParameterVersionSpec"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "InputDType": {
+      "description": "The narrowest type every read site of a slot demands.",
+      "oneOf": [
+        {
+          "enum": [
+            "bool",
+            "text",
+            "date"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "integer",
+          "description": "A whole number: a tagged integer, or a decimal with zero fraction.",
+          "type": "string"
+        },
+        {
+          "const": "decimal",
+          "description": "A number: a tagged integer or a decimal.",
+          "type": "string"
+        }
+      ]
+    },
+    "InputDeclarationSpec": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "description": "A module's declaration about one input it reads.",
+      "properties": {
+        "election": {
+          "$ref": "#/$defs/InputElection"
+        },
+        "input": {
+          "description": "The declaring module's request name for the input:\n`<module>#input.<slot>`, or the bare slot for an originless\ncomposition root.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "input",
+        "election"
+      ],
+      "type": "object"
+    },
+    "InputElection": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "description": "A choice the law gives a named actor: the input records which way the\nactor chose. The engine evaluates the value it is given and never\ndefaults one; choosing among values belongs to the simulation layer. An\ninput without an election is a fact.",
+      "properties": {
+        "actor": {
+          "description": "The entity kind that makes the choice, an UpperCamelCase label. The\nprogram need not evaluate on it.",
+          "type": "string"
+        },
+        "provision": {
+          "description": "The corpus citation path of the provision that gives the choice.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "actor",
+        "provision"
+      ],
+      "type": "object"
+    },
+    "InterfaceEntity": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "id_template": {
+          "description": "`<kind>:{index}`, counting from 1, for a supplied kind; the template of\nthe aliased kind for an alias; null for `Scalar` and for an alias whose\nkind the program does not establish.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "instances": {
+          "$ref": "#/$defs/EntityInstances"
+        },
+        "kind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "instances",
+        "id_template"
+      ],
+      "type": "object"
+    },
+    "InterfaceInput": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "default": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScalarValueSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The literal every read site defaults to, when they all agree."
+        },
+        "dtype": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InputDType"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dtype_basis": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DTypeBasis"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "election": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InputElection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Who chooses the value and under which provision, when a module\ndeclares the input an election; null for a fact, which a simulator\nmust not optimize over."
+        },
+        "entities": {
+          "description": "Every entity kind whose ids a read site of the slot can be evaluated\non.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "legal_id": {
+          "description": "The slot's `canonical_request_name` in `metadata.input_catalog`.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The runtime slot.",
+          "type": "string"
+        },
+        "values": {
+          "description": "A closed domain of whole numbers.",
+          "items": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "values_basis": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ValuesBasis"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "legal_id",
+        "entities",
+        "default",
+        "dtype",
+        "dtype_basis",
+        "election",
+        "values",
+        "values_basis"
+      ],
+      "type": "object"
+    },
+    "InterfaceIntervalColumn": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "dtype": {
+          "enum": [
+            "bool",
+            "integer",
+            "decimal",
+            "text",
+            "date"
+          ],
+          "type": "string"
+        },
+        "unit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "dtype",
+        "unit"
+      ],
+      "type": "object"
+    },
+    "InterfaceIntervalTable": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "description": "An interval table a program declares. Its rows are at\n`program.interval_tables`.",
+      "properties": {
+        "boundary_dtype": {
+          "enum": [
+            "integer",
+            "decimal"
+          ],
+          "type": "string"
+        },
+        "columns": {
+          "additionalProperties": {
+            "$ref": "#/$defs/InterfaceIntervalColumn"
+          },
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "propertyNames": {
+            "not": {
+              "enum": [
+                "corpus_citation_path",
+                "corpus_citation_paths",
+                "source_sha256",
+                "source_verification"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "id": {
+          "pattern": "^[a-z]{2}(?:-[a-z0-9]+)*:(?:legislation|policies|regulations|statutes)/(?:[A-Za-z0-9_.~-]+/)*[A-Za-z0-9_.~-]+#[A-Za-z0-9_.-]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "boundary_dtype",
+        "columns",
+        "id"
+      ],
+      "type": "object"
+    },
+    "InterfaceRelation": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "accepts_supplied_tuples": {
+          "description": "Whether the evaluator reads tuples supplied under the relation's own\nname.",
+          "type": "boolean"
+        },
+        "arity": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lookup_slots": {
+          "description": "The slots aggregates and membership tests key on, with a derived\nrelation's traversal of its source counted against the source.",
+          "items": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "provenance": {
+          "$ref": "#/$defs/RelationProvenance"
+        },
+        "slot_entities": {
+          "description": "The effective slot kinds, in tuple order; null for a relation that\ndeclares none.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "arity",
+        "lookup_slots",
+        "accepts_supplied_tuples",
+        "provenance",
+        "slot_entities"
+      ],
+      "type": "object"
+    },
+    "IntervalColumnSpec": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "dtype": {
+          "enum": [
+            "bool",
+            "Bool",
+            "Boolean",
+            "boolean",
+            "integer",
+            "Integer",
+            "decimal",
+            "Decimal",
+            "Money",
+            "money",
+            "Rate",
+            "rate",
+            "text",
+            "Text",
+            "date",
+            "Date"
+          ],
+          "type": "string"
+        },
+        "unit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "dtype"
+      ],
+      "type": "object"
+    },
+    "IntervalRowDefaults": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "description": "A table's default for the ends of its rows. Half-open unless it says\notherwise: a row includes its lower end and excludes its upper end.",
+      "properties": {
+        "lower_inclusive": {
+          "default": true,
+          "type": "boolean"
+        },
+        "upper_inclusive": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "IntervalRowSpec": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "description": "Both bounds are always written, `null` for an open end, so a forgotten one\nis an error here as it is in a module.",
+      "properties": {
+        "key": {
+          "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "lower": {
+          "description": "The decimal text of the row's lower bound. `null` leaves it open.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lower_inclusive": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "upper": {
+          "description": "The decimal text of the row's upper bound. `null` leaves it open.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "upper_inclusive": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "values": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ScalarValueSpec"
+          },
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "default": {},
+          "type": "object"
+        }
+      },
+      "required": [
+        "key",
+        "lower",
+        "upper"
+      ],
+      "type": "object"
+    },
+    "IntervalTableOp": {
+      "description": "What a formula asks of a table for one value.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "`t.band(x)`: the key of the row that covers `x`.",
+          "properties": {
+            "kind": {
+              "const": "band",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "`t.value(x, \"column\")`: that row's cell.",
+          "properties": {
+            "column": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "value",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "column"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "`t.interpolate(x, \"start\", \"end\")`: the point between that row's two\ncells at `x`'s distance along the row.",
+          "properties": {
+            "end": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "interpolate",
+              "type": "string"
+            },
+            "start": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "start",
+            "end"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "`t.lower(x)`: that row's lower bound.",
+          "properties": {
+            "kind": {
+              "const": "lower",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "`t.upper(x)`: that row's upper bound.",
+          "properties": {
+            "kind": {
+              "const": "upper",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "`t.marginal(x, \"rate\")`: the sum over rows up to `x` of the row's rate\ntimes the part of `x` that falls in the row.",
+          "properties": {
+            "column": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "marginal",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "column"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "IntervalTableSpec": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "description": "One interval table in a compiled program (`program.interval_tables`).",
+      "properties": {
+        "allow_gaps": {
+          "description": "The law leaves values between rows uncovered. Looking one up is still\nan error.",
+          "type": "boolean"
+        },
+        "boundary_dtype": {
+          "description": "`integer` or `decimal`.",
+          "enum": [
+            "integer",
+            "Integer",
+            "decimal",
+            "Decimal",
+            "Money",
+            "money",
+            "Rate",
+            "rate"
+          ],
+          "type": "string"
+        },
+        "columns": {
+          "additionalProperties": {
+            "$ref": "#/$defs/IntervalColumnSpec"
+          },
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "default": {},
+          "propertyNames": {
+            "not": {
+              "enum": [
+                "corpus_citation_path",
+                "corpus_citation_paths",
+                "source_sha256",
+                "source_verification"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "corpus_citation_path": {
+          "pattern": "^[a-z]{2,3}(?:-[a-z0-9]+)*/[a-z][a-z0-9-]*(?:/[A-Za-z0-9](?:[A-Za-z0-9 .:\\-–]*[A-Za-z0-9.:\\-–])?)+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "pattern": "^[a-z]{2}(?:-[a-z0-9]+)*:(?:legislation|policies|regulations|statutes)/(?:[A-Za-z0-9_.~-]+/)*[A-Za-z0-9_.~-]+#[A-Za-z0-9_.-]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input": {
+          "description": "What the bounds measure, such as `taxable_income`. A label for\nreaders, like a parameter's `indexed_by`: a formula always writes the\nvalue it looks up.",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "rows": {
+          "$ref": "#/$defs/IntervalRowDefaults",
+          "default": {
+            "lower_inclusive": true,
+            "upper_inclusive": false
+          },
+          "description": "Which ends a row includes when it does not say so itself."
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "versions": {
+          "items": {
+            "$ref": "#/$defs/IntervalTableVersionSpec"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "input",
+        "boundary_dtype",
+        "versions"
+      ],
+      "type": "object"
+    },
+    "IntervalTableVersionSpec": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "description": "The whole table in force over one date range.",
+      "properties": {
+        "effective_from": {
+          "format": "date",
+          "type": "string"
+        },
+        "effective_to": {
+          "format": "date",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "values": {
+          "items": {
+            "$ref": "#/$defs/IntervalRowSpec"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "effective_from",
+        "values"
+      ],
+      "type": "object"
+    },
+    "JudgmentExprSpec": {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "comparison",
+              "type": "string"
+            },
+            "left": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            },
+            "op": {
+              "$ref": "#/$defs/ComparisonOpSpec"
+            },
+            "right": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "left",
+            "op",
+            "right"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "derived",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "current_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "relation_member",
+              "type": "string"
+            },
+            "related_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "relation": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "relation",
+            "current_slot",
+            "related_slot"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "Test a declared relation's tuple in its slot order, inside a predicate.",
+          "properties": {
+            "kind": {
+              "const": "relation_atom",
+              "type": "string"
+            },
+            "relation": {
+              "type": "string"
+            },
+            "terms": {
+              "items": {
+                "$ref": "#/$defs/TermSpec"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "relation",
+            "terms"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/JudgmentExprSpec"
+            },
+            "kind": {
+              "const": "exists",
+              "type": "string"
+            },
+            "relation": {
+              "type": "string"
+            },
+            "terms": {
+              "items": {
+                "$ref": "#/$defs/TermSpec"
+              },
+              "type": "array"
+            },
+            "variable_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "relation",
+            "terms",
+            "variable_slot",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "Compare term ids; both terms must have the same entity kind.",
+          "properties": {
+            "kind": {
+              "const": "same_entity",
+              "type": "string"
+            },
+            "left": {
+              "$ref": "#/$defs/TermSpec"
+            },
+            "negated": {
+              "type": "boolean"
+            },
+            "right": {
+              "$ref": "#/$defs/TermSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "left",
+            "right",
+            "negated"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/$defs/JudgmentExprSpec"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "and",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "items"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/$defs/JudgmentExprSpec"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "or",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "items"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "item": {
+              "$ref": "#/$defs/JudgmentExprSpec"
+            },
+            "kind": {
+              "const": "not",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "item"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "Holds when exactly one item holds. First-class in the serialized\nsurface so artifacts and graph consumers see one n-input gate;\n`to_model` lowers it to the flat Or-of-And-of-Nots expansion the\nformula sugar produced before this variant existed, so evaluation,\nshort-circuit reads, missing-input faults, and trace text are\nunchanged. Outcomes and faults also match hand-written expansions\non every input; trace TEXT does not match those byte-for-byte,\nbecause hand-chained and/or nest as binary pairs while this\nlowering is flat n-ary. Expression-level, additive to the\nserialized surface — no artifact-format-version bump.",
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/$defs/JudgmentExprSpec"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "exactly_one",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "items"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "`t.name` for a judgment derived rule in a derived relation's\npredicate: the rule evaluated at the term's id.",
+          "properties": {
+            "kind": {
+              "const": "role_derived",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "term": {
+              "$ref": "#/$defs/TermSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "term",
+            "name"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ModuleMetadata": {
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "id"
+            ]
+          }
+        }
+      ],
+      "description": "Module-level metadata block of a RuleSpec document. Every field is\noptional; the whole block is descriptive and inert — it never affects\nlowering output names, compilation, or execution. The lowered\n[`ProgramSpec`] keeps the (merged) root module's metadata so tooling\nreading a loaded module or a compiled artifact can see it.",
+      "properties": {
+        "encoding_provenance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EncodingProvenance"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "interpretations": {
+          "description": "Descriptive readings adopted where source text is ambiguous, conflicting, or read other than literally. Never affects execution. Interpretation IDs must be unique within the module, alternative IDs must be unique within each interpretation, and affects must name rules defined in the same document. These identity and reference constraints require engine load-time validation. Corpus excerpt verification is the encoder's responsibility.",
+          "items": {
+            "additionalProperties": false,
+            "allOf": [
+              {
+                "not": {
+                  "required": [
+                    "corpus_citation_paths"
+                  ]
+                }
+              }
+            ],
+            "oneOf": [
+              {
+                "allOf": [
+                  {
+                    "not": {
+                      "required": [
+                        "corpus_citation_paths"
+                      ]
+                    }
+                  }
+                ],
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "ruling"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "confirmation"
+                      ]
+                    }
+                  ]
+                },
+                "properties": {
+                  "status": {
+                    "const": "open"
+                  }
+                }
+              },
+              {
+                "allOf": [
+                  {
+                    "not": {
+                      "required": [
+                        "corpus_citation_paths"
+                      ]
+                    }
+                  }
+                ],
+                "not": {
+                  "required": [
+                    "confirmation"
+                  ]
+                },
+                "properties": {
+                  "status": {
+                    "const": "ruled"
+                  }
+                },
+                "required": [
+                  "ruling"
+                ]
+              },
+              {
+                "allOf": [
+                  {
+                    "not": {
+                      "required": [
+                        "corpus_citation_paths"
+                      ]
+                    }
+                  }
+                ],
+                "properties": {
+                  "status": {
+                    "enum": [
+                      "confirmed",
+                      "contradicted"
+                    ]
+                  }
+                },
+                "required": [
+                  "ruling",
+                  "confirmation"
+                ]
+              }
+            ],
+            "properties": {
+              "affects": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "alternatives": {
+                "items": {
+                  "additionalProperties": false,
+                  "allOf": [
+                    {
+                      "not": {
+                        "required": [
+                          "corpus_citation_paths"
+                        ]
+                      }
+                    }
+                  ],
+                  "properties": {
+                    "effect": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                      "type": "string"
+                    },
+                    "reading": {
+                      "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "reading"
+                  ],
+                  "type": "object"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "basis": {
+                "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                "type": "string"
+              },
+              "confirmation": {
+                "additionalProperties": false,
+                "allOf": [
+                  {
+                    "not": {
+                      "required": [
+                        "corpus_citation_paths"
+                      ]
+                    }
+                  }
+                ],
+                "properties": {
+                  "by": {
+                    "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                    "type": "string"
+                  },
+                  "date": {
+                    "format": "date",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                    "type": "string"
+                  },
+                  "excerpt": {
+                    "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                    "type": "string"
+                  },
+                  "record": {
+                    "pattern": "^https://",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "by",
+                  "date",
+                  "excerpt"
+                ],
+                "type": "object"
+              },
+              "id": {
+                "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                "type": "string"
+              },
+              "question": {
+                "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                "type": "string"
+              },
+              "reading": {
+                "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                "type": "string"
+              },
+              "ruling": {
+                "additionalProperties": false,
+                "allOf": [
+                  {
+                    "not": {
+                      "required": [
+                        "corpus_citation_paths"
+                      ]
+                    }
+                  }
+                ],
+                "properties": {
+                  "by": {
+                    "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                    "type": "string"
+                  },
+                  "date": {
+                    "format": "date",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                    "type": "string"
+                  },
+                  "record": {
+                    "pattern": "^https://",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "by",
+                  "date",
+                  "record"
+                ],
+                "type": "object"
+              },
+              "status": {
+                "enum": [
+                  "open",
+                  "ruled",
+                  "confirmed",
+                  "contradicted"
+                ],
+                "type": "string"
+              },
+              "texts": {
+                "items": {
+                  "additionalProperties": false,
+                  "allOf": [
+                    {
+                      "not": {
+                        "required": [
+                          "corpus_citation_paths"
+                        ]
+                      }
+                    }
+                  ],
+                  "properties": {
+                    "corpus_citation_path": {
+                      "pattern": "^[a-z]{2,3}(?:-[a-z0-9]+)*/[a-z][a-z0-9-]*(?:/[A-Za-z0-9](?:[A-Za-z0-9 .:\\-–]*[A-Za-z0-9.:\\-–])?)+$",
+                      "type": "string"
+                    },
+                    "excerpt": {
+                      "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "corpus_citation_path",
+                    "excerpt"
+                  ],
+                  "type": "object"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "question",
+              "texts",
+              "reading",
+              "alternatives",
+              "basis",
+              "status",
+              "affects"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_verification": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceVerification"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "validation": {
+          "items": {
+            "$ref": "#/$defs/ValidationRecord"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "OverPeriodsKindSpec": {
+      "description": "The over-periods reduction vocabulary, mirroring\n[`crate::model::OverPeriodsKind`].",
+      "enum": [
+        "sum",
+        "max",
+        "count",
+        "sum_top_n"
+      ],
+      "type": "string"
+    },
+    "ParameterVersionSpec": {
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "effective_from": {
+          "format": "date",
+          "type": "string"
+        },
+        "effective_to": {
+          "format": "date",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "values": {
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "patternProperties": {
+            "^-?\\d+$": {
+              "$ref": "#/$defs/ScalarValueSpec"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "effective_from",
+        "values"
+      ],
+      "type": "object"
+    },
+    "ProgramInterface": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "description": "`program.interface`. Sets are sorted; `slot_entities` keeps tuple order\nand a provenance's `source_path` keeps traversal order.",
+      "properties": {
+        "entities": {
+          "description": "One entry per entity kind the program can evaluate on, by kind.",
+          "items": {
+            "$ref": "#/$defs/InterfaceEntity"
+          },
+          "type": "array"
+        },
+        "inputs": {
+          "description": "One entry per input slot some expression reads, by name.",
+          "items": {
+            "$ref": "#/$defs/InterfaceInput"
+          },
+          "type": "array"
+        },
+        "interval_tables": {
+          "description": "One entry per interval table, by name, so a caller can tell what a\nreform may change. Left out when there is none.",
+          "items": {
+            "$ref": "#/$defs/InterfaceIntervalTable"
+          },
+          "type": "array"
+        },
+        "relations": {
+          "description": "One entry per declared relation, by name.",
+          "items": {
+            "$ref": "#/$defs/InterfaceRelation"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "entities",
+        "inputs",
+        "relations"
+      ],
+      "type": "object"
+    },
+    "RelatedValueRefSpec": {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "input",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "derived",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RelationDerivationSpec": {
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "current_slot": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "entity": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "member_relation": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "predicate": {
+          "$ref": "#/$defs/JudgmentExprSpec"
+        },
+        "related_slot": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "slot_entities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "source_path": {
+          "items": {
+            "$ref": "#/$defs/RelationPathStepSpec"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "source_relation": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "current_slot",
+        "related_slot",
+        "predicate"
+      ],
+      "type": "object"
+    },
+    "RelationPathStepSpec": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "from_slot": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "relation": {
+          "type": "string"
+        },
+        "to_slot": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "relation",
+        "from_slot",
+        "to_slot"
+      ],
+      "type": "object"
+    },
+    "RelationProvenance": {
+      "description": "What the declaration makes a relation.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "A data relation.",
+          "properties": {
+            "kind": {
+              "const": "supplied",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "A `derived_relation`.",
+          "properties": {
+            "kind": {
+              "const": "derived",
+              "type": "string"
+            },
+            "reads": {
+              "$ref": "#/$defs/RelationReads"
+            },
+            "rule": {
+              "description": "The id of the rule that derives it.",
+              "type": "string"
+            },
+            "source_relation": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "rule",
+            "source_relation",
+            "reads"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "A `derived_relation` whose candidates come from a path.",
+          "properties": {
+            "kind": {
+              "const": "source_path",
+              "type": "string"
+            },
+            "reads": {
+              "$ref": "#/$defs/RelationReads"
+            },
+            "rule": {
+              "type": "string"
+            },
+            "source_path": {
+              "items": {
+                "$ref": "#/$defs/RelationPathStepSpec"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "rule",
+            "source_path",
+            "reads"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RelationReads": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "description": "What a derived relation's predicate mentions directly, plus the relations\na path source traverses.",
+      "properties": {
+        "inputs": {
+          "description": "Input slots.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "relations": {
+          "description": "Relation names.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rules": {
+          "description": "Rule ids (the public id, or the name of a rule without one).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "inputs",
+        "rules",
+        "relations"
+      ],
+      "type": "object"
+    },
+    "RelationSpec": {
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "arity": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "derivation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RelationDerivationSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "slot_entities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "arity"
+      ],
+      "type": "object"
+    },
+    "RoundingModeSpec": {
+      "description": "The RuleSpec `rounding:` vocabulary, mirroring [`crate::model::RoundingMode`].",
+      "enum": [
+        "half_up",
+        "half_even",
+        "floor",
+        "ceil"
+      ],
+      "type": "string"
+    },
+    "ScalarExprSpec": {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "literal",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/ScalarValueSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "input",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "input": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "input_for_year",
+              "type": "string"
+            },
+            "year": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "input",
+            "year"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "default": {
+              "$ref": "#/$defs/ScalarValueSpec"
+            },
+            "kind": {
+              "const": "input_or_else",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name",
+            "default"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "derived",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "index": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            },
+            "kind": {
+              "const": "parameter_lookup",
+              "type": "string"
+            },
+            "parameter": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "parameter",
+            "index"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "An operation on the row of an interval table that covers `input`.",
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            },
+            "kind": {
+              "const": "interval_table",
+              "type": "string"
+            },
+            "op": {
+              "$ref": "#/$defs/IntervalTableOp"
+            },
+            "table": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "table",
+            "op",
+            "input"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/$defs/ScalarExprSpec"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "add",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "items"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "sub",
+              "type": "string"
+            },
+            "left": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            },
+            "right": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "left",
+            "right"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "mul",
+              "type": "string"
+            },
+            "left": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            },
+            "right": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "left",
+            "right"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "div",
+              "type": "string"
+            },
+            "left": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            },
+            "right": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "left",
+            "right"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/$defs/ScalarExprSpec"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "kind": {
+              "const": "max",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "items"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/$defs/ScalarExprSpec"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "kind": {
+              "const": "min",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "items"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "ceil",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "floor",
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "Exact whole Gregorian calendar-year units to month units.",
+          "properties": {
+            "kind": {
+              "const": "calendar_years_to_months",
+              "type": "string"
+            },
+            "years": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "years"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "period_start",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "period_end",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "date": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            },
+            "days": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            },
+            "kind": {
+              "const": "date_add_days",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "date",
+            "days"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "date": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            },
+            "kind": {
+              "const": "date_add_months",
+              "type": "string"
+            },
+            "months": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "date",
+            "months"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "date": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            },
+            "kind": {
+              "const": "date_add_years",
+              "type": "string"
+            },
+            "years": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "date",
+            "years"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "from": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            },
+            "kind": {
+              "const": "days_between",
+              "type": "string"
+            },
+            "to": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "from",
+            "to"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "current_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "only_related",
+              "type": "string"
+            },
+            "related_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "relation": {
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/RelatedValueRefSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "relation",
+            "current_slot",
+            "related_slot",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "current_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "count_related",
+              "type": "string"
+            },
+            "related_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "relation": {
+              "type": "string"
+            },
+            "where": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/JudgmentExprSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "kind",
+            "relation",
+            "current_slot",
+            "related_slot"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "current_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "sum_related",
+              "type": "string"
+            },
+            "related_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "relation": {
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/RelatedValueRefSpec"
+            },
+            "where": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/JudgmentExprSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "kind",
+            "relation",
+            "current_slot",
+            "related_slot",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "`min`/`max` (and `min_where`/`max_where`) over related entities. A\nnew variant: an engine without it refuses the artifact on load, and a\nprogram that does not use it serializes exactly as before.",
+          "properties": {
+            "current_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "extreme": {
+              "$ref": "#/$defs/ExtremeSpec"
+            },
+            "kind": {
+              "const": "extreme_related",
+              "type": "string"
+            },
+            "related_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "relation": {
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/RelatedValueRefSpec"
+            },
+            "where": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/JudgmentExprSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "kind",
+            "extreme",
+            "relation",
+            "current_slot",
+            "related_slot",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "`only(relation.field)`: the value of the single related entity. Zero\nor several members fail the evaluation.",
+          "properties": {
+            "current_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "single_related",
+              "type": "string"
+            },
+            "related_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "relation": {
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/RelatedValueRefSpec"
+            },
+            "where": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/JudgmentExprSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "kind",
+            "relation",
+            "current_slot",
+            "related_slot",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "condition": {
+              "$ref": "#/$defs/JudgmentExprSpec"
+            },
+            "else_expr": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            },
+            "kind": {
+              "const": "if",
+              "type": "string"
+            },
+            "then_expr": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "condition",
+            "then_expr",
+            "else_expr"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "The fallback of a `match` without a `_ =>` arm, reached only when the\nsubject equals none of `patterns`; evaluating it is an error, never a\nvalue. It carries the subject and every listed pattern so evaluators\nthat compute both branches of a conditional can tell which rows reach\nit.",
+          "properties": {
+            "kind": {
+              "const": "no_match",
+              "type": "string"
+            },
+            "patterns": {
+              "items": {
+                "$ref": "#/$defs/ScalarExprSpec"
+              },
+              "type": "array"
+            },
+            "subject": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "subject",
+            "patterns"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "Reduction over an entity's own period axis (lifetime execution only).\n`n` is present only for the `sum_top_n` reduction. Expression-level,\nadditive to the serialized surface — no artifact-format-version bump.",
+          "properties": {
+            "kind": {
+              "const": "over_periods",
+              "type": "string"
+            },
+            "n": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ScalarExprSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "over": {
+              "$ref": "#/$defs/OverPeriodsKindSpec"
+            },
+            "value": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "over",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "`t.name` for an input in a derived relation's predicate: the input\nread at the term's id. An engine without relation roles refuses the\nunknown `kind` on load.",
+          "properties": {
+            "kind": {
+              "const": "role_input",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "term": {
+              "$ref": "#/$defs/TermSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "term",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "`t.name` for a scalar derived rule in a derived relation's predicate:\nthe rule evaluated at the term's id.",
+          "properties": {
+            "kind": {
+              "const": "role_derived",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "term": {
+              "$ref": "#/$defs/TermSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "term",
+            "name"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ScalarValueSpec": {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "bool",
+              "type": "string"
+            },
+            "value": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "integer",
+              "type": "string"
+            },
+            "value": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "decimal",
+              "type": "string"
+            },
+            "value": {
+              "description": "Decimal value as a quoted string (arbitrary precision) or a JSON integer; floats are rejected.",
+              "type": [
+                "string",
+                "integer"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "text",
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "date",
+              "type": "string"
+            },
+            "value": {
+              "format": "date",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SelectedYearInput": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "dtype": {
+          "type": "string"
+        },
+        "entity": {
+          "type": "string"
+        },
+        "id": {
+          "pattern": "^[a-z]{2}(?:-[a-z0-9]+)*:(?:legislation|policies|regulations|statutes)/(?:[A-Za-z0-9_.~-]+/)*[A-Za-z0-9_.~-]+#[A-Za-z0-9_.-]+$",
+          "type": "string"
+        },
+        "period": {
+          "type": "string"
+        },
+        "slot": {
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "type": "string"
+        },
+        "unit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "slot",
+        "entity",
+        "dtype",
+        "period"
+      ],
+      "type": "object"
+    },
+    "SourceClosure": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "description": "Which RuleSpec text an artifact was compiled from: every module text the\nloader read to lower the program, the root included. It identifies module\ntext and nothing else; a corpus provision index, which fills `source_url`\nfields after compilation, is not in it.",
+      "if": {
+        "properties": {
+          "root": {
+            "type": "string"
+          }
+        }
+      },
+      "properties": {
+        "digest": {
+          "description": "`sha256:` and the SHA-256 of `axiom-rules-engine/source-closure/v1\\n`\nfollowed by one `<target>\\t<sha256>\\n` line per module, in order\n(an empty target for an originless root).",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "modules": {
+          "description": "One entry per module text, sorted by target, an originless root first.",
+          "items": {
+            "$ref": "#/$defs/SourceClosureModule"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "root": {
+          "description": "The root module's canonical target; null for an originless root (an\nin-memory string, or a composition file).",
+          "pattern": "^[a-z]{2}(?:-[a-z0-9]+)*:(?:legislation|policies|regulations|statutes)/(?:[A-Za-z0-9_.~-]+/)*[A-Za-z0-9_.~-]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "modules",
+        "digest",
+        "root"
+      ],
+      "then": {
+        "properties": {
+          "modules": {
+            "items": {
+              "properties": {
+                "target": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "type": "object"
+    },
+    "SourceClosureModule": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "sha256": {
+          "description": "The SHA-256 of the module's exact text, 64 lowercase hex digits.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "target": {
+          "description": "The module's canonical target; null for an originless root.",
+          "pattern": "^[a-z]{2}(?:-[a-z0-9]+)*:(?:legislation|policies|regulations|statutes)/(?:[A-Za-z0-9_.~-]+/)*[A-Za-z0-9_.~-]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "sha256",
+        "target"
+      ],
+      "type": "object"
+    },
+    "SourceVerification": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "description": "Grounding of a module in legal source text. `corpus_citation_path`\naddresses the provision in the Axiom corpus; `source_sha256` pins the\nSHA-256 hex digest of the exact provision text the module was encoded\nfrom, so tooling can detect mechanically when the published source has\nchanged out from under the encoding. `upstream_source_check` records the\nhigher-authority sources checked before using guidance or another\nimplementation source. The mapping is exact: the singular citation path\nis required and unknown/plural fields are rejected.",
+      "properties": {
+        "corpus_citation_path": {
+          "pattern": "^[a-z]{2,3}(?:-[a-z0-9]+)*/[a-z][a-z0-9-]*(?:/[A-Za-z0-9](?:[A-Za-z0-9 .:\\-–]*[A-Za-z0-9.:\\-–])?)+$",
+          "type": "string"
+        },
+        "source_sha256": {
+          "pattern": "^[0-9a-fA-F]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "upstream_source_check": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UpstreamSourceCheck"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "corpus_citation_path"
+      ],
+      "type": "object"
+    },
+    "TermSpec": {
+      "description": "An entity id in a derived relation's predicate, mirroring\n[`crate::model::Term`].",
+      "oneOf": [
+        {
+          "const": "anchor",
+          "description": "The id the relation is read from: its current slot.",
+          "type": "string"
+        },
+        {
+          "const": "candidate",
+          "description": "The id being tested: its related slot.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "description": "Index counted from the innermost enclosing `exists`.",
+          "properties": {
+            "var": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "var"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "UnitSpec": {
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "currency",
+              "type": "string"
+            },
+            "minor_units": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "minor_units"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "count",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "ratio",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "duration",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "required": [
+                  "corpus_citation_paths"
+                ]
+              }
+            }
+          ],
+          "properties": {
+            "kind": {
+              "const": "custom",
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "label"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "UpstreamSourceCheck": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "description": "Structural record of a higher-authority source audit. The encoder owns\nsemantic policy for accepted statuses, path authority, and rationale\nquality; the engine preserves the exact typed record in compiled artifacts.",
+      "properties": {
+        "checked_paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rationale": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "checked_paths",
+        "rationale"
+      ],
+      "type": "object"
+    },
+    "ValidationRecord": {
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "corpus_citation_paths"
+            ]
+          }
+        }
+      ],
+      "description": "One oracle-validation result for the module: which oracle, whether the\nencoding currently matches it, and when it last ran.",
+      "properties": {
+        "last_run": {
+          "format": "date",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "oracle": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/ValidationStatus"
+        }
+      },
+      "required": [
+        "oracle",
+        "status"
+      ],
+      "type": "object"
+    },
+    "ValidationStatus": {
+      "description": "Outcome of an oracle validation run. Any other status string is\nrejected at parse time.",
+      "enum": [
+        "matches",
+        "mismatches",
+        "pending"
+      ],
+      "type": "string"
+    },
+    "ValuesBasis": {
+      "oneOf": [
+        {
+          "const": "parameter_index",
+          "description": "The table keys of the parameters every read site indexes.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$id": "https://schemas.axiom-foundation.org/rules-engine/compiled-artifact.v3.schema.json",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "not": {
+        "required": [
+          "corpus_citation_paths"
+        ]
+      }
+    }
+  ],
+  "description": "A compiled RuleSpec program, artifact format 3: the ProgramSpec IR with its interface block (entity roster, input slots, relations and interval tables), evaluation order, fast-path metadata and input catalog, stamped with the artifact format version, the compiling engine's version and build, and the digests of the RuleSpec module texts it was compiled from. Produced by `axiom-rules-engine compile`.",
+  "properties": {
+    "artifact_format_version": {
+      "const": 3,
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "engine_build": {
+      "$ref": "#/$defs/EngineBuild"
+    },
+    "engine_version": {
+      "description": "The semantic version of the engine that compiled the artifact.",
+      "type": "string"
+    },
+    "metadata": {
+      "$ref": "#/$defs/CompiledProgramMetadata"
+    },
+    "program": {
+      "$ref": "#/$defs/ArtifactProgram"
+    },
+    "source_closure": {
+      "$ref": "#/$defs/SourceClosure",
+      "description": "Omitted when the artifact was compiled from a ProgramSpec, which has no RuleSpec source."
+    }
+  },
+  "required": [
+    "artifact_format_version",
+    "program",
+    "metadata",
+    "engine_version",
+    "engine_build"
+  ],
+  "title": "Axiom compiled program artifact",
+  "type": "object"
+}

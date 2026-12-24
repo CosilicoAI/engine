@@ -9,12 +9,15 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use crate::formula::MAX_FORMULA_DEPTH;
+use crate::interval_table::{IntervalTableError, IntervalTableSpec};
 use crate::source::ModuleSource;
 
 use crate::spec::{
-    DerivedSemanticsSpec, IndexedParameterSpec, JudgmentExprSpec, ParameterVersionSpec,
-    ProgramSpec, RelatedValueRefSpec, RelationDerivationSpec, RelationSpec, ScalarExprSpec,
-    ScalarValueSpec, UnitSpec,
+    DerivedSemanticsSpec, Expression, IndexedParameterSpec, InputDeclarationSpec, InputElection,
+    JudgmentExprSpec, ParameterVersionSpec, ProgramSpec, RelationDerivationSpec,
+    RelationPathStepSpec, RelationSpec, ScalarExprSpec, ScalarValueSpec, UnitSpec,
+    bounded_for_error, check_input_slot, check_name,
 };
 
 /// The only content roots admitted directly below a jurisdiction directory.
@@ -34,6 +37,105 @@ pub const RULESPEC_ATOMIC_ROOTS: [&str; 4] = ["legislation", "policies", "regula
 
 #[derive(Debug, Error)]
 pub enum RuleSpecError {
+    #[error(transparent)]
+    Spec(#[from] crate::spec::SpecError),
+    #[error("invalid selected-year input: {0}")]
+    SelectedYearInput(String),
+    #[error(
+        "RuleSpec module `{path}` interpretation `{id}` has invalid id `{id}`; expected lowercase kebab-case"
+    )]
+    InvalidInterpretationId { path: String, id: String },
+    #[error("RuleSpec module `{path}` repeats interpretation id `{id}`")]
+    DuplicateInterpretationId { path: String, id: String },
+    #[error(
+        "RuleSpec module `{path}` interpretation `{id}` has invalid alternative id `{alternative_id}`; expected lowercase kebab-case"
+    )]
+    InvalidInterpretationAlternativeId {
+        path: String,
+        id: String,
+        alternative_id: String,
+    },
+    #[error(
+        "RuleSpec module `{path}` interpretation `{id}` repeats alternative id `{alternative_id}`"
+    )]
+    DuplicateInterpretationAlternativeId {
+        path: String,
+        id: String,
+        alternative_id: String,
+    },
+    #[error("RuleSpec module `{path}` interpretation `{id}` has blank `{field}`: {value:?}")]
+    BlankInterpretationField {
+        path: String,
+        id: String,
+        field: String,
+        value: String,
+    },
+    #[error("RuleSpec module `{path}` interpretation `{id}` requires non-empty `{field}`")]
+    EmptyInterpretationCollection {
+        path: String,
+        id: String,
+        field: &'static str,
+    },
+    #[error(
+        "RuleSpec module `{path}` interpretation `{id}` has noncanonical corpus citation path `{value}`"
+    )]
+    InvalidInterpretationCitationPath {
+        path: String,
+        id: String,
+        value: String,
+    },
+    #[error(
+        "RuleSpec module `{path}` interpretation `{id}` has invalid `{field}` date `{value}`; expected a real YYYY-MM-DD date"
+    )]
+    InvalidInterpretationDate {
+        path: String,
+        id: String,
+        field: &'static str,
+        value: String,
+    },
+    #[error(
+        "RuleSpec module `{path}` interpretation `{id}` has invalid `{field}` record `{value}`; expected https://"
+    )]
+    InvalidInterpretationRecord {
+        path: String,
+        id: String,
+        field: &'static str,
+        value: String,
+    },
+    #[error(
+        "RuleSpec module `{path}` interpretation `{id}` with status {status:?} has `{field}` {requirement}"
+    )]
+    InvalidInterpretationStatusFields {
+        path: String,
+        id: String,
+        status: InterpretationStatus,
+        field: &'static str,
+        requirement: &'static str,
+    },
+    #[error(
+        "RuleSpec module `{path}` interpretation `{id}` affects rules not defined in this document: {names:?}"
+    )]
+    UnresolvedInterpretationAffects {
+        path: String,
+        id: String,
+        names: Vec<String>,
+    },
+    #[error(
+        "only_related in `{citing}` requires one declared Boolean input `{input}` owned by the related entity: {message}"
+    )]
+    OnlyRelatedInput {
+        citing: String,
+        input: String,
+        message: String,
+    },
+    #[error("RuleSpec module `{module}` input `{input}`: {message}")]
+    InputElection {
+        module: String,
+        input: String,
+        message: String,
+    },
+    #[error("RuleSpec module `{module}` `inputs` entry {index} carries an `election` but no name")]
+    UnnamedInputElection { module: String, index: usize },
     #[error("yaml parse error: {0}")]
     Yaml(#[from] serde_yaml::Error),
     /// A module reached through the import walk failed to deserialize. Names
@@ -43,6 +145,12 @@ pub enum RuleSpecError {
     ModuleYaml {
         target: String,
         error: serde_yaml::Error,
+    },
+    /// Names the module that declares the table, which may be an import.
+    #[error("RuleSpec module `{path}`: {error}")]
+    IntervalTable {
+        path: String,
+        error: Box<IntervalTableError>,
     },
     #[error("RuleSpec requires exact `format: rulespec/v1`")]
     MissingDiscriminator,
@@ -89,8 +197,36 @@ pub enum RuleSpecError {
     ModuleNotFound { target: String },
     #[error(transparent)]
     Source(#[from] crate::source::SourceError),
-    #[error("failed to parse RuleSpec formula: {0}")]
-    Formula(#[from] crate::formula::FormulaError),
+    /// The formula source failed to lex, parse or lower. A syntax error in a
+    /// rule's formula names the rule in `rule`, and the version's
+    /// `effective_from` in `effective_from` when the rule has several
+    /// versions. Its line and column point into that formula's text as
+    /// written, whitespace around it included, not into the YAML file; a
+    /// column counts Unicode scalar values from 1. An error found in the
+    /// module the loader generates from every formula, such as a lowering
+    /// error, names no rule. `docs/rulespec-format.md` ("Formula parse
+    /// errors") gives the full rule.
+    #[error(
+        "failed to parse {}: {error}",
+        formula_subject(rule.as_deref(), effective_from.as_ref())
+    )]
+    Formula {
+        rule: Option<String>,
+        effective_from: Option<NaiveDate>,
+        #[source]
+        error: crate::formula::FormulaError,
+    },
+    /// A version date outside the four-digit years the formula source can
+    /// spell. `field` is `effective_from` or `effective_to`.
+    #[error(
+        "RuleSpec file `{path}` rule `{name}` has {field} {date}, outside the dates a RuleSpec version can take (0000-01-01 to 9999-12-31)"
+    )]
+    EffectiveDateOutOfRange {
+        path: String,
+        name: String,
+        field: &'static str,
+        date: NaiveDate,
+    },
     /// `name` and `entity` are copied into the generated formula source
     /// unquoted, so each must lex as exactly one token.
     #[error("RuleSpec rule {name:?} has {field} {value:?}; it must be exactly one {expected}")]
@@ -101,7 +237,9 @@ pub enum RuleSpecError {
         expected: &'static str,
     },
     /// The generated formula source indents every formula line, which would
-    /// change the value of a string literal that spans a line feed.
+    /// change the value of a string literal that spans a line feed. `line`
+    /// and `col` locate the literal's opening quote in the formula text
+    /// before trimming; `col` counts Unicode scalar values from 1.
     #[error(
         "RuleSpec rule `{name}` has a line break inside the string literal at formula line {line}, column {col}; write it as the \\n escape"
     )]
@@ -121,6 +259,28 @@ pub enum RuleSpecError {
         "RuleSpec rule `{name}` declares `rounding` but has kind `{kind}`; output rounding applies only to `derived` currency rules"
     )]
     RoundingOnNonDerivedRule { name: String, kind: String },
+    /// A bare read of a reserved name never reaches a declaration of it.
+    #[error(
+        "[reserved_declaration_name] `{name}` is declared in `{path}` as {kind}, but the name is reserved: {reason}; rename it"
+    )]
+    ReservedDeclarationName {
+        kind: &'static str,
+        name: String,
+        path: String,
+        reason: &'static str,
+    },
+    /// Each bare read of a name reaches one declaration, so two declarations
+    /// of different kinds would give one name two meanings.
+    #[error(
+        "[declaration_name_clash] `{name}` is declared in `{first_path}` as {first} and in `{second_path}` as {second}; each bare `{name}` would read just one of them, so one name would mean two things; rename one"
+    )]
+    DeclarationNameClash {
+        name: String,
+        first: &'static str,
+        first_path: String,
+        second: &'static str,
+        second_path: String,
+    },
     #[error(
         "RuleSpec file `{path}` rule `{name}` declares unsupported `default`; rule-level defaults have no defined semantics, so remove it and express the fallback explicitly in the formula"
     )]
@@ -174,6 +334,22 @@ pub enum RuleSpecError {
     MissingDerivedRelationArity { name: String },
     #[error("RuleSpec derived relation `{name}` must declare derived_relation.source_relation")]
     MissingDerivedRelationSource { name: String },
+    #[error(
+        "relation_path_source_conflict: RuleSpec derived relation `{name}` cannot declare both source_relation and source_path"
+    )]
+    RelationPathSourceConflict { name: String },
+    #[error(
+        "relation_path_requires_binary_declaration: RuleSpec path-sourced relation `{name}` must explicitly declare arity: 2, slot_entities and distinct current_slot and related_slot"
+    )]
+    RelationPathRequiresBinaryDeclaration { name: String },
+    #[error(
+        "relation_path_forbidden_field: RuleSpec path-sourced relation `{name}` cannot declare {field}"
+    )]
+    RelationPathForbiddenField { name: String, field: &'static str },
+    #[error(
+        "relation_path_empty: RuleSpec derived relation `{name}` must declare at least one source_path step"
+    )]
+    RelationPathEmpty { name: String },
     #[error(
         "RuleSpec derived relation `{name}` must declare exactly one membership formula version"
     )]
@@ -249,6 +425,14 @@ pub enum RuleSpecError {
         value_kind: String,
     },
     #[error(
+        "RuleSpec source relation `{name}` cannot bind `{value}` to `{target}` because their columns or the types of their bounds differ"
+    )]
+    SourceRelationSetColumnsMismatch {
+        name: String,
+        target: String,
+        value: String,
+    },
+    #[error(
         "RuleSpec source relation `{name}` cannot bind `{value}` to `{target}` because their derived entities differ"
     )]
     SourceRelationSetEntityMismatch {
@@ -286,6 +470,11 @@ pub enum RuleSpecError {
         existing: Vec<String>,
         new: Vec<String>,
     },
+    /// All relation references that cannot be bound in the modules that read them.
+    #[error("{}", format_relation_references(references))]
+    RelationReferences {
+        references: Vec<RelationReferenceError>,
+    },
     #[error(
         "`{citing}` aggregates relation `{relation}` from entity `{entity}`, but every slot of the relation ({slot_entities:?}) holds `{entity}`, so the aggregation direction is ambiguous. Wrap the relation in a `derived_relation` whose explicit `current_slot` and `related_slot` say which side the rule aggregates from"
     )]
@@ -320,8 +509,143 @@ pub enum RuleSpecError {
         "RuleSpec module `{path}` declares removed plural `corpus_citation_paths`; every source/proof node must declare exactly one singular `corpus_citation_path`"
     )]
     PluralCorpusCitationPaths { path: String },
+    #[error("RuleSpec module `{path}`: {message}")]
+    InvalidKey { path: String, message: String },
+    /// Lowering refused a rule that lacks something it must declare, and the
+    /// rule has unknown keys, which may be why. `error` is the refusal, one of
+    /// the variants that say what a rule must declare. No other error is
+    /// wrapped.
+    #[error("{error}\n{keys}")]
+    WithUnknownKeys {
+        #[source]
+        error: Box<RuleSpecError>,
+        keys: RuleSpecDiagnosticReport,
+    },
     #[error("strict RuleSpec validation failed:\n{0}")]
     StrictDiagnostics(RuleSpecDiagnosticReport),
+}
+
+/// One refused read, with the declarations relevant to its diagnostic.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RelationReferenceError {
+    /// The rule or derived relation that reads the name.
+    pub citing: String,
+    pub relation: String,
+    pub code: RelationReferenceCode,
+    /// The competing targets, or those found outside the reader's scope.
+    pub declarations: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RelationReferenceCode {
+    Ambiguous,
+    NotImported,
+    InvalidId,
+}
+
+impl fmt::Display for RelationReferenceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let declarations = self
+            .declarations
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let citing = &self.citing;
+        let relation = bounded_for_error(&self.relation);
+        match self.code {
+            RelationReferenceCode::Ambiguous => write!(
+                formatter,
+                "[ambiguous_relation_reference] `{citing}` reads relation `{relation}`. Matching relations are {declarations}. Use distinct aliases, declare `{relation}` locally, or narrow the imports."
+            ),
+            RelationReferenceCode::NotImported => write!(
+                formatter,
+                "[relation_not_imported] `{citing}` reads relation `{relation}`, which neither its module nor its imports declare. The program declares {declarations}. Import the declaring module or declare `{relation}` in the module that reads it."
+            ),
+            RelationReferenceCode::InvalidId => write!(
+                formatter,
+                "[invalid_relation_id] `{citing}` reads relation `{relation}`. Use a short name or a canonical module target followed by `#relation.` and a relation name."
+            ),
+        }
+    }
+}
+
+fn format_relation_references(references: &[RelationReferenceError]) -> String {
+    references
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// An error in the generated module names no rule.
+impl From<crate::formula::FormulaError> for RuleSpecError {
+    fn from(error: crate::formula::FormulaError) -> Self {
+        RuleSpecError::Formula {
+            rule: None,
+            effective_from: None,
+            error,
+        }
+    }
+}
+
+/// What [`RuleSpecError::Formula`] failed to parse: one rule's formula, or
+/// the generated module when no rule is known.
+fn formula_subject(rule: Option<&str>, effective_from: Option<&NaiveDate>) -> String {
+    match (rule, effective_from) {
+        (Some(rule), Some(date)) => {
+            format!("the formula of RuleSpec rule `{rule}` effective from {date}")
+        }
+        (Some(rule), None) => format!("the formula of RuleSpec rule `{rule}`"),
+        (None, _) => "RuleSpec formula".to_string(),
+    }
+}
+
+/// The first and last dates whose year the formula lexer reads: four digits.
+pub(crate) const FIRST_FORMULA_DATE: NaiveDate =
+    NaiveDate::from_ymd_opt(0, 1, 1).expect("a valid date");
+pub(crate) const LAST_FORMULA_DATE: NaiveDate =
+    NaiveDate::from_ymd_opt(9999, 12, 31).expect("a valid date");
+
+/// Parse `written`, a formula as the YAML holds it, trimmed as the loader
+/// trims it, and attribute any error to `rule`. `parse` sees the trimmed
+/// text; a parse error's position is moved back by the whitespace the trim
+/// removed, so it counts from the formula as written. Every path that parses
+/// a trimmed formula goes through here, so their positions agree.
+fn parse_trimmed_formula<T>(
+    written: &str,
+    rule: &str,
+    effective_from: Option<NaiveDate>,
+    parse: impl FnOnce(&str) -> Result<T, crate::formula::FormulaError>,
+) -> Result<T, RuleSpecError> {
+    use crate::formula::FormulaError;
+
+    let trimmed = written.trim();
+    parse(trimmed).map_err(|error| {
+        let error = match error {
+            FormulaError::Parse { line, col, message } => {
+                let leading = &written[..written.len() - written.trim_start().len()];
+                let lines_before = leading.matches('\n').count();
+                let line_start = leading.rfind('\n').map_or(0, |index| index + 1);
+                let col = if line == 1 {
+                    col + leading[line_start..].chars().count()
+                } else {
+                    col
+                };
+                FormulaError::Parse {
+                    line: line + lines_before,
+                    col,
+                    message,
+                }
+            }
+            other => other,
+        };
+        RuleSpecError::Formula {
+            rule: Some(rule.to_string()),
+            effective_from,
+            error,
+        }
+    })
 }
 
 /// Options for RuleSpec semantic lowering.
@@ -339,6 +663,7 @@ impl RuleSpecLoweringOptions {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleSpecDiagnosticCode {
+    UnknownKey,
     NonExhaustiveMatch,
     InvalidRelationArgumentEntityShape,
     UnknownRelationArgumentEntity,
@@ -347,6 +672,7 @@ pub enum RuleSpecDiagnosticCode {
 impl RuleSpecDiagnosticCode {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::UnknownKey => "unknown_rulespec_key",
             Self::NonExhaustiveMatch => "non_exhaustive_match",
             Self::InvalidRelationArgumentEntityShape => "invalid_relation_argument_entity_shape",
             Self::UnknownRelationArgumentEntity => "unknown_relation_argument_entity",
@@ -394,6 +720,9 @@ impl fmt::Display for RuleSpecDiagnosticReport {
             if index > 0 {
                 formatter.write_str("\n")?;
             }
+            if diagnostic.code == RuleSpecDiagnosticCode::UnknownKey {
+                write!(formatter, "[{}] ", diagnostic.code.as_str())?;
+            }
             write!(formatter, "{diagnostic}")?;
         }
         Ok(())
@@ -404,10 +733,51 @@ impl fmt::Display for RuleSpecDiagnosticReport {
 pub struct RuleSpecLoweringOutcome {
     pub program: ProgramSpec,
     pub diagnostics: Vec<RuleSpecDiagnostic>,
+    /// The module texts a loader read to lower `program`. Set by the loaders
+    /// below; `None` when a [`RulesDocument`] was lowered directly.
+    pub source: Option<RuleSpecSourceTexts>,
+}
+
+/// Every module text a loader read to lower a program, the root included,
+/// each with the SHA-256 of its exact text. A compiled artifact records it as
+/// its `source_closure`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RuleSpecSourceTexts {
+    /// The root module's canonical target; `None` for an originless root (an
+    /// in-memory string or a composition file).
+    pub root: Option<String>,
+    /// `(target, sha256)` in the order the loader read them, with 64
+    /// lowercase hex digits per digest. The originless root has no target.
+    pub modules: Vec<(Option<String>, String)>,
+}
+
+fn text_sha256(text: &str) -> String {
+    crate::digest::hex(&crate::digest::sha256(text.as_bytes()))
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct RulesDocument {
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub key_diagnostics: Vec<RuleSpecDiagnostic>,
+    /// Retained for validation of only_related and selected-year reads, and
+    /// for the elections it declares; every other key stays inert.
+    #[serde(default)]
+    pub inputs: serde_yaml::Value,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub imported_input_declarations: Vec<(Option<String>, serde_yaml::Value)>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub input_origin: Option<String>,
+    /// The canonical targets each loaded module imports directly, keyed by
+    /// the module's origin (`None` for an originless composition root).
+    /// Lowering resolves a relation short name a module does not declare in
+    /// that module's own import closure. A missing entry means no imports,
+    /// including in a document assembled through the Rust API.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub module_imports: Vec<(Option<String>, Vec<String>)>,
     #[serde(default)]
     pub format: Option<String>,
     #[serde(default)]
@@ -444,20 +814,37 @@ pub struct ModuleMetadata {
     pub encoding_provenance: Option<EncodingProvenance>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub validation: Vec<ValidationRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema::interpretations_json_schema")
+    )]
+    pub interpretations: Vec<Interpretation>,
 }
 
 impl ModuleMetadata {
+    pub(crate) fn check_names(&self) -> Result<(), crate::spec::SpecError> {
+        for interpretation in &self.interpretations {
+            check_name("interpretation id", &interpretation.id)?;
+            for alternative in &interpretation.alternatives {
+                check_name("alternative id", &alternative.id)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Validate the shape of declared metadata. `path` names the module for
     /// error reporting: the file path for filesystem loads, the canonical
     /// target for source-backed loads, or the module id / `<memory>` for
     /// in-memory strings.
-    fn validate(&self, path: &str) -> Result<(), RuleSpecError> {
+    pub(crate) fn validate(&self, path: &str) -> Result<(), RuleSpecError> {
+        self.check_names()?;
         if let Some(verification) = self.source_verification.as_ref()
             && !is_canonical_corpus_citation_path(&verification.corpus_citation_path)
         {
             return Err(RuleSpecError::InvalidCorpusCitationPath {
                 path: path.to_string(),
-                value: verification.corpus_citation_path.clone(),
+                value: bounded_for_error(&verification.corpus_citation_path),
             });
         }
         if let Some(sha) = self
@@ -468,7 +855,304 @@ impl ModuleMetadata {
         {
             return Err(RuleSpecError::InvalidSourceSha256 {
                 path: path.to_string(),
-                value: sha.to_string(),
+                value: bounded_for_error(sha),
+            });
+        }
+        let mut ids = HashSet::new();
+        for interpretation in &self.interpretations {
+            interpretation.validate(path)?;
+            if !ids.insert(&interpretation.id) {
+                return Err(RuleSpecError::DuplicateInterpretationId {
+                    path: path.to_string(),
+                    id: bounded_for_error(&interpretation.id),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An adopted reading of ambiguous, conflicting, or nonliteral source text.
+/// Descriptive only: the encoder verifies excerpts against the corpus.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Interpretation {
+    #[serde(deserialize_with = "deserialize_strict_string")]
+    pub id: String,
+    #[serde(deserialize_with = "deserialize_strict_string")]
+    pub question: String,
+    pub texts: Vec<InterpretationText>,
+    #[serde(deserialize_with = "deserialize_strict_string")]
+    pub reading: String,
+    pub alternatives: Vec<InterpretationAlternative>,
+    #[serde(deserialize_with = "deserialize_strict_string")]
+    pub basis: String,
+    pub status: InterpretationStatus,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ruling: Option<InterpretationRuling>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub confirmation: Option<InterpretationConfirmation>,
+    #[serde(deserialize_with = "deserialize_strict_string_list")]
+    pub affects: Vec<String>,
+}
+
+/// A verbatim provision in tension with another reading.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct InterpretationText {
+    #[serde(deserialize_with = "deserialize_strict_string")]
+    pub corpus_citation_path: String,
+    #[serde(deserialize_with = "deserialize_strict_string")]
+    pub excerpt: String,
+}
+
+/// Another reading and its optional effect on the result.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct InterpretationAlternative {
+    #[serde(deserialize_with = "deserialize_strict_string")]
+    pub id: String,
+    #[serde(deserialize_with = "deserialize_strict_string")]
+    pub reading: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_strict_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub effect: Option<String>,
+}
+
+/// An organisation's ruling, linked to its public record.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct InterpretationRuling {
+    #[serde(deserialize_with = "deserialize_strict_string")]
+    pub by: String,
+    #[serde(deserialize_with = "deserialize_strict_string")]
+    pub date: String,
+    #[serde(deserialize_with = "deserialize_strict_string")]
+    pub record: String,
+}
+
+/// The publisher organisation's words confirming or contradicting a reading.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct InterpretationConfirmation {
+    #[serde(deserialize_with = "deserialize_strict_string")]
+    pub by: String,
+    #[serde(deserialize_with = "deserialize_strict_string")]
+    pub date: String,
+    #[serde(deserialize_with = "deserialize_strict_string")]
+    pub excerpt: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_strict_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub record: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum InterpretationStatus {
+    Open,
+    Ruled,
+    Confirmed,
+    Contradicted,
+}
+
+impl<'de> Deserialize<'de> for InterpretationStatus {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = deserialize_strict_string(deserializer)?;
+        match value.as_str() {
+            "open" => Ok(Self::Open),
+            "ruled" => Ok(Self::Ruled),
+            "confirmed" => Ok(Self::Confirmed),
+            "contradicted" => Ok(Self::Contradicted),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["open", "ruled", "confirmed", "contradicted"],
+            )),
+        }
+    }
+}
+
+fn is_interpretation_id(value: &str) -> bool {
+    value.split('-').all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+    })
+}
+
+impl Interpretation {
+    fn validate(&self, path: &str) -> Result<(), RuleSpecError> {
+        if !is_interpretation_id(&self.id) {
+            return Err(RuleSpecError::InvalidInterpretationId {
+                path: path.to_string(),
+                id: bounded_for_error(&self.id),
+            });
+        }
+        for (field, value) in [
+            ("question", &self.question),
+            ("reading", &self.reading),
+            ("basis", &self.basis),
+        ] {
+            self.validate_nonblank(path, field, value)?;
+        }
+        for (field, empty) in [
+            ("texts", self.texts.is_empty()),
+            ("alternatives", self.alternatives.is_empty()),
+            ("affects", self.affects.is_empty()),
+        ] {
+            if empty {
+                return Err(RuleSpecError::EmptyInterpretationCollection {
+                    path: path.to_string(),
+                    id: bounded_for_error(&self.id),
+                    field,
+                });
+            }
+        }
+        for (index, text) in self.texts.iter().enumerate() {
+            if !is_canonical_corpus_citation_path(&text.corpus_citation_path) {
+                return Err(RuleSpecError::InvalidInterpretationCitationPath {
+                    path: path.to_string(),
+                    id: bounded_for_error(&self.id),
+                    value: bounded_for_error(&text.corpus_citation_path),
+                });
+            }
+            self.validate_nonblank(path, &format!("texts[{index}].excerpt"), &text.excerpt)?;
+        }
+        let mut alternative_ids = HashSet::new();
+        for (index, alternative) in self.alternatives.iter().enumerate() {
+            if !is_interpretation_id(&alternative.id) {
+                return Err(RuleSpecError::InvalidInterpretationAlternativeId {
+                    path: path.to_string(),
+                    id: bounded_for_error(&self.id),
+                    alternative_id: bounded_for_error(&alternative.id),
+                });
+            }
+            if !alternative_ids.insert(&alternative.id) {
+                return Err(RuleSpecError::DuplicateInterpretationAlternativeId {
+                    path: path.to_string(),
+                    id: bounded_for_error(&self.id),
+                    alternative_id: bounded_for_error(&alternative.id),
+                });
+            }
+            self.validate_nonblank(
+                path,
+                &format!("alternatives[{index}].reading"),
+                &alternative.reading,
+            )?;
+        }
+        for (field, present, required) in [
+            (
+                "ruling",
+                self.ruling.is_some(),
+                self.status != InterpretationStatus::Open,
+            ),
+            (
+                "confirmation",
+                self.confirmation.is_some(),
+                matches!(
+                    self.status,
+                    InterpretationStatus::Confirmed | InterpretationStatus::Contradicted
+                ),
+            ),
+        ] {
+            if present != required {
+                return Err(RuleSpecError::InvalidInterpretationStatusFields {
+                    path: path.to_string(),
+                    id: bounded_for_error(&self.id),
+                    status: self.status,
+                    field,
+                    requirement: if required { "required" } else { "forbidden" },
+                });
+            }
+        }
+        if let Some(ruling) = &self.ruling {
+            self.validate_nonblank(path, "ruling.by", &ruling.by)?;
+            self.validate_date(path, "ruling.date", &ruling.date)?;
+            self.validate_record(path, "ruling.record", &ruling.record)?;
+        }
+        if let Some(confirmation) = &self.confirmation {
+            self.validate_nonblank(path, "confirmation.by", &confirmation.by)?;
+            self.validate_nonblank(path, "confirmation.excerpt", &confirmation.excerpt)?;
+            self.validate_date(path, "confirmation.date", &confirmation.date)?;
+            if let Some(record) = &confirmation.record {
+                self.validate_record(path, "confirmation.record", record)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_nonblank(&self, path: &str, field: &str, value: &str) -> Result<(), RuleSpecError> {
+        if value.trim().is_empty() {
+            return Err(RuleSpecError::BlankInterpretationField {
+                path: path.to_string(),
+                id: bounded_for_error(&self.id),
+                field: field.to_string(),
+                value: bounded_for_error(value),
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_date(
+        &self,
+        path: &str,
+        field: &'static str,
+        value: &str,
+    ) -> Result<(), RuleSpecError> {
+        let exact_shape = value.len() == 10
+            && value.bytes().enumerate().all(|(index, byte)| {
+                if index == 4 || index == 7 {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_digit()
+                }
+            });
+        if !exact_shape || NaiveDate::parse_from_str(value, "%Y-%m-%d").is_err() {
+            return Err(RuleSpecError::InvalidInterpretationDate {
+                path: path.to_string(),
+                id: bounded_for_error(&self.id),
+                field,
+                value: bounded_for_error(value),
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_record(
+        &self,
+        path: &str,
+        field: &'static str,
+        value: &str,
+    ) -> Result<(), RuleSpecError> {
+        if !value.starts_with("https://") {
+            return Err(RuleSpecError::InvalidInterpretationRecord {
+                path: path.to_string(),
+                id: bounded_for_error(&self.id),
+                field,
+                value: bounded_for_error(value),
             });
         }
         Ok(())
@@ -552,6 +1236,9 @@ pub enum ValidationStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuleKind {
     Parameter,
+    /// Law whose rows are keyed by ranges of a number
+    /// ([`crate::interval_table`]).
+    IntervalTable,
     Derived,
     DataRelation,
     DerivedRelation,
@@ -567,6 +1254,7 @@ impl<'de> Deserialize<'de> for RuleKind {
         let value = String::deserialize(deserializer)?;
         Ok(match value.as_str() {
             "parameter" => Self::Parameter,
+            "interval_table" => Self::IntervalTable,
             "derived" => Self::Derived,
             "data_relation" => Self::DataRelation,
             "derived_relation" => Self::DerivedRelation,
@@ -581,6 +1269,7 @@ impl RuleKind {
     fn as_str(&self) -> &str {
         match self {
             Self::Parameter => "parameter",
+            Self::IntervalTable => "interval_table",
             Self::Derived => "derived",
             Self::DataRelation => "data_relation",
             Self::DerivedRelation => "derived_relation",
@@ -606,6 +1295,7 @@ pub struct SourceRef {
 #[serde(untagged)]
 enum DataRelationArgumentRef {
     Entity(String),
+    // Keep the fields here: a separate struct would also read a list.
     Named { entity: String },
 }
 
@@ -643,6 +1333,8 @@ pub struct DerivedRelationRef {
     pub arity: Option<usize>,
     #[serde(default, alias = "source")]
     pub source_relation: Option<String>,
+    #[serde(default)]
+    pub source_path: Option<Vec<RelationPathStepSpec>>,
     #[serde(default, deserialize_with = "deserialize_optional_string_like")]
     pub entity: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_string_like")]
@@ -713,9 +1405,17 @@ pub struct SourceRelationRef {
     pub amendment: Option<SourceRelationAmendment>,
 }
 
+/// `kind: interval_table` refuses a key it does not know, where any other kind
+/// warns about one (`RulesDocument::check_keys`). So deserializing also records
+/// the keys the rule was written with and reads that kind strictly
+/// ([`Self::read_interval_table`]).
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(remote = "Self")]
 pub struct RuleDefinition {
     pub name: String,
+    /// Reserved for opaque tooling records.
+    #[serde(default)]
+    pub metadata: Option<serde::de::IgnoredAny>,
     #[serde(skip)]
     pub origin_target: Option<String>,
     /// `source_verification.corpus_citation_path` of the module the rule was
@@ -772,18 +1472,281 @@ pub struct RuleDefinition {
     pub formula: Option<String>,
     #[serde(default)]
     pub versions: Vec<RuleVersion>,
+    /// `input`, `boundary_dtype`, `rows`, `columns` and `allow_gaps` belong to
+    /// `kind: interval_table`. On every other kind they are keys the reader
+    /// does not know.
+    #[serde(default)]
+    pub input: Option<serde_yaml::Value>,
+    #[serde(default)]
+    pub boundary_dtype: Option<serde_yaml::Value>,
+    #[serde(default)]
+    pub rows: Option<serde_yaml::Value>,
+    #[serde(default)]
+    pub columns: Option<serde_yaml::Value>,
+    #[serde(default)]
+    pub allow_gaps: Option<serde_yaml::Value>,
+    /// The keys the rule was written with.
+    #[serde(skip)]
+    pub keys: Vec<String>,
+    /// The table a rule of `kind: interval_table` declares, without its id
+    /// and provenance.
+    #[serde(skip)]
+    pub interval_table: Option<Box<IntervalTableSpec>>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+impl<'de> Deserialize<'de> for RuleDefinition {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let mut keys = Vec::new();
+        // The derived reader: `remote` makes it an inherent function.
+        let mut rule = Self::deserialize(RecordKeys {
+            inner: deserializer,
+            keys: &mut keys,
+        })?;
+        rule.keys = keys;
+        rule.read_interval_table()
+            .map_err(serde::de::Error::custom)?;
+        Ok(rule)
+    }
+}
+
+impl RuleDefinition {
+    fn read_interval_table(&mut self) -> Result<(), String> {
+        if matches!(self.kind, Some(RuleKind::IntervalTable)) {
+            let table =
+                crate::interval_table::from_rule(self).map_err(|error| error.to_string())?;
+            self.interval_table = Some(Box::new(table));
+        } else if self.versions.iter().any(|version| version.rows.is_some()) {
+            return Err(format!(
+                "rule `{}` has {}a list under `values`; only `kind: interval_table` lists rows there, and any other kind maps whole numbers to values",
+                bounded_for_error(&self.name),
+                if self.kind.is_none() {
+                    "no `kind` but "
+                } else {
+                    ""
+                }
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct RuleVersion {
-    #[serde(default, alias = "from")]
     pub effective_from: Option<NaiveDate>,
-    #[serde(default, alias = "to")]
     pub effective_to: Option<NaiveDate>,
-    #[serde(default, deserialize_with = "deserialize_optional_string_like")]
     pub formula: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_parameter_value_map")]
     pub values: BTreeMap<i64, ScalarValueSpec>,
+    /// The rows an interval table lists under `values`, unread.
+    pub rows: Option<Vec<serde_yaml::Value>>,
+    /// The keys the version was written with.
+    pub keys: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for RuleVersion {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(expecting = "struct RuleVersion")]
+        struct Fields {
+            #[serde(default, alias = "from")]
+            effective_from: Option<NaiveDate>,
+            #[serde(default, alias = "to")]
+            effective_to: Option<NaiveDate>,
+            #[serde(default, deserialize_with = "deserialize_optional_string_like")]
+            formula: Option<String>,
+            #[serde(default)]
+            values: VersionValues,
+        }
+        let mut keys = Vec::new();
+        let fields = Fields::deserialize(RecordKeys {
+            inner: deserializer,
+            keys: &mut keys,
+        })?;
+        Ok(Self {
+            effective_from: fields.effective_from,
+            effective_to: fields.effective_to,
+            formula: fields.formula,
+            values: fields.values.map,
+            rows: fields.values.rows,
+            keys,
+        })
+    }
+}
+
+/// A version's `values`: a parameter's map from whole numbers to values, or
+/// an interval table's list of rows.
+#[derive(Default)]
+struct VersionValues {
+    map: BTreeMap<i64, ScalarValueSpec>,
+    rows: Option<Vec<serde_yaml::Value>>,
+}
+
+impl<'de> Deserialize<'de> for VersionValues {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct MapOrRows;
+
+        impl<'de> serde::de::Visitor<'de> for MapOrRows {
+            type Value = VersionValues;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map")
+            }
+
+            /// `values:` with nothing after it, or a written `null`: no
+            /// values, as for the rule's other optional fields.
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(VersionValues::default())
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let map = deserialize_parameter_value_map(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok(VersionValues { map, rows: None })
+            }
+
+            fn visit_seq<A>(self, rows: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let rows = Vec::deserialize(serde::de::value::SeqAccessDeserializer::new(rows))?;
+                Ok(VersionValues {
+                    map: BTreeMap::new(),
+                    rows: Some(rows),
+                })
+            }
+        }
+
+        deserializer.deserialize_any(MapOrRows)
+    }
+}
+
+/// Wraps a struct's deserializer, then the visitor, map and key it hands
+/// over, to note each key in `keys`. It changes nothing the struct sees, so
+/// values, errors and their positions stay as they are without it.
+struct RecordKeys<'k, T> {
+    inner: T,
+    keys: &'k mut Vec<String>,
+}
+
+impl<'de, D: serde::Deserializer<'de>> serde::Deserializer<'de> for RecordKeys<'_, D> {
+    type Error = D::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_any(visitor)
+    }
+
+    fn deserialize_struct<V: serde::de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_struct(
+            name,
+            fields,
+            RecordKeys {
+                inner: visitor,
+                keys: self.keys,
+            },
+        )
+    }
+
+    fn deserialize_identifier<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_identifier(RecordKeys {
+            inner: visitor,
+            keys: self.keys,
+        })
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map enum ignored_any
+    }
+}
+
+impl<'de, V: serde::de::Visitor<'de>> serde::de::Visitor<'de> for RecordKeys<'_, V> {
+    type Value = V::Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.expecting(formatter)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        self.inner.visit_map(RecordKeys {
+            inner: map,
+            keys: self.keys,
+        })
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        self.inner.visit_seq(seq)
+    }
+
+    /// Reached for a key only: a struct is never written as text.
+    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Self::Value, E> {
+        self.keys.push(key.to_string());
+        self.inner.visit_str(key)
+    }
+}
+
+impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for RecordKeys<'_, A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        self.inner.next_key_seed(RecordKeys {
+            inner: seed,
+            keys: self.keys,
+        })
+    }
+
+    fn next_value_seed<S: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: S,
+    ) -> Result<S::Value, Self::Error> {
+        self.inner.next_value_seed(seed)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.inner.size_hint()
+    }
+}
+
+impl<'de, S: serde::de::DeserializeSeed<'de>> serde::de::DeserializeSeed<'de>
+    for RecordKeys<'_, S>
+{
+    type Value = S::Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        self.inner.deserialize(RecordKeys {
+            inner: deserializer,
+            keys: self.keys,
+        })
+    }
 }
 
 pub fn looks_like_rulespec_yaml(source: &str) -> bool {
@@ -880,9 +1843,196 @@ fn validate_composed_dependency_metadata(source: &str, path: &str) -> Result<(),
     Ok(())
 }
 
-fn validate_recursive_corpus_contract(source: &str, path: &str) -> Result<(), RuleSpecError> {
-    let value: serde_yaml::Value = serde_yaml::from_str(source)?;
-    validate_recursive_corpus_value(&value, path)
+// Ask the derived Deserialize implementation for its accepted spellings,
+// including aliases and renames, without decoding any field values.
+fn field_names<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
+    use serde::de::Visitor;
+
+    #[derive(Default)]
+    struct Fields(&'static [&'static str]);
+
+    impl<'de> serde::Deserializer<'de> for &mut Fields {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            names: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.0 = names;
+            self.deserialize_any(visitor)
+        }
+
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom("field discovery complete"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes
+            byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct
+            map enum identifier ignored_any
+        }
+    }
+
+    let mut fields = Fields::default();
+    let _ = T::deserialize(&mut fields);
+    assert!(!fields.0.is_empty(), "expected a named serde struct");
+    fields.0
+}
+
+fn suggestion(key: &str, names: &[&str]) -> String {
+    // The spelling does not tell which end of the period the author meant.
+    if key.starts_with("effective") {
+        return "; use `effective_from` for the first day or `effective_to` for the last day"
+            .to_string();
+    }
+    // Field names are ASCII. Bound the edit distance work for long keys.
+    let closest = names
+        .iter()
+        .filter(|name| key.len().abs_diff(name.len()) <= 4)
+        .map(|&name| {
+            let mut row: Vec<_> = (0..=name.len()).collect();
+            for a in key.bytes() {
+                let mut diagonal = row[0];
+                row[0] += 1;
+                for (i, b) in name.bytes().enumerate() {
+                    let cost = (diagonal + usize::from(a != b)).min(1 + row[i].min(row[i + 1]));
+                    diagonal = std::mem::replace(&mut row[i + 1], cost);
+                }
+            }
+            (row[name.len()], name)
+        })
+        .min();
+    match closest {
+        Some((distance, name)) if distance <= name.len().div_ceil(3) => {
+            format!("; did you mean `{name}`?")
+        }
+        _ => String::new(),
+    }
+}
+
+/// Whether `node` gives `key` a value. The reader takes null as absent.
+fn has_value(node: &serde_yaml::Value, key: &str) -> bool {
+    node.get(key).is_some_and(|value| !value.is_null())
+}
+
+fn has_merge(value: &serde_yaml::Value) -> bool {
+    use serde_yaml::Value;
+    match value {
+        Value::Mapping(map) => map
+            .iter()
+            .any(|(k, v)| k.as_str() == Some("<<") || has_merge(k) || has_merge(v)),
+        Value::Sequence(items) => items.iter().any(has_merge),
+        Value::Tagged(tag) => has_merge(&tag.value),
+        _ => false,
+    }
+}
+
+impl RulesDocument {
+    fn check_keys(&mut self, raw: &serde_yaml::Value, path: &str) -> Result<(), RuleSpecError> {
+        let Some(rules) = raw.get("rules").and_then(serde_yaml::Value::as_sequence) else {
+            return Ok(());
+        };
+        // `RuleDefinition` also has the fields only an interval table takes.
+        let rule_fields = field_names::<RuleDefinition>()
+            .iter()
+            .copied()
+            .filter(|field| !crate::interval_table::OWN_RULE_KEYS.contains(field))
+            .collect::<Vec<_>>();
+        let version_fields = field_names::<RuleVersion>();
+        for (i, (rule, node)) in self.rules.iter().zip(rules).enumerate() {
+            // Reading this kind has already refused a key it does not know and
+            // a version without rows (`interval_table::from_rule`).
+            if matches!(rule.kind, Some(RuleKind::IntervalTable)) {
+                continue;
+            }
+            // Names are not checked yet, so bound and escape what is quoted.
+            let name = bounded_for_error(&rule.name);
+            let invalid = |message: String| RuleSpecError::InvalidKey {
+                path: path.to_string(),
+                message: format!("rule {name:?}: {message}"),
+            };
+            let mut inspect = |node: &serde_yaml::Value, prefix: String, fields: &[&str]| {
+                let Some(map) = node.as_mapping() else {
+                    return;
+                };
+                for key in map.keys() {
+                    let spelling = key.as_str().map(str::to_owned).unwrap_or_else(|| {
+                        serde_yaml::to_string(key)
+                            .unwrap_or_default()
+                            .trim()
+                            .to_owned()
+                    });
+                    if fields.contains(&spelling.as_str()) {
+                        continue;
+                    }
+                    let hint = suggestion(&spelling, fields);
+                    let key = format!("{prefix}.{}", bounded_for_error(&spelling));
+                    self.key_diagnostics.push(RuleSpecDiagnostic {
+                        code: RuleSpecDiagnosticCode::UnknownKey,
+                        path: path.to_string(),
+                        rule: rule.name.clone(),
+                        occurrences: 1,
+                        message: format!("rule {name:?}: unknown key {key:?}{hint}"),
+                    });
+                }
+            };
+            inspect(node, format!("rules[{i}]"), &rule_fields);
+            if rule.versions.is_empty() {
+                continue;
+            }
+            for key in ["effective_from", "from", "effective_to", "to", "formula"] {
+                if has_value(node, key) {
+                    return Err(invalid(format!("rules[{i}].{key} conflicts with versions")));
+                }
+            }
+            let versions = &node["versions"];
+            let table = (0..rule.versions.len()).any(|j| has_value(&versions[j], "values"));
+            for (j, version) in rule.versions.iter().enumerate() {
+                let prefix = format!("rules[{i}].versions[{j}]");
+                if table && has_value(&versions[j], "formula") {
+                    return Err(invalid(format!("{prefix}.formula conflicts with values")));
+                }
+                if table && version.values.is_empty() {
+                    return Err(invalid(format!("{prefix} needs non-empty values")));
+                }
+                inspect(&versions[j], prefix, version_fields);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_recursive_corpus_contract(
+    source: &str,
+    path: &str,
+) -> Result<serde_yaml::Value, RuleSpecError> {
+    let mut value: serde_yaml::Value = serde_yaml::from_str(source)?;
+    if has_merge(&value) {
+        return Err(RuleSpecError::InvalidKey {
+            path: path.to_string(),
+            message: "YAML merge key `<<` is unsupported".to_string(),
+        });
+    }
+    // Interpretations have a strict typed contract, validated below before
+    // import merging. Let that validator report citation failures with the
+    // entry id rather than the generic recursive corpus-path error.
+    if let Some(module) = value
+        .get_mut("module")
+        .and_then(serde_yaml::Value::as_mapping_mut)
+    {
+        module.remove(serde_yaml::Value::String("interpretations".to_string()));
+    }
+    // A column the next check would report as a malformed citation.
+    crate::interval_table::check_module_column_names(&value).map_err(|error| {
+        RuleSpecError::IntervalTable {
+            path: path.to_string(),
+            error: Box::new(error),
+        }
+    })?;
+    validate_recursive_corpus_value(&value, path)?;
+    Ok(value)
 }
 
 fn validate_recursive_corpus_value(
@@ -901,13 +2051,13 @@ fn validate_recursive_corpus_value(
                     let Some(citation_path) = nested.as_str() else {
                         return Err(RuleSpecError::InvalidCorpusCitationPath {
                             path: path.to_string(),
-                            value: format!("{nested:?}"),
+                            value: bounded_for_error(&format!("{nested:?}")),
                         });
                     };
                     if !is_canonical_corpus_citation_path(citation_path) {
                         return Err(RuleSpecError::InvalidCorpusCitationPath {
                             path: path.to_string(),
-                            value: citation_path.to_string(),
+                            value: bounded_for_error(citation_path),
                         });
                     }
                 }
@@ -915,13 +2065,13 @@ fn validate_recursive_corpus_value(
                     let Some(digest) = nested.as_str() else {
                         return Err(RuleSpecError::InvalidSourceSha256 {
                             path: path.to_string(),
-                            value: format!("{nested:?}"),
+                            value: bounded_for_error(&format!("{nested:?}")),
                         });
                     };
                     if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                         return Err(RuleSpecError::InvalidSourceSha256 {
                             path: path.to_string(),
-                            value: digest.to_string(),
+                            value: bounded_for_error(digest),
                         });
                     }
                 }
@@ -985,7 +2135,69 @@ fn is_canonical_corpus_jurisdiction(value: &str) -> bool {
     })
 }
 
-fn is_relation_entity_kind_label(value: &str) -> bool {
+/// `(origin, slot, election)`: an election some module declares.
+type DeclaredElection<'a> = (Option<&'a str>, String, InputElection);
+
+/// Both the list and mapping forms of an inputs block.
+fn input_entries(
+    block: &serde_yaml::Value,
+) -> Vec<(Option<&serde_yaml::Value>, &serde_yaml::Value)> {
+    match block {
+        serde_yaml::Value::Sequence(items) => {
+            items.iter().map(|item| (item.get("name"), item)).collect()
+        }
+        serde_yaml::Value::Mapping(entries) => entries
+            .iter()
+            .map(|(name, entry)| (Some(name), entry))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The elections one module's `inputs:` block declares.
+fn declared_elections<'a>(
+    origin: Option<&'a str>,
+    block: &serde_yaml::Value,
+) -> Result<Vec<DeclaredElection<'a>>, RuleSpecError> {
+    let mut elections = Vec::new();
+    for (index, (name, entry)) in input_entries(block).into_iter().enumerate() {
+        let Some(election) = entry.get("election") else {
+            continue;
+        };
+        let Some(slot) = name.and_then(serde_yaml::Value::as_str) else {
+            return Err(RuleSpecError::UnnamedInputElection {
+                module: module_label(origin),
+                index,
+            });
+        };
+        let fail = |message: String| RuleSpecError::InputElection {
+            module: module_label(origin),
+            input: slot.to_string(),
+            message,
+        };
+        let election = serde_yaml::from_value::<InputElection>(election.clone())
+            .map_err(|error| fail(format!("invalid election: {error}")))?;
+        if let Some(message) = election.shape_error() {
+            return Err(fail(message));
+        }
+        elections.push((origin, slot.to_string(), election));
+    }
+    Ok(elections)
+}
+
+/// A module's request name for one of its input slots.
+fn request_name(origin: Option<&str>, slot: &str) -> String {
+    origin.map_or_else(
+        || slot.to_string(),
+        |origin| format!("{origin}#input.{slot}"),
+    )
+}
+
+fn module_label(origin: Option<&str>) -> String {
+    origin.unwrap_or("<root>").to_string()
+}
+
+pub(crate) fn is_relation_entity_kind_label(value: &str) -> bool {
     let mut bytes = value.bytes();
     bytes.next().is_some_and(|first| first.is_ascii_uppercase())
         && bytes.all(|byte| byte.is_ascii_alphanumeric())
@@ -1007,11 +2219,18 @@ pub fn lower_rulespec_str_with_options(
     reject_removed_extends(source, "<memory>")?;
     reject_removed_schema_discriminator(source, "<memory>")?;
     reject_atomic_metadata_declarations(source, "<memory>")?;
-    validate_recursive_corpus_contract(source, "<memory>")?;
+    let raw = validate_recursive_corpus_contract(source, "<memory>")?;
     let mut document: RulesDocument = serde_yaml::from_str(source)?;
+    document.check_keys(&raw, "<memory>")?;
+    drop(raw);
     document.validate_atomic_module_metadata("<memory>")?;
     document.assign_origin_target(None);
-    document.to_program_spec_with_options(options)
+    let mut outcome = document.to_program_spec_with_options(options)?;
+    outcome.source = Some(RuleSpecSourceTexts {
+        root: None,
+        modules: vec![(None, text_sha256(source))],
+    });
+    Ok(outcome)
 }
 
 #[cfg(feature = "fs")]
@@ -1072,15 +2291,18 @@ pub fn load_composed_rulespec_file_with_options(
         error,
     })?;
     validate_composed_program_discriminator(path, &source)?;
-    validate_recursive_corpus_contract(&source, &path.display().to_string())?;
+    let raw = validate_recursive_corpus_contract(&source, &path.display().to_string())?;
 
     let mut document: RulesDocument = serde_yaml::from_str(&source)?;
+    document.check_keys(&raw, &path.display().to_string())?;
+    drop(raw);
     document.validate_module_metadata(&path.display().to_string())?;
     document.assign_origin_target(None);
 
     let module_source = crate::source::FsModuleSource::from_validated_roots(roots.clone());
     let mut context = SourceLoadContext::default();
     let mut combined = RulesDocument::default();
+    let mut import_targets = Vec::with_capacity(document.imports.len());
 
     for import in &document.imports {
         let target = canonical_composed_dependency(path, import, "import")?;
@@ -1091,9 +2313,24 @@ pub fn load_composed_rulespec_file_with_options(
             ModuleSurface::Composed,
         )?;
         combined = merge_rules_documents(combined, imported);
+        import_targets.push(target);
     }
-    combined = merge_rules_documents(combined, document.without_imports());
-    combined.to_program_spec_with_options(options)
+    let mut document = document.without_imports();
+    document.module_imports.push((None, import_targets));
+    combined = merge_rules_documents(combined, document);
+    let mut outcome = combined.to_program_spec_with_options(options)?;
+    let mut modules = vec![(None, text_sha256(&source))];
+    modules.extend(
+        context
+            .read
+            .into_iter()
+            .map(|(target, sha256)| (Some(target), sha256)),
+    );
+    outcome.source = Some(RuleSpecSourceTexts {
+        root: None,
+        modules,
+    });
+    Ok(outcome)
 }
 
 /// Load and lower the module at `root_target` (canonical form, for example
@@ -1131,7 +2368,16 @@ pub fn load_rulespec_with_source_with_options(
         &mut context,
         ModuleSurface::Atomic,
     )?;
-    document.to_program_spec_with_options(options)
+    let mut outcome = document.to_program_spec_with_options(options)?;
+    outcome.source = Some(RuleSpecSourceTexts {
+        root: Some(root_target),
+        modules: context
+            .read
+            .into_iter()
+            .map(|(target, sha256)| (Some(target), sha256))
+            .collect(),
+    });
+    Ok(outcome)
 }
 
 fn emit_rule_spec_diagnostics(diagnostics: &[RuleSpecDiagnostic]) {
@@ -1144,6 +2390,8 @@ fn emit_rule_spec_diagnostics(diagnostics: &[RuleSpecDiagnostic]) {
 struct SourceLoadContext {
     stack: Vec<String>,
     loaded: HashSet<String>,
+    /// `(target, sha256)` of every module text read, in read order.
+    read: Vec<(String, String)>,
 }
 
 #[derive(Clone, Copy)]
@@ -1172,6 +2420,7 @@ fn load_rulespec_document_from_source(
         .ok_or_else(|| RuleSpecError::ModuleNotFound {
             target: target.to_string(),
         })?;
+    context.read.push((target.to_string(), text_sha256(&text)));
     // Parse once up front so a syntax error names this module and keeps its
     // position, instead of surfacing as a missing discriminator.
     if let Err(error) = serde_yaml::from_str::<serde_yaml::Value>(&text) {
@@ -1192,13 +2441,15 @@ fn load_rulespec_document_from_source(
         #[cfg(feature = "fs")]
         ModuleSurface::Composed => validate_composed_dependency_metadata(&text, target)?,
     }
-    validate_recursive_corpus_contract(&text, target)?;
+    let raw = validate_recursive_corpus_contract(&text, target)?;
     context.stack.push(target.to_string());
     let mut document: RulesDocument =
         serde_yaml::from_str(&text).map_err(|error| RuleSpecError::ModuleYaml {
             target: target.to_string(),
             error,
         })?;
+    document.check_keys(&raw, target)?;
+    drop(raw);
     match surface {
         ModuleSurface::Atomic => document.validate_atomic_module_metadata(target)?,
         #[cfg(feature = "fs")]
@@ -1206,18 +2457,28 @@ fn load_rulespec_document_from_source(
     }
     document.assign_origin_target(Some(target.to_string()));
     let mut combined = RulesDocument::default();
+    let mut import_targets = Vec::with_capacity(document.imports.len());
 
     for import in &document.imports {
         let import_target = resolve_import_target(target, import)?;
         let imported =
             load_rulespec_document_from_source(&import_target, source, context, surface)?;
         combined = merge_rules_documents(combined, imported);
+        import_targets.push(import_target);
     }
 
-    combined = merge_rules_documents(combined, document.without_imports());
+    let mut document = document.without_imports();
+    document
+        .module_imports
+        .push((Some(target.to_string()), import_targets));
+    combined = merge_rules_documents(combined, document);
     context.loaded.insert(target.to_string());
     context.stack.pop();
     Ok(combined)
+}
+
+pub(crate) fn module_target_for_error(target: &str) -> String {
+    bounded_for_error(target)
 }
 
 /// Validate an exact canonical atomic module target.
@@ -1227,6 +2488,7 @@ fn load_rulespec_document_from_source(
 /// segments, or redundant separators. Its successful return is byte-for-byte
 /// equal to `target`.
 pub fn validate_module_target(target: &str) -> Result<String, RuleSpecError> {
+    check_name("module target", target)?;
     let invalid = || RuleSpecError::InvalidModuleTarget {
         target: target.to_string(),
     };
@@ -1274,9 +2536,10 @@ pub fn validate_module_target(target: &str) -> Result<String, RuleSpecError> {
 pub fn resolve_import_target(importer_target: &str, import: &str) -> Result<String, RuleSpecError> {
     let unresolved = || RuleSpecError::UnresolvedImport {
         path: importer_target.to_string(),
-        target: import.to_string(),
+        target: module_target_for_error(import),
     };
     validate_module_target(importer_target)?;
+    check_name("import", import).map_err(|_| unresolved())?;
     let mut parts = import.split('#');
     let module_target = parts.next().expect("split always yields one part");
     if let Some(fragment) = parts.next()
@@ -1300,8 +2563,14 @@ fn merge_rules_documents(mut base: RulesDocument, extension: RulesDocument) -> R
     if extension.module.is_some() {
         base.module = extension.module;
     }
+    base.imported_input_declarations
+        .push((extension.input_origin, extension.inputs));
+    base.imported_input_declarations
+        .extend(extension.imported_input_declarations);
+    base.module_imports.extend(extension.module_imports);
     base.units.extend(extension.units);
     base.relations.extend(extension.relations);
+    base.key_diagnostics.extend(extension.key_diagnostics);
     base.rules.extend(extension.rules);
     base
 }
@@ -1991,18 +3260,23 @@ fn canonical_composed_dependency(
     dependency: &str,
     field: &str,
 ) -> Result<String, RuleSpecError> {
+    let shown = || module_target_for_error(dependency);
     let normalized = validate_module_target(dependency).map_err(|_| {
         invalid_composed_program(
             path,
             format!(
-                "{field} `{dependency}` must be a canonical atomic module target; relative and programs/ targets are forbidden"
+                "{field} `{}` must be a canonical atomic module target; relative and programs/ targets are forbidden",
+                shown()
             ),
         )
     })?;
     if dependency != normalized {
         return Err(invalid_composed_program(
             path,
-            format!("{field} `{dependency}` is not exact canonical form `{normalized}`"),
+            format!(
+                "{field} `{}` is not exact canonical form `{normalized}`",
+                shown()
+            ),
         ));
     }
     Ok(normalized)
@@ -2010,10 +3284,29 @@ fn canonical_composed_dependency(
 
 impl RulesDocument {
     fn validate_module_metadata(&self, path: &str) -> Result<(), RuleSpecError> {
-        match &self.module {
-            Some(module) => module.validate(path),
-            None => Ok(()),
+        if let Some(module) = &self.module {
+            module.validate(path)?;
+            // Resolve against this document before imports are merged or
+            // lowering assigns runtime names. Imported and deferred-only
+            // names are not definitions in this module.
+            let names: HashSet<&str> = self.rules.iter().map(|rule| rule.name.as_str()).collect();
+            for interpretation in &module.interpretations {
+                let unresolved: Vec<String> = interpretation
+                    .affects
+                    .iter()
+                    .filter(|name| !names.contains(name.as_str()))
+                    .map(|name| bounded_for_error(name))
+                    .collect();
+                if !unresolved.is_empty() {
+                    return Err(RuleSpecError::UnresolvedInterpretationAffects {
+                        path: path.to_string(),
+                        id: bounded_for_error(&interpretation.id),
+                        names: unresolved,
+                    });
+                }
+            }
         }
+        Ok(())
     }
 
     fn validate_atomic_module_metadata(&self, path: &str) -> Result<(), RuleSpecError> {
@@ -2030,6 +3323,7 @@ impl RulesDocument {
     }
 
     fn assign_origin_target(&mut self, origin_target: Option<String>) {
+        self.input_origin = origin_target.clone();
         // The module-level corpus citation path rides onto every rule here,
         // because `merge_rules_documents` keeps only the root module's
         // metadata: without stamping, an imported module's join key would be
@@ -2045,6 +3339,65 @@ impl RulesDocument {
         }
     }
 
+    /// The elections every module's `inputs:` block declares, sorted by
+    /// request name. Each is checked against the inputs its own module's
+    /// rules and derived-relation predicates read: an atomic module's request
+    /// names are its own `<module>#input.<slot>`, so the expression-read
+    /// catalog says which module reads what.
+    fn input_declarations(
+        &self,
+        program: &ProgramSpec,
+    ) -> Result<Vec<InputDeclarationSpec>, RuleSpecError> {
+        let mut declared = Vec::new();
+        for (origin, block) in std::iter::once((self.input_origin.as_deref(), &self.inputs)).chain(
+            self.imported_input_declarations
+                .iter()
+                .map(|(origin, block)| (origin.as_deref(), block)),
+        ) {
+            declared.extend(declared_elections(origin, block)?);
+        }
+        if declared.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A program that does not build fails compilation with its own
+        // error, before any interface is derived from these declarations.
+        let catalog = program
+            .to_program()
+            .ok()
+            .map(|model| model.input_read_catalog());
+        let mut by_input = BTreeMap::<String, InputElection>::new();
+        for (origin, slot, election) in declared {
+            let fail = |message: String| RuleSpecError::InputElection {
+                module: module_label(origin),
+                input: slot.clone(),
+                message,
+            };
+            let input = request_name(origin, &slot);
+            if catalog.as_ref().is_some_and(|catalog| {
+                !catalog
+                    .get(&slot)
+                    .is_some_and(|request_names| request_names.contains(&input))
+            }) {
+                return Err(fail(
+                    "carries an election, but no rule or derived-relation predicate of this module reads an input of that name".to_string(),
+                ));
+            }
+            match by_input.get(&input) {
+                None => {
+                    by_input.insert(input, election);
+                }
+                Some(previous) if *previous == election => {}
+                Some(_) => {
+                    return Err(fail("is declared with two different elections".to_string()));
+                }
+            }
+        }
+        Ok(by_input
+            .into_iter()
+            .map(|(input, election)| InputDeclarationSpec { input, election })
+            .collect())
+    }
+
     fn without_imports(mut self) -> Self {
         self.imports.clear();
         self
@@ -2056,29 +3409,282 @@ impl RulesDocument {
         Ok(outcome.program)
     }
 
+    /// How lowering reads each rule, in `self.rules` order: `Some(true)` for
+    /// a parameter or derived rule that `lower_module` reads as a parameter
+    /// (a parameter table, or no entity and every version a literal),
+    /// `Some(false)` for one it reads as a derived rule, and `None` for any
+    /// other kind or a definition that does not write or parse (the module's
+    /// lowering refuses it where it meets it, so errors keep their order).
+    /// Each definition is classified on its own, as `lower_module` classifies
+    /// it.
+    fn parameter_classes(&self) -> Vec<Option<bool>> {
+        self.rules
+            .iter()
+            .map(|rule| match rule.kind {
+                Some(RuleKind::Parameter | RuleKind::Derived) => rule.lowers_to_parameter(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The names rule lowering reads as parameters in this module, which
+    /// derived-relation predicates read the same way (relation roles,
+    /// section 3.3). A module without derived relations needs none of this.
+    fn predicate_parameter_names(&self, classes: &[Option<bool>]) -> HashSet<String> {
+        if !self
+            .rules
+            .iter()
+            .any(|rule| matches!(rule.kind, Some(RuleKind::DerivedRelation)))
+        {
+            return HashSet::new();
+        }
+        self.rules
+            .iter()
+            .zip(classes)
+            .filter(|(_, class)| **class == Some(true))
+            .map(|(rule, _)| rule.name.clone())
+            .collect()
+    }
+
+    /// Refuse a declaration that a bare name cannot read unambiguously
+    /// (docs/rulespec.md, "Declaration names"): one that takes a reserved
+    /// name, or one that shares its name with a declaration of another kind.
+    /// This runs over the import-merged closure, before anything is lowered.
+    ///
+    /// Parameters and derived rules are classed as lowering reads them, so an
+    /// entity-free rule with a literal value is a parameter here. Later checks
+    /// merge compatible parameters and reject duplicate rules. Relation
+    /// declarations with the same ID merge, keeping the first derivation.
+    /// Arity must match, and any supplied slot kinds must agree in
+    /// tuple order. A source relation is a provenance record that no
+    /// formula reads by name, so it is not checked. Nor is an `inputs:`
+    /// entry: inputs are inferred from reads, the entry only describes one,
+    /// and `input_declarations` refuses an election on a slot no formula of
+    /// its module reads. A rule whose kind or definition is invalid is
+    /// skipped here; lowering refuses it.
+    fn validate_declaration_names(&self, classes: &[Option<bool>]) -> Result<(), RuleSpecError> {
+        let rules = self.rules.iter().zip(classes).filter_map(|(rule, class)| {
+            let (role, label) = match rule.kind.as_ref()? {
+                RuleKind::Parameter | RuleKind::Derived => {
+                    let parameter = (*class)?;
+                    let declared_parameter = matches!(rule.kind, Some(RuleKind::Parameter));
+                    match (parameter, declared_parameter) {
+                        (true, true) => (DeclaredAs::Parameter, "a parameter"),
+                        (true, false) => (
+                            DeclaredAs::Parameter,
+                            "a derived rule with no entity and a literal value (a parameter once lowered)",
+                        ),
+                        (false, false) => (DeclaredAs::Rule, "a derived rule"),
+                        (false, true) => (
+                            DeclaredAs::Rule,
+                            "a parameter with an entity or a computed formula (a derived rule once lowered)",
+                        ),
+                    }
+                }
+                RuleKind::IntervalTable => (DeclaredAs::IntervalTable, "an interval table"),
+                RuleKind::DataRelation => (DeclaredAs::Relation, "a data relation"),
+                RuleKind::DerivedRelation => (DeclaredAs::Relation, "a derived relation"),
+                RuleKind::SourceRelation | RuleKind::Unsupported(_) => return None,
+            };
+            Some(Declaration {
+                name: &rule.name,
+                role,
+                label,
+                path: rule.source_path(),
+            })
+        });
+
+        let mut first = HashMap::<&str, Declaration>::new();
+        for declaration in rules {
+            if let Some(reason) = reserved_name_reason(declaration.name) {
+                return Err(RuleSpecError::ReservedDeclarationName {
+                    kind: declaration.label,
+                    name: declaration.name.to_string(),
+                    path: declaration.path,
+                    reason,
+                });
+            }
+            match first.get(declaration.name) {
+                Some(earlier) if earlier.role != declaration.role => {
+                    return Err(RuleSpecError::DeclarationNameClash {
+                        name: declaration.name.to_string(),
+                        first: earlier.label,
+                        first_path: earlier.path.clone(),
+                        second: declaration.label,
+                        second_path: declaration.path,
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    first.insert(declaration.name, declaration);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Check the merged declarations before lowering or substituting names.
+    fn check_names(&self) -> Result<(), RuleSpecError> {
+        if let Some(module) = &self.module {
+            module.check_names()?;
+        }
+        for unit in &self.units {
+            check_name("unit", &unit.name)?;
+        }
+        for rule in &self.rules {
+            let (kind, id_kind) = match rule.kind {
+                Some(RuleKind::Parameter) => ("parameter", "parameter id"),
+                Some(RuleKind::IntervalTable) => ("interval table", "interval table id"),
+                Some(
+                    RuleKind::DataRelation | RuleKind::DerivedRelation | RuleKind::SourceRelation,
+                ) => ("relation", "relation id"),
+                _ => ("rule", "rule id"),
+            };
+            check_name(kind, &rule.name)?;
+            if matches!(
+                rule.kind,
+                Some(RuleKind::DataRelation | RuleKind::DerivedRelation)
+            ) {
+                check_name(id_kind, &rule.canonical_relation_id())?;
+            } else if let Some(id) = rule.canonical_rule_id() {
+                check_name(id_kind, &id)?;
+            }
+            check_name("entity", rule.entity.as_deref().unwrap_or_default())?;
+            check_name("unit", rule.unit.as_deref().unwrap_or_default())?;
+            if let Some(slot) = &rule.indexed_by {
+                check_input_slot(rule.origin_target.as_deref(), slot)?;
+            }
+            if let Some(data) = &rule.data_relation {
+                for entity in &data.arguments {
+                    check_name("entity", entity)?;
+                }
+            }
+            if let Some(d) = &rule.derived_relation {
+                check_name(
+                    "source relation",
+                    d.source_relation.as_deref().unwrap_or_default(),
+                )?;
+                for step in d.source_path.iter().flatten() {
+                    check_name("source relation", &step.relation)?;
+                }
+                check_name(
+                    "relation alias",
+                    d.member_relation.as_deref().unwrap_or_default(),
+                )?;
+                for entity in d.entity.iter().chain(&d.slot_entities) {
+                    check_name("entity", entity)?;
+                }
+            }
+        }
+        for (origin, block) in std::iter::once((&self.input_origin, &self.inputs)).chain(
+            self.imported_input_declarations
+                .iter()
+                .map(|(origin, block)| (origin, block)),
+        ) {
+            for (name, entry) in input_entries(block) {
+                if let Some(slot) = name.and_then(serde_yaml::Value::as_str) {
+                    check_input_slot(origin.as_deref(), slot)?;
+                }
+                for field in ["entity", "unit"] {
+                    if let Some(value) = entry.get(field).and_then(serde_yaml::Value::as_str) {
+                        check_name(field, value)?;
+                    }
+                }
+                if let Some(actor) = entry
+                    .get("election")
+                    .and_then(|e| e.get("actor"))
+                    .and_then(serde_yaml::Value::as_str)
+                {
+                    check_name("entity", actor)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn to_program_spec_with_options(
         &self,
         options: RuleSpecLoweringOptions,
     ) -> Result<RuleSpecLoweringOutcome, RuleSpecError> {
+        self.lower(options)
+            .map_err(|error| self.with_unknown_keys(error))
+    }
+
+    /// List the unknown keys of a rule that lowering refused because it lacks
+    /// something it must declare: a key that is misspelled, or written outside
+    /// its block, is often what the rule lacks. Every other error comes back
+    /// unchanged, so a caller can still match its variant.
+    fn with_unknown_keys(&self, error: RuleSpecError) -> RuleSpecError {
+        let name = match &error {
+            RuleSpecError::MissingRuleKind { name }
+            | RuleSpecError::MissingFormula { name }
+            | RuleSpecError::MissingEffectiveFrom { name }
+            | RuleSpecError::MissingIndexedBy { name }
+            | RuleSpecError::MissingDataRelationArity { name }
+            | RuleSpecError::MissingDerivedRelation { name }
+            | RuleSpecError::MissingDerivedRelationArity { name }
+            | RuleSpecError::MissingDerivedRelationSource { name }
+            | RuleSpecError::RelationPathRequiresBinaryDeclaration { name }
+            | RuleSpecError::InvalidDerivedRelationFormulaVersions { name }
+            | RuleSpecError::MissingSourceRelation { name }
+            | RuleSpecError::MissingSourceRelationType { name }
+            | RuleSpecError::MissingSourceRelationTarget { name }
+            | RuleSpecError::MissingSourceRelationDelegation { name, .. }
+            | RuleSpecError::MissingAmendmentOperation { name }
+            | RuleSpecError::MissingAmendmentEffective { name } => name,
+            _ => return error,
+        };
+        let diagnostics: Vec<_> = self
+            .key_diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.rule == *name)
+            .cloned()
+            .collect();
+        if diagnostics.is_empty() {
+            return error;
+        }
+        RuleSpecError::WithUnknownKeys {
+            error: Box::new(error),
+            keys: RuleSpecDiagnosticReport { diagnostics },
+        }
+    }
+
+    fn lower(
+        &self,
+        options: RuleSpecLoweringOptions,
+    ) -> Result<RuleSpecLoweringOutcome, RuleSpecError> {
+        self.check_names()?;
         let mut diagnostics = self.compatibility_diagnostics()?;
         if !self.relations.is_empty() {
             return Err(RuleSpecError::TopLevelRelationsUnsupported);
         }
         self.validate_unit_declarations()?;
+        let parameter_classes = self.parameter_classes();
+        self.validate_declaration_names(&parameter_classes)?;
         let mut formula_source = String::new();
         self.write_header(&mut formula_source);
 
+        // Keep each declaration's origin for binding its own reads.
         let mut explicit_relations = Vec::new();
-        let mut relation_rewrites = HashMap::new();
-        let mut table_parameters = Vec::new();
-        let mut table_parameter_names = HashSet::new();
+        // One entry per rule lowered into `program.parameters` in declaration
+        // order: `Some(spec)` replaces that rule's stub in place, while `None`
+        // keeps the lowered scalar parameter untouched.
+        let mut parameter_table_replacements: Vec<Option<IndexedParameterSpec>> = Vec::new();
+        let mut interval_tables = Vec::new();
+        // The names a predicate reads as rules, as rule lowering does: every
+        // derived rule, and a parameter that lowers to a rule (one with an
+        // entity, or a computed formula). `lower_judgment_formula` drops the
+        // names that lower to parameters.
         let derived_rule_names = self
             .rules
             .iter()
-            .filter_map(|rule| match rule.kind.as_ref() {
-                Some(RuleKind::Derived) => Some(rule.name.clone()),
-                _ => None,
+            .zip(&parameter_classes)
+            .filter(|(rule, class)| match rule.kind {
+                Some(RuleKind::Derived) => true,
+                Some(RuleKind::Parameter) => **class == Some(false),
+                _ => false,
             })
+            .map(|(rule, _)| rule.name.clone())
             .collect::<HashSet<String>>();
         let relation_predicate_names = self
             .rules
@@ -2088,7 +3694,8 @@ impl RulesDocument {
                 _ => None,
             })
             .collect::<HashSet<String>>();
-        for rule in &self.rules {
+        let predicate_parameter_names = self.predicate_parameter_names(&parameter_classes);
+        for (rule, class) in self.rules.iter().zip(&parameter_classes) {
             let kind = match rule.declared_kind() {
                 Ok(kind) => kind,
                 Err(RuleSpecError::MissingRuleKind { .. }) if rule.arity.is_some() => {
@@ -2098,6 +3705,13 @@ impl RulesDocument {
                 }
                 Err(error) => return Err(error),
             };
+            // Before the rule's formula source is written, so a date the
+            // source cannot spell is never reported as a formula error. The
+            // module is parsed only after this loop. A rule of a kind the
+            // loader cannot read reports its kind first.
+            if !matches!(kind, RuleKind::Unsupported(_)) {
+                rule.validate_effective_dates()?;
+            }
             rule.validate_version_ranges()?;
             rule.reject_unsupported_default()?;
             // Rounding is an output-rule concern; reject it on any non-derived
@@ -2120,38 +3734,31 @@ impl RulesDocument {
                     rule.reject_top_level_arity()?;
                     if rule.is_parameter_table() {
                         rule.write_formula_stub_definition(&mut formula_source)?;
-                        table_parameter_names.insert(rule.name.clone());
-                        table_parameters.push(rule.to_indexed_parameter_spec()?);
+                        assert_eq!(*class, Some(true));
+                        parameter_table_replacements.push(Some(rule.to_indexed_parameter_spec()?));
                     } else {
                         rule.write_formula_definition(&mut formula_source)?;
+                        if *class == Some(true) {
+                            parameter_table_replacements.push(None);
+                        }
                     }
+                }
+                RuleKind::IntervalTable => {
+                    interval_tables.push(rule.to_interval_table_spec()?);
                 }
                 RuleKind::DataRelation => {
                     rule.reject_top_level_arity()?;
                     let relation = rule.to_data_relation_spec()?;
-                    if relation.name != rule.name {
-                        if let Some(origin_target) = rule.origin_target.as_deref() {
-                            relation_rewrites.insert(
-                                (origin_target.to_string(), rule.name.clone()),
-                                relation.name.clone(),
-                            );
-                        }
-                    }
-                    explicit_relations.push(relation);
+                    explicit_relations.push((rule, relation));
                 }
                 RuleKind::DerivedRelation => {
                     rule.reject_top_level_arity()?;
-                    let relation = rule
-                        .to_derived_relation_spec(&derived_rule_names, &relation_predicate_names)?;
-                    if relation.name != rule.name {
-                        if let Some(origin_target) = rule.origin_target.as_deref() {
-                            relation_rewrites.insert(
-                                (origin_target.to_string(), rule.name.clone()),
-                                relation.name.clone(),
-                            );
-                        }
-                    }
-                    explicit_relations.push(relation);
+                    let relation = rule.to_derived_relation_spec(
+                        &derived_rule_names,
+                        &relation_predicate_names,
+                        &predicate_parameter_names,
+                    )?;
+                    explicit_relations.push((rule, relation));
                 }
                 RuleKind::SourceRelation => {
                     rule.reject_top_level_arity()?;
@@ -2165,55 +3772,86 @@ impl RulesDocument {
         } else {
             crate::formula::lower_source(&formula_source)?
         };
-        if !table_parameters.is_empty() {
-            program
-                .parameters
-                .retain(|parameter| !table_parameter_names.contains(&parameter.name));
-            program.parameters.extend(table_parameters);
+        let parameter_is_table: Vec<bool> = parameter_table_replacements
+            .iter()
+            .map(Option::is_some)
+            .collect();
+        assert_eq!(program.parameters.len(), parameter_table_replacements.len());
+        for (parameter, replacement) in program
+            .parameters
+            .iter_mut()
+            .zip(parameter_table_replacements)
+        {
+            if let Some(table_parameter) = replacement {
+                *parameter = table_parameter;
+            }
         }
+        program.interval_tables = interval_tables;
         diagnostics
             .extend(self.validate_data_relation_arguments(&mut explicit_relations, &program)?);
-        self.apply_rule_ids(&mut program);
-        // Derived relation bodies must be present when their local source and
-        // predicate references are resolved against the declaring module.
-        append_missing_relations(&mut program, &explicit_relations)?;
-        rewrite_relation_references(&mut program, &relation_rewrites, &explicit_relations)?;
+        self.apply_rule_ids(&mut program, &parameter_classes, &parameter_is_table);
+        // Bind reads before an inferred short name can merge with a bare
+        // declaration at the root and take its arity or its tuples.
+        let scope = RelationScope::new(self, &explicit_relations);
+        rewrite_relation_references(&mut program, &scope, &mut explicit_relations)?;
         append_missing_units(&mut program, &self.units);
         apply_source_relation_sets(&mut program, &self.rules)?;
-        rewrite_filtered_entity_member_aliases(&mut program);
-        let defaulted_slots = self
-            .rules
-            .iter()
-            .filter(|rule| matches!(rule.kind, Some(RuleKind::DerivedRelation)))
-            .filter(|rule| {
-                rule.derived_relation.as_ref().is_some_and(|derived| {
-                    derived.current_slot.is_none() || derived.related_slot.is_none()
-                })
-            })
-            .map(|rule| rule.canonical_relation_id())
-            .collect::<HashSet<_>>();
-        crate::relation_direction::resolve(&mut program, &defaulted_slots).map_err(|error| {
-            match error {
-                crate::relation_direction::DirectionError::Aggregate {
-                    relation,
-                    citing,
-                    entity,
-                    slot_entities,
-                } => RuleSpecError::AmbiguousRelationDirection {
-                    relation,
-                    citing,
-                    entity,
-                    slot_entities,
-                },
-                crate::relation_direction::DirectionError::DerivedSlots {
-                    relation,
-                    slot_entities,
-                } => RuleSpecError::AmbiguousDerivedRelationSlots {
-                    relation,
-                    slot_entities,
-                },
-            }
+        // A copied selected-year read will be qualified in the target's
+        // module, which can have a longer id than the source's.
+        program.check_expressions()?;
+        // Only inferred relations are present so far. Keep the ones still
+        // read under their short names, then add every declaration.
+        if !explicit_relations.is_empty() {
+            let used = used_relation_names(&program);
+            program
+                .relations
+                .retain(|relation| used.contains(&relation.name));
+            append_missing_relations(&mut program, &explicit_relations)?;
+        }
+        crate::relation_direction::resolve(
+            &mut program,
+            &scope.defaulted_slots,
+            &self.inputs,
+            self.input_origin.as_deref(),
+            &self.imported_input_declarations,
+        )
+        .map_err(|error| match error {
+            crate::relation_direction::DirectionError::OnlyRelatedInput {
+                citing,
+                input,
+                message,
+            } => RuleSpecError::OnlyRelatedInput {
+                citing,
+                input,
+                message,
+            },
+            crate::relation_direction::DirectionError::Aggregate {
+                relation,
+                citing,
+                entity,
+                slot_entities,
+            } => RuleSpecError::AmbiguousRelationDirection {
+                relation,
+                citing,
+                entity,
+                slot_entities,
+            },
+            crate::relation_direction::DirectionError::DerivedSlots {
+                relation,
+                slot_entities,
+            } => RuleSpecError::AmbiguousDerivedRelationSlots {
+                relation,
+                slot_entities,
+            },
         })?;
+        crate::selected_year::bind(
+            &mut program,
+            &self.inputs,
+            self.input_origin.as_deref(),
+            &self.imported_input_declarations,
+        )
+        .map_err(RuleSpecError::SelectedYearInput)?;
+        program.input_declarations = self.input_declarations(&program)?;
         // Carried for tooling and artifact pass-through only; nothing in
         // compilation or execution reads it.
         program.module = self.module.clone();
@@ -2225,21 +3863,27 @@ impl RulesDocument {
         Ok(RuleSpecLoweringOutcome {
             program,
             diagnostics,
+            source: None,
         })
     }
 
     fn compatibility_diagnostics(&self) -> Result<Vec<RuleSpecDiagnostic>, RuleSpecError> {
-        let mut diagnostics = Vec::new();
+        let mut diagnostics = self.key_diagnostics.clone();
         for rule in &self.rules {
             let mut occurrences = 0;
-            for version in rule.effective_versions() {
+            let versions = rule.effective_versions();
+            for version in &versions {
                 if let Some(formula) = version
                     .formula
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|formula| !formula.is_empty())
+                    .filter(|formula| !formula.trim().is_empty())
                 {
-                    occurrences += crate::formula::non_exhaustive_match_count(formula)?;
+                    occurrences += parse_trimmed_formula(
+                        formula,
+                        &rule.name,
+                        version.effective_from.filter(|_| versions.len() > 1),
+                        crate::formula::non_exhaustive_match_count,
+                    )?;
                 }
             }
             if occurrences > 0 {
@@ -2285,7 +3929,7 @@ impl RulesDocument {
 
     fn validate_data_relation_arguments(
         &self,
-        relations: &mut [RelationSpec],
+        relations: &mut [(&RuleDefinition, RelationSpec)],
         lowered_program: &ProgramSpec,
     ) -> Result<Vec<RuleSpecDiagnostic>, RuleSpecError> {
         // The engine deliberately has no global entity-kind registry. The
@@ -2315,7 +3959,9 @@ impl RulesDocument {
         };
         let mut diagnostics = Vec::new();
 
-        for rule in &self.rules {
+        // Keep each declaration's kinds on its own schema until the merge
+        // checks declarations with the same canonical ID for conflicts.
+        for (rule, relation) in relations {
             if !matches!(rule.kind, Some(RuleKind::DataRelation)) {
                 continue;
             }
@@ -2385,18 +4031,66 @@ impl RulesDocument {
                 });
             }
 
-            let relation_name = rule.canonical_relation_id();
-            let relation = relations
-                .iter_mut()
-                .find(|relation| relation.name == relation_name)
-                .expect("every data relation rule was lowered before validation");
             relation.slot_entities = data_relation.arguments.clone();
         }
         Ok(diagnostics)
     }
 
-    fn apply_rule_ids(&self, program: &mut ProgramSpec) {
-        for rule in &self.rules {
+    fn apply_rule_ids(
+        &self,
+        program: &mut ProgramSpec,
+        classes: &[Option<bool>],
+        parameter_is_table: &[bool],
+    ) {
+        assert_eq!(program.parameters.len(), parameter_is_table.len());
+        let parameter_has_id: Vec<bool> = self
+            .rules
+            .iter()
+            .zip(classes)
+            .filter_map(|(rule, class)| {
+                (*class == Some(true)).then(|| rule.origin_target.is_some())
+            })
+            .collect();
+        assert_eq!(program.parameters.len(), parameter_has_id.len());
+        let mut parameter_index = 0usize;
+        for (rule, class) in self.rules.iter().zip(classes) {
+            // validate_declaration_names already separates parameters and
+            // derived rules by lowered kind. Provenance records may share
+            // either name, but have no executable to label.
+            let Some(is_parameter) = *class else {
+                continue;
+            };
+            if is_parameter {
+                let slot = parameter_index;
+                parameter_index += 1;
+                let rule_is_table = rule.is_parameter_table();
+                // Attach corpus_citation_path 1-to-1 by lowered slot so an
+                // unverified or differently cited parameter never inherits
+                // another declaration's legal provenance.
+                program.parameters[slot].corpus_citation_path = rule.origin_citation_path.clone();
+                if let Some(rule_id) = rule.canonical_rule_id() {
+                    // Match name, table/scalar shape, index slot, and presence
+                    // of a module origin so table/scalar and differing-index
+                    // collisions keep their own ids while compatible imported
+                    // same-shape duplicates remain eligible for the default
+                    // normalization ratchet.
+                    for ((parameter, &is_table), &has_id) in program
+                        .parameters
+                        .iter_mut()
+                        .zip(parameter_is_table)
+                        .zip(&parameter_has_id)
+                    {
+                        if parameter.name == rule.name
+                            && is_table == rule_is_table
+                            && parameter.indexed_by == rule.indexed_by
+                            && has_id
+                        {
+                            parameter.id = Some(rule_id.clone());
+                        }
+                    }
+                }
+                continue;
+            }
             // A rule's declared `rounding:` mode rides onto the lowered derived
             // spec here (after the formula round-trip), mirroring how ids are
             // reattached by name. The mode is validated against the unit later
@@ -2408,35 +4102,22 @@ impl RulesDocument {
                     }
                 }
             }
-            // The origin module's corpus citation path is reattached by name
-            // the same way, so every parameter and derived rule carries the
-            // join key to its legal source in the corpus.
             if let Some(citation_path) = rule.origin_citation_path.as_ref() {
-                for parameter in &mut program.parameters {
-                    if parameter.name == rule.name {
-                        parameter.corpus_citation_path = Some(citation_path.clone());
-                    }
-                }
                 for derived in &mut program.derived {
                     if derived.name == rule.name {
                         derived.corpus_citation_path = Some(citation_path.clone());
                     }
                 }
             }
-            let Some(rule_id) = rule.canonical_rule_id() else {
-                continue;
-            };
-            for parameter in &mut program.parameters {
-                if parameter.name == rule.name {
-                    parameter.id = Some(rule_id.clone());
-                }
-            }
-            for derived in &mut program.derived {
-                if derived.name == rule.name {
-                    derived.id = Some(rule_id.clone());
+            if let Some(rule_id) = rule.canonical_rule_id() {
+                for derived in &mut program.derived {
+                    if derived.name == rule.name {
+                        derived.id = Some(rule_id.clone());
+                    }
                 }
             }
         }
+        assert_eq!(parameter_index, program.parameters.len());
     }
 
     fn write_header(&self, out: &mut String) {
@@ -2516,7 +4197,12 @@ impl RuleDefinition {
     /// of the formula's own parse but would hide every later rule in the
     /// generated source. `written` is the formula as written; it is trimmed
     /// here as the writer trims it, and error positions refer to `written`.
-    fn validate_formula_source(&self, written: &str) -> Result<(), RuleSpecError> {
+    /// `effective_from` is the version's, when the rule has several.
+    fn validate_formula_source(
+        &self,
+        written: &str,
+        effective_from: Option<NaiveDate>,
+    ) -> Result<(), RuleSpecError> {
         use crate::formula::{Lexer, TokType};
 
         let formula = written.trim();
@@ -2529,7 +4215,9 @@ impl RuleDefinition {
         const END: &str = "__rulespec_formula_end__";
         let mut line_offsets = vec![0];
         line_offsets.extend(formula.match_indices('\n').map(|(offset, _)| offset + 1));
-        let tokens = Lexer::new(&format!("{formula}\n{END}")).tokenise()?;
+        let tokens = parse_trimmed_formula(written, &self.name, effective_from, |formula| {
+            Lexer::new(&format!("{formula}\n{END}")).tokenise()
+        })?;
         if !tokens.iter().any(|token| {
             token.ty == TokType::Ident
                 && token.value == END
@@ -2540,11 +4228,17 @@ impl RuleDefinition {
                 name: self.name.clone(),
             });
         }
-        // Token columns count bytes, so each string's opening quote is at a
-        // known byte offset. Scan its raw bytes to the closing quote.
+        // Token columns count characters, so find the byte offset of each
+        // string's opening quote on its line, then scan its raw bytes to the
+        // closing quote.
         let bytes = formula.as_bytes();
         for token in tokens.iter().filter(|token| token.ty == TokType::String) {
-            let start = line_offsets[token.line - 1] + token.col - 1;
+            let line_start = line_offsets[token.line - 1];
+            let (in_line, _) = formula[line_start..]
+                .char_indices()
+                .nth(token.col - 1)
+                .expect("a string token starts at a character of its line");
+            let start = line_start + in_line;
             let quote = bytes[start];
             let mut offset = start + 1;
             while offset < bytes.len() && bytes[offset] != quote {
@@ -2614,10 +4308,44 @@ impl RuleDefinition {
                 effective_from: self.effective_from,
                 effective_to: self.effective_to,
                 formula: self.formula.clone(),
-                values: BTreeMap::new(),
+                ..RuleVersion::default()
             }];
         }
         Vec::new()
+    }
+
+    /// Refuse a version date the formula source cannot spell. The writers
+    /// put each date into the generated source unquoted, and the lexer reads
+    /// a date as a four-digit year, so `NaiveDate`'s spelling of any other
+    /// year (`+10000-01-01`, `-0001-01-01`) would lex as a sign and fail as a
+    /// formula parse error at a position in source the user never sees. Every
+    /// date the rule declares is checked, whether or not its writer emits
+    /// it, so one rule holds for every kind.
+    fn validate_effective_dates(&self) -> Result<(), RuleSpecError> {
+        let dates = [
+            ("effective_from", self.effective_from),
+            ("effective_to", self.effective_to),
+        ]
+        .into_iter()
+        .chain(self.versions.iter().flat_map(|version| {
+            [
+                ("effective_from", version.effective_from),
+                ("effective_to", version.effective_to),
+            ]
+        }));
+        for (field, date) in dates {
+            if let Some(date) = date
+                && !(FIRST_FORMULA_DATE..=LAST_FORMULA_DATE).contains(&date)
+            {
+                return Err(RuleSpecError::EffectiveDateOutOfRange {
+                    path: self.source_path(),
+                    name: self.name.clone(),
+                    field,
+                    date,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn validate_version_ranges(&self) -> Result<(), RuleSpecError> {
@@ -2676,6 +4404,23 @@ impl RuleDefinition {
             .any(|version| !version.values.is_empty())
     }
 
+    /// Whether lowering reads this parameter or derived rule as a parameter:
+    /// a parameter table, or a definition `lower_module` classifies as one
+    /// (no entity, and every version a literal). `None` when the definition
+    /// does not write or parse, or a table's name is not one formula token;
+    /// the module's lowering refuses it where it meets it, so its error comes
+    /// first.
+    fn lowers_to_parameter(&self) -> Option<bool> {
+        if self.is_parameter_table() {
+            return self.validate_source_name().is_ok().then_some(true);
+        }
+        let mut definition = String::new();
+        self.write_formula_definition(&mut definition).ok()?;
+        crate::formula::parameter_names(&definition)
+            .ok()
+            .map(|names| names.contains(&self.name))
+    }
+
     fn to_indexed_parameter_spec(&self) -> Result<IndexedParameterSpec, RuleSpecError> {
         let indexed_by =
             self.indexed_by
@@ -2720,7 +4465,57 @@ impl RuleDefinition {
         })
     }
 
+    /// The table read with the rule, with the id and provenance a parameter
+    /// carries. It is checked here as declared, before a `sets` of another
+    /// module can replace its rows, and again with the whole program.
+    fn to_interval_table_spec(&self) -> Result<IntervalTableSpec, RuleSpecError> {
+        // A formula calls the table by this name, so it is one identifier.
+        if !is_single_formula_token(&self.name, false) {
+            return Err(RuleSpecError::InvalidFormulaField {
+                name: self.name.clone(),
+                field: "name",
+                value: self.name.clone(),
+                expected: "identifier",
+            });
+        }
+        let table = match &self.interval_table {
+            Some(table) => (**table).clone(),
+            // Only a rule built in Rust is still unread.
+            None => crate::interval_table::from_rule(self).map_err(crate::spec::SpecError::from)?,
+        };
+        let (source, source_url) = self.effective_source();
+        let table = IntervalTableSpec {
+            id: self.canonical_rule_id(),
+            source,
+            source_url,
+            corpus_citation_path: self.origin_citation_path.clone(),
+            ..table
+        };
+        table
+            .to_model()
+            .map_err(|error| RuleSpecError::IntervalTable {
+                path: self.source_path(),
+                error: Box::new(error),
+            })?;
+        Ok(table)
+    }
+
+    // Check the literal spelling before canonicalization. Otherwise a root
+    // can give its own declaration the id (and owner) of an imported one.
+    fn validate_relation_name(&self, name: &str, kind: &'static str) -> Result<(), RuleSpecError> {
+        if name.contains("#relation.") {
+            return Err(RuleSpecError::ReservedDeclarationName {
+                kind,
+                name: name.to_string(),
+                path: self.source_path(),
+                reason: "only references can use `#relation.` and declarations must use a short name",
+            });
+        }
+        Ok(())
+    }
+
     fn to_data_relation_spec(&self) -> Result<RelationSpec, RuleSpecError> {
+        self.validate_relation_name(&self.name, "a data relation")?;
         let data_relation =
             self.data_relation
                 .as_ref()
@@ -2746,27 +4541,80 @@ impl RuleDefinition {
         &self,
         derived_names: &HashSet<String>,
         relation_predicate_names: &HashSet<String>,
+        parameter_names: &HashSet<String>,
     ) -> Result<RelationSpec, RuleSpecError> {
+        self.validate_relation_name(&self.name, "a derived relation")?;
         let derived_relation = self.derived_relation.as_ref().ok_or_else(|| {
             RuleSpecError::MissingDerivedRelation {
                 name: self.name.clone(),
             }
         })?;
+        if let Some(alias) = &derived_relation.member_relation {
+            self.validate_relation_name(alias, "a `member_relation` alias")?;
+        }
+        // Keep the legacy missing-arity refusal and its ordering unchanged.
+        if derived_relation.source_path.is_none() && derived_relation.arity.is_none() {
+            return Err(RuleSpecError::MissingDerivedRelationArity {
+                name: self.name.clone(),
+            });
+        }
+        let source_relation = derived_relation
+            .source_relation
+            .as_deref()
+            // Scope resolution validates full IDs verbatim, like path steps.
+            .map(|source| {
+                if source.contains("#relation.") {
+                    source
+                } else {
+                    source.trim()
+                }
+            })
+            .filter(|source| !source.is_empty())
+            .map(str::to_string);
+        if derived_relation.source_relation.is_some() && derived_relation.source_path.is_some() {
+            return Err(RuleSpecError::RelationPathSourceConflict {
+                name: self.name.clone(),
+            });
+        }
+        if let Some(path) = &derived_relation.source_path {
+            if derived_relation.arity != Some(2)
+                || derived_relation.slot_entities.len() != 2
+                || !matches!(
+                    (derived_relation.current_slot, derived_relation.related_slot),
+                    (Some(0), Some(1)) | (Some(1), Some(0))
+                )
+            {
+                return Err(RuleSpecError::RelationPathRequiresBinaryDeclaration {
+                    name: self.name.clone(),
+                });
+            }
+            for (field, value) in [
+                ("entity", &derived_relation.entity),
+                ("member_relation", &derived_relation.member_relation),
+            ] {
+                if value.is_some() {
+                    return Err(RuleSpecError::RelationPathForbiddenField {
+                        name: self.name.clone(),
+                        field,
+                    });
+                }
+            }
+            if path.is_empty() {
+                return Err(RuleSpecError::RelationPathEmpty {
+                    name: self.name.clone(),
+                });
+            }
+        } else if source_relation.is_none() {
+            return Err(RuleSpecError::MissingDerivedRelationSource {
+                name: self.name.clone(),
+            });
+        }
         let arity =
             derived_relation
                 .arity
                 .ok_or_else(|| RuleSpecError::MissingDerivedRelationArity {
                     name: self.name.clone(),
                 })?;
-        let source_relation = derived_relation
-            .source_relation
-            .as_deref()
-            .map(str::trim)
-            .filter(|source| !source.is_empty())
-            .ok_or_else(|| RuleSpecError::MissingDerivedRelationSource {
-                name: self.name.clone(),
-            })?
-            .to_string();
         let versions = self.effective_versions();
         if versions.len() != 1 {
             return Err(RuleSpecError::InvalidDerivedRelationFormulaVersions {
@@ -2776,24 +4624,31 @@ impl RuleDefinition {
         let formula = versions[0]
             .formula
             .as_deref()
-            .map(str::trim)
-            .filter(|formula| !formula.is_empty())
+            .filter(|formula| !formula.trim().is_empty())
             .ok_or_else(|| RuleSpecError::MissingFormula {
                 name: self.name.clone(),
             })?;
-        let predicate = crate::formula::lower_judgment_formula(
-            formula,
-            derived_names.clone(),
-            relation_predicate_names.clone(),
-        )?;
-        let (inferred_current_slot, inferred_related_slot) =
-            crate::formula::infer_relation_slots_for_rulespec(source_relation.as_str());
+        // One version, so the error names the rule alone.
+        let predicate = parse_trimmed_formula(formula, &self.name, None, |formula| {
+            crate::formula::lower_judgment_formula(
+                &self.name,
+                formula,
+                derived_names.clone(),
+                relation_predicate_names.clone(),
+                parameter_names.clone(),
+            )
+        })?;
+        let (inferred_current_slot, inferred_related_slot) = source_relation
+            .as_deref()
+            .map(crate::formula::infer_relation_slots_for_rulespec)
+            .unwrap_or((0, 1));
         Ok(RelationSpec {
             name: self.canonical_relation_id(),
             arity,
             slot_entities: derived_relation.slot_entities.clone(),
             derivation: Some(RelationDerivationSpec {
                 source_relation,
+                source_path: derived_relation.source_path.clone(),
                 current_slot: derived_relation
                     .current_slot
                     .unwrap_or(inferred_current_slot),
@@ -2924,6 +4779,7 @@ impl RuleDefinition {
         field: &str,
         value: &str,
     ) -> Result<(), RuleSpecError> {
+        check_name("source relation reference", value)?;
         if is_absolute_rulespec_ref(value) {
             return Ok(());
         }
@@ -2939,6 +4795,7 @@ impl RuleDefinition {
         field: &str,
         value: &str,
     ) -> Result<(), RuleSpecError> {
+        check_name("source relation reference", value)?;
         if value.trim().split_once('#').is_some() {
             return Ok(());
         }
@@ -2951,6 +4808,7 @@ impl RuleDefinition {
 
     fn write_formula_definition(&self, out: &mut String) -> Result<(), RuleSpecError> {
         self.validate_source_name()?;
+        self.validate_effective_dates()?;
         if let Some(entity) = self.entity.as_deref().filter(|value| !value.is_empty()) {
             self.validate_source_entity(entity)?;
         }
@@ -2975,6 +4833,7 @@ impl RuleDefinition {
         write_metadata(out, "source", source.as_deref());
         write_metadata(out, "source_url", source_url.as_deref());
 
+        let several = versions.len() > 1;
         for version in versions {
             let start =
                 version
@@ -2990,7 +4849,10 @@ impl RuleDefinition {
                 .ok_or_else(|| RuleSpecError::MissingFormula {
                     name: self.name.clone(),
                 })?;
-            self.validate_formula_source(version.formula.as_deref().unwrap_or(formula))?;
+            self.validate_formula_source(
+                version.formula.as_deref().unwrap_or(formula),
+                Some(start).filter(|_| several),
+            )?;
             out.push_str("    from ");
             out.push_str(&start.to_string());
             if let Some(end) = version.effective_to {
@@ -3010,6 +4872,7 @@ impl RuleDefinition {
 
     fn write_formula_stub_definition(&self, out: &mut String) -> Result<(), RuleSpecError> {
         self.validate_source_name()?;
+        self.validate_effective_dates()?;
         let effective_from = self
             .versions
             .iter()
@@ -3045,6 +4908,53 @@ impl RuleDefinition {
             .or_else(|| self.sources.iter().find_map(|source| source.url.clone()));
         (citation, url)
     }
+}
+
+/// What a bare name reads when a declaration takes it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclaredAs {
+    Parameter,
+    IntervalTable,
+    Rule,
+    Relation,
+}
+
+/// One name a module declares, for [`RulesDocument::validate_declaration_names`].
+struct Declaration<'a> {
+    name: &'a str,
+    role: DeclaredAs,
+    label: &'static str,
+    path: String,
+}
+
+/// Why a declaration may not take `name`, when a bare read of it always means
+/// something else. Formula lowering reads `period_start` and `period_end` as
+/// the period's dates before any declaration (`lower_to_scalar`), and reserves
+/// `anchor` and `candidate` as terms inside a derived relation's predicate
+/// (`term_named`). The lexer reads a keyword (`true`, `and`, `if`, ...) as a
+/// literal or syntax, never as a name; a parameter or rule cannot take one
+/// (`validate_source_name`), but a relation could.
+fn reserved_name_reason(name: &str) -> Option<&'static str> {
+    if crate::formula::keyword(name).is_some() {
+        return Some(
+            "it is a formula keyword, which a formula reads as a literal or as syntax, never as a declaration",
+        );
+    }
+    Some(match name {
+        "period_start" => {
+            "a bare `period_start` means the start date of the period being computed, never a declaration"
+        }
+        "period_end" => {
+            "a bare `period_end` means the end date of the period being computed, never a declaration"
+        }
+        "anchor" => {
+            "in a derived relation's predicate, `anchor` names the term for the id the relation is read from, never a declaration"
+        }
+        "candidate" => {
+            "in a derived relation's predicate, `candidate` names the term for the id being tested, never a declaration"
+        }
+        _ => return None,
+    })
 }
 
 fn unit_kinds_equal(left: &crate::spec::UnitKindSpec, right: &crate::spec::UnitKindSpec) -> bool {
@@ -3099,9 +5009,9 @@ fn append_missing_units(program: &mut ProgramSpec, units: &[UnitSpec]) {
 
 fn append_missing_relations(
     program: &mut ProgramSpec,
-    relations: &[RelationSpec],
+    relations: &[(&RuleDefinition, RelationSpec)],
 ) -> Result<(), RuleSpecError> {
-    for relation in relations {
+    for (_, relation) in relations {
         if let Some(existing) = program
             .relations
             .iter_mut()
@@ -3139,13 +5049,32 @@ fn apply_source_relation_sets(
     program: &mut ProgramSpec,
     rules: &[RuleDefinition],
 ) -> Result<(), RuleSpecError> {
-    for rule in rules {
-        let Some(source_relation) = rule.source_relation.as_ref() else {
-            continue;
-        };
-        if source_relation.relation_type.as_ref() != Some(&SourceRelationType::Sets) {
-            continue;
+    let sets = rules
+        .iter()
+        .filter_map(|rule| {
+            let source = rule.source_relation.as_ref()?;
+            (source.relation_type == Some(SourceRelationType::Sets)).then_some((rule, source))
+        })
+        .collect::<Vec<_>>();
+    if sets.is_empty() {
+        return Ok(());
+    }
+    for (_, source_relation) in &sets {
+        for reference in [&source_relation.target, &source_relation.value] {
+            check_name(
+                "source relation reference",
+                reference.as_deref().unwrap_or_default().trim(),
+            )?;
         }
+    }
+    // Relations are bound. Check all sources, including selected-year
+    // reads at their qualified ids, before copying even the first one.
+    program.check_expressions()?;
+    // Only semantics and versions change. Validate against the original
+    // metadata and track the source of each target through ordered sets.
+    let mut assignments = Vec::new();
+    let mut sources = BTreeMap::new();
+    for (rule, source_relation) in sets {
         let Some(target_ref) = source_relation
             .target
             .as_deref()
@@ -3184,7 +5113,7 @@ fn apply_source_relation_sets(
                             value: value_ref.to_string(),
                         })
                     }
-                    SetBindingKind::Derived => {
+                    SetBindingKind::IntervalTable | SetBindingKind::Derived => {
                         Err(RuleSpecError::SourceRelationSetValueNotExecutable {
                             name: rule.name.clone(),
                             value: value_ref.to_string(),
@@ -3202,7 +5131,7 @@ fn apply_source_relation_sets(
                         target: target_ref.to_string(),
                     })
                 }
-                SetBindingKind::Derived => {
+                SetBindingKind::IntervalTable | SetBindingKind::Derived => {
                     Err(RuleSpecError::SourceRelationSetTargetNotExecutable {
                         name: rule.name.clone(),
                         target: target_ref.to_string(),
@@ -3223,8 +5152,8 @@ fn apply_source_relation_sets(
 
         match value_binding.kind {
             SetBindingKind::Parameter => {
-                let value_parameter = program.parameters[value_binding.index].clone();
-                let target_parameter = &mut program.parameters[target_binding.index];
+                let value_parameter = &program.parameters[value_binding.index];
+                let target_parameter = &program.parameters[target_binding.index];
 
                 if target_parameter.indexed_by != value_parameter.indexed_by {
                     return Err(RuleSpecError::SourceRelationSetIndexedByMismatch {
@@ -3243,12 +5172,22 @@ fn apply_source_relation_sets(
                         value: value_ref.to_string(),
                     });
                 }
-
-                target_parameter.versions = value_parameter.versions;
+            }
+            SetBindingKind::IntervalTable => {
+                let value = &program.interval_tables[value_binding.index];
+                let target = &program.interval_tables[target_binding.index];
+                if target.columns != value.columns || target.boundary_dtype != value.boundary_dtype
+                {
+                    return Err(RuleSpecError::SourceRelationSetColumnsMismatch {
+                        name: rule.name.clone(),
+                        target: target_ref.to_string(),
+                        value: value_ref.to_string(),
+                    });
+                }
             }
             SetBindingKind::Derived => {
-                let value_derived = program.derived[value_binding.index].clone();
-                let target_derived = &mut program.derived[target_binding.index];
+                let value_derived = &program.derived[value_binding.index];
+                let target_derived = &program.derived[target_binding.index];
 
                 if target_derived.entity != value_derived.entity {
                     return Err(RuleSpecError::SourceRelationSetEntityMismatch {
@@ -3285,8 +5224,59 @@ fn apply_source_relation_sets(
                     });
                 }
 
-                target_derived.semantics = value_derived.semantics;
-                target_derived.versions = value_derived.versions;
+                let source = sources
+                    .get(&value_binding.index)
+                    .copied()
+                    .unwrap_or(value_binding.index);
+                sources.insert(target_binding.index, source);
+            }
+        }
+        assignments.push((target_binding, value_binding.index));
+    }
+
+    // Selected-year reads acquire the final target's module prefix. An
+    // intermediate assignment that is overwritten never acquires it.
+    for (target, source) in sources {
+        let target = &program.derived[target];
+        let source = &program.derived[source];
+        if target
+            .id
+            .as_deref()
+            .and_then(crate::model::public_rule_target)
+            != source
+                .id
+                .as_deref()
+                .and_then(crate::model::public_rule_target)
+        {
+            for semantics in source.all_semantics() {
+                Expression::Semantics(semantics).check_size(
+                    &target.name,
+                    target.id.as_deref(),
+                    None,
+                )?;
+            }
+        }
+    }
+    for (target, source) in assignments {
+        match target.kind {
+            SetBindingKind::Parameter => {
+                program.parameters[target.index].versions =
+                    program.parameters[source].versions.clone();
+            }
+            SetBindingKind::IntervalTable => {
+                // The rows mean what they say only under the settings they
+                // were written with.
+                let value = program.interval_tables[source].clone();
+                let target = &mut program.interval_tables[target.index];
+                target.rows = value.rows;
+                target.allow_gaps = value.allow_gaps;
+                target.versions = value.versions;
+            }
+            SetBindingKind::Derived => {
+                let value = program.derived[source].clone();
+                let target = &mut program.derived[target.index];
+                target.semantics = value.semantics;
+                target.versions = value.versions;
             }
         }
     }
@@ -3296,6 +5286,7 @@ fn apply_source_relation_sets(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SetBindingKind {
     Parameter,
+    IntervalTable,
     Derived,
 }
 
@@ -3303,6 +5294,7 @@ impl SetBindingKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Parameter => "parameter",
+            Self::IntervalTable => "interval_table",
             Self::Derived => "derived",
         }
     }
@@ -3325,6 +5317,16 @@ fn find_set_binding(program: &ProgramSpec, reference: &str) -> Option<SetBinding
             index,
         });
     }
+    if let Some(index) = program
+        .interval_tables
+        .iter()
+        .position(|table| table.id.as_deref() == Some(reference))
+    {
+        return Some(SetBinding {
+            kind: SetBindingKind::IntervalTable,
+            index,
+        });
+    }
     program
         .derived
         .iter()
@@ -3335,340 +5337,348 @@ fn find_set_binding(program: &ProgramSpec, reference: &str) -> Option<SetBinding
         })
 }
 
-fn rewrite_filtered_entity_member_aliases(program: &mut ProgramSpec) {
-    let aliases = program
-        .relations
-        .iter()
-        .filter_map(|relation| {
-            let derivation = relation.derivation.as_ref()?;
-            Some((
-                derivation.entity.as_ref()?.clone(),
-                derivation.member_relation.as_ref()?.clone(),
-                relation.name.clone(),
-            ))
-        })
-        .collect::<Vec<(String, String, String)>>();
-    if aliases.is_empty() {
-        return;
-    }
+/// A declaration can supply its own name and an alias restricted to
+/// formulas on one filtered entity.
+struct RelationBinding<'a> {
+    rule: &'a RuleDefinition,
+    alias_for: Option<&'a str>,
+}
 
-    for derived in &mut program.derived {
-        for (entity, alias, relation_name) in &aliases {
-            if &derived.entity != entity {
+struct RelationScope<'a> {
+    names: HashMap<&'a str, Vec<RelationBinding<'a>>>,
+    closures: HashMap<Option<&'a str>, BTreeSet<&'a str>>,
+    defaulted_slots: HashSet<String>,
+}
+
+enum RelationResolution {
+    Keep,
+    Bind(String),
+    Alias(String),
+    Refuse(RelationReferenceCode, Vec<String>),
+}
+
+impl<'a> RelationScope<'a> {
+    fn new(document: &'a RulesDocument, relations: &[(&'a RuleDefinition, RelationSpec)]) -> Self {
+        let mut names = HashMap::<&str, Vec<RelationBinding<'_>>>::new();
+        let mut derivations = HashSet::new();
+        let mut defaulted_slots = HashSet::new();
+        for &(rule, ref relation) in relations {
+            // append_missing_relations keeps the first derivation for each
+            // canonical id, even when that derivation has no member alias.
+            if relation.derivation.is_some() && !derivations.insert(relation.name.as_str()) {
                 continue;
             }
-            match &mut derived.semantics {
-                DerivedSemanticsSpec::Scalar { expr } => {
-                    rewrite_relation_alias_in_scalar(expr, alias, relation_name);
+            names.entry(&rule.name).or_default().push(RelationBinding {
+                rule,
+                alias_for: None,
+            });
+            if matches!(rule.kind, Some(RuleKind::DerivedRelation))
+                && let Some(filter) = &rule.derived_relation
+            {
+                if filter.current_slot.is_none() || filter.related_slot.is_none() {
+                    defaulted_slots.insert(relation.name.clone());
                 }
-                DerivedSemanticsSpec::Judgment { expr } => {
-                    rewrite_relation_alias_in_judgment(expr, alias, relation_name);
+                if let (Some(entity), Some(alias)) = (&filter.entity, &filter.member_relation) {
+                    names.entry(alias).or_default().push(RelationBinding {
+                        rule,
+                        alias_for: Some(entity),
+                    });
                 }
             }
-            for version in &mut derived.versions {
-                match &mut version.semantics {
-                    DerivedSemanticsSpec::Scalar { expr } => {
-                        rewrite_relation_alias_in_scalar(expr, alias, relation_name);
-                    }
-                    DerivedSemanticsSpec::Judgment { expr } => {
-                        rewrite_relation_alias_in_judgment(expr, alias, relation_name);
-                    }
+        }
+        let mut direct = HashMap::<Option<&str>, BTreeSet<&str>>::new();
+        for (module, imports) in &document.module_imports {
+            direct
+                .entry(module.as_deref())
+                .or_default()
+                .extend(imports.iter().map(String::as_str));
+        }
+        let mut closures = HashMap::new();
+        for (module, imports) in &direct {
+            let mut closure = BTreeSet::new();
+            let mut pending = imports.iter().copied().collect::<Vec<_>>();
+            while let Some(import) = pending.pop() {
+                if closure.insert(import)
+                    && let Some(next) = direct.get(&Some(import))
+                {
+                    pending.extend(next.iter().copied());
                 }
             }
+            closures.insert(*module, closure);
+        }
+        Self {
+            names,
+            closures,
+            defaulted_slots,
         }
     }
 
-    let alias_names = aliases
-        .into_iter()
-        .map(|(_, alias, _)| alias)
-        .collect::<HashSet<String>>();
-    let used_relations = used_relation_names(program);
-    program.relations.retain(|relation| {
-        !alias_names.contains(&relation.name) || used_relations.contains(&relation.name)
-    });
-}
-
-fn rewrite_relation_alias_in_scalar(expr: &mut ScalarExprSpec, alias: &str, relation_name: &str) {
-    match expr {
-        ScalarExprSpec::Literal { .. }
-        | ScalarExprSpec::Input { .. }
-        | ScalarExprSpec::Derived { .. }
-        | ScalarExprSpec::PeriodStart
-        | ScalarExprSpec::PeriodEnd => {}
-        ScalarExprSpec::InputOrElse { default: _, .. } => {}
-        ScalarExprSpec::ParameterLookup { index, .. }
-        | ScalarExprSpec::Ceil { value: index }
-        | ScalarExprSpec::Floor { value: index } => {
-            rewrite_relation_alias_in_scalar(index, alias, relation_name);
+    /// Derived relation bodies have no rule entity and cannot see aliases.
+    fn resolve(
+        &self,
+        module: Option<&str>,
+        entity: Option<&str>,
+        relation: &str,
+    ) -> RelationResolution {
+        use RelationResolution::*;
+        if let Some((target, name)) = relation.split_once("#relation.") {
+            // Relation names can be paths or contain hyphens, even when
+            // they cannot be written as formula identifiers.
+            if validate_module_target(target).is_err()
+                || name.is_empty()
+                || name.contains('#')
+                || name.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Refuse(RelationReferenceCode::InvalidId, Vec::new());
+            }
+            return Keep;
         }
-        ScalarExprSpec::Add { items }
-        | ScalarExprSpec::Max { items }
-        | ScalarExprSpec::Min { items } => {
-            for item in items {
-                rewrite_relation_alias_in_scalar(item, alias, relation_name);
+        let Some(bindings) = self.names.get(relation) else {
+            return Keep;
+        };
+        let imports = self.closures.get(&module);
+        let mut local_aliases = BTreeSet::new();
+        let mut imported_aliases = BTreeSet::new();
+        let mut imported = BTreeSet::new();
+        let mut outside = BTreeSet::new();
+        for binding in bindings {
+            if binding.alias_for.is_some() && binding.alias_for != entity {
+                continue;
+            }
+            let owner = binding.rule.origin_target.as_deref();
+            let name = binding.rule.canonical_relation_id();
+            if owner == module {
+                if binding.alias_for.is_none() {
+                    return Bind(name);
+                }
+                local_aliases.insert(name);
+            } else if owner.is_some_and(|m| imports.is_some_and(|set| set.contains(m))) {
+                if binding.alias_for.is_some() {
+                    imported_aliases.insert(name);
+                } else {
+                    imported.insert(name);
+                }
+            } else {
+                outside.insert(name);
             }
         }
-        ScalarExprSpec::Sub { left, right }
-        | ScalarExprSpec::Mul { left, right }
-        | ScalarExprSpec::Div { left, right } => {
-            rewrite_relation_alias_in_scalar(left, alias, relation_name);
-            rewrite_relation_alias_in_scalar(right, alias, relation_name);
-        }
-        ScalarExprSpec::DateAddDays { date, days } => {
-            rewrite_relation_alias_in_scalar(date, alias, relation_name);
-            rewrite_relation_alias_in_scalar(days, alias, relation_name);
-        }
-        ScalarExprSpec::DateAddMonths { date, months } => {
-            rewrite_relation_alias_in_scalar(date, alias, relation_name);
-            rewrite_relation_alias_in_scalar(months, alias, relation_name);
-        }
-        ScalarExprSpec::DateAddYears { date, years } => {
-            rewrite_relation_alias_in_scalar(date, alias, relation_name);
-            rewrite_relation_alias_in_scalar(years, alias, relation_name);
-        }
-        ScalarExprSpec::DaysBetween { from, to } => {
-            rewrite_relation_alias_in_scalar(from, alias, relation_name);
-            rewrite_relation_alias_in_scalar(to, alias, relation_name);
-        }
-        ScalarExprSpec::CountRelated {
-            relation,
-            where_clause,
-            ..
-        } => {
-            if relation == alias {
-                *relation = relation_name.to_string();
+        // Only the first nonempty group matters. A diamond or a repeated
+        // declaration of the same target is still a single choice.
+        for (mut targets, via_alias) in [
+            (local_aliases, true),
+            (imported_aliases, true),
+            (imported, false),
+        ] {
+            if targets.len() > 1 {
+                return Refuse(
+                    RelationReferenceCode::Ambiguous,
+                    targets.into_iter().collect(),
+                );
             }
-            if let Some(where_clause) = where_clause {
-                rewrite_relation_alias_in_judgment(where_clause, alias, relation_name);
+            if let Some(target) = targets.pop_first() {
+                return if via_alias {
+                    Alias(target)
+                } else {
+                    Bind(target)
+                };
             }
         }
-        ScalarExprSpec::SumRelated {
-            relation,
-            where_clause,
-            ..
-        } => {
-            if relation == alias {
-                *relation = relation_name.to_string();
-            }
-            if let Some(where_clause) = where_clause {
-                rewrite_relation_alias_in_judgment(where_clause, alias, relation_name);
-            }
-        }
-        ScalarExprSpec::If {
-            condition,
-            then_expr,
-            else_expr,
-        } => {
-            rewrite_relation_alias_in_judgment(condition, alias, relation_name);
-            rewrite_relation_alias_in_scalar(then_expr, alias, relation_name);
-            rewrite_relation_alias_in_scalar(else_expr, alias, relation_name);
-        }
-        ScalarExprSpec::NoMatch { subject, patterns } => {
-            rewrite_relation_alias_in_scalar(subject, alias, relation_name);
-            for pattern in patterns {
-                rewrite_relation_alias_in_scalar(pattern, alias, relation_name);
-            }
-        }
-        ScalarExprSpec::OverPeriods { value, n, .. } => {
-            rewrite_relation_alias_in_scalar(value, alias, relation_name);
-            if let Some(n) = n {
-                rewrite_relation_alias_in_scalar(n, alias, relation_name);
-            }
-        }
-    }
-}
-
-fn rewrite_relation_alias_in_judgment(
-    expr: &mut JudgmentExprSpec,
-    alias: &str,
-    relation_name: &str,
-) {
-    match expr {
-        JudgmentExprSpec::Comparison { left, right, .. } => {
-            rewrite_relation_alias_in_scalar(left, alias, relation_name);
-            rewrite_relation_alias_in_scalar(right, alias, relation_name);
-        }
-        JudgmentExprSpec::Derived { .. } => {}
-        JudgmentExprSpec::RelationMember { relation, .. } => {
-            if relation == alias {
-                *relation = relation_name.to_string();
-            }
-        }
-        JudgmentExprSpec::And { items }
-        | JudgmentExprSpec::Or { items }
-        | JudgmentExprSpec::ExactlyOne { items } => {
-            for item in items {
-                rewrite_relation_alias_in_judgment(item, alias, relation_name);
-            }
-        }
-        JudgmentExprSpec::Not { item } => {
-            rewrite_relation_alias_in_judgment(item, alias, relation_name);
+        if !outside.is_empty() {
+            Refuse(
+                RelationReferenceCode::NotImported,
+                outside.into_iter().collect(),
+            )
+        } else {
+            Keep
         }
     }
 }
 
+/// Which kind of node reads a relation name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelationSite {
+    /// A related aggregation (`len`, `count_where`, `sum`, `min`, `only`, …).
+    /// In a rule's formula, lowering also synthesizes a two-slot relation of
+    /// the name it reads.
+    Aggregation,
+    /// A membership test, atom, `exists` generator, derived relation source
+    /// or path step.
+    Other,
+}
+
+/// Rewrite every relation short name a rule or derived relation reads to
+/// the relation it resolves to in its module ([`RelationScope`]).
 fn rewrite_relation_references(
     program: &mut ProgramSpec,
-    rewrites: &HashMap<(String, String), String>,
-    explicit_relations: &[RelationSpec],
+    scope: &RelationScope<'_>,
+    explicit_relations: &mut [(&RuleDefinition, RelationSpec)],
 ) -> Result<(), RuleSpecError> {
-    if rewrites.is_empty() {
-        return Ok(());
+    if scope.names.is_empty() {
+        return Ok(program.check_expressions()?);
     }
-    let inferred_arities: HashMap<String, usize> = program
+    let declared = explicit_relations
+        .iter()
+        .map(|(_, relation)| (relation.name.clone(), relation.arity))
+        .collect::<HashMap<_, _>>();
+    // Check the inferred arity only for reads of a declaration by name.
+    let synthesized = program
         .relations
         .iter()
         .map(|relation| (relation.name.clone(), relation.arity))
-        .collect();
-    let explicit_arities: HashMap<String, usize> = explicit_relations
-        .iter()
-        .map(|relation| (relation.name.clone(), relation.arity))
-        .collect();
-    for ((_, short_name), canonical_name) in rewrites {
-        let Some(inferred_arity) = inferred_arities.get(short_name) else {
-            continue;
-        };
-        let Some(explicit_arity) = explicit_arities.get(canonical_name) else {
-            continue;
-        };
-        if inferred_arity != explicit_arity {
-            return Err(RuleSpecError::RelationArityConflict {
-                name: canonical_name.clone(),
-                existing: *inferred_arity,
-                new: *explicit_arity,
-            });
+        .collect::<HashMap<_, _>>();
+    let mut refused = BTreeSet::new();
+    let mut arity_conflict = None;
+    let mut resolve = |bindings: &mut HashMap<String, String>,
+                       relation: &str,
+                       site: RelationSite,
+                       module: Option<&str>,
+                       citing: &str,
+                       entity: Option<&str>| {
+        match scope.resolve(module, entity, relation) {
+            RelationResolution::Keep => {}
+            // The two-slot placeholder describes the alias. The filter
+            // supplies its own arity and traversal slots.
+            RelationResolution::Alias(name) => {
+                bindings.insert(relation.to_owned(), name);
+            }
+            RelationResolution::Bind(name) => {
+                if entity.is_some()
+                    && site == RelationSite::Aggregation
+                    && let (Some(inferred), Some(declared)) =
+                        (synthesized.get(relation), declared.get(&name))
+                    && inferred != declared
+                    && arity_conflict.is_none()
+                {
+                    arity_conflict = Some(RuleSpecError::RelationArityConflict {
+                        name: name.clone(),
+                        existing: *inferred,
+                        new: *declared,
+                    });
+                }
+                bindings.insert(relation.to_owned(), name);
+            }
+            RelationResolution::Refuse(code, declarations) => {
+                refused.insert(RelationReferenceError {
+                    citing: citing.to_string(),
+                    relation: relation.to_owned(),
+                    code,
+                    declarations,
+                });
+            }
         }
-    }
-    let namespaced_short_names: HashSet<String> = rewrites
-        .keys()
-        .map(|(_, relation)| relation.clone())
-        .collect();
-    let unambiguous_short_rewrites = unambiguous_relation_rewrites(rewrites);
-    let derived_origin_targets = derived_origin_targets(program);
+    };
+
+    // Resolve once per read. Keep one replacement per distinct spelling,
+    // and use the very same map to measure and then rewrite the expression.
+    // Even a late refusal must leave all earlier reads untouched.
+    let mut rules = Vec::new();
     for derived in &mut program.derived {
-        let Some(origin_target) = derived
-            .id
-            .as_deref()
-            .and_then(|id| id.split_once('#').map(|(target, _)| target))
-        else {
-            continue;
-        };
-        match &mut derived.semantics {
-            DerivedSemanticsSpec::Scalar { expr } => {
-                rewrite_scalar_relation_references(
-                    expr,
-                    origin_target,
-                    rewrites,
-                    &unambiguous_short_rewrites,
-                    &derived_origin_targets,
+        let citing = derived.id.as_deref().unwrap_or(&derived.name);
+        let module = citing.split_once('#').map(|(target, _)| target);
+        for semantics in std::iter::once(&mut derived.semantics).chain(
+            derived
+                .versions
+                .iter_mut()
+                .map(|version| &mut version.semantics),
+        ) {
+            Expression::Semantics(semantics).check_depth(&derived.name)?;
+            let mut bindings = HashMap::new();
+            visit_semantics_relations(semantics, &mut |name, site| {
+                resolve(
+                    &mut bindings,
+                    name,
+                    site,
+                    module,
+                    citing,
+                    Some(&derived.entity),
                 );
-            }
-            DerivedSemanticsSpec::Judgment { expr } => {
-                rewrite_judgment_relation_references(
-                    expr,
-                    origin_target,
-                    rewrites,
-                    &unambiguous_short_rewrites,
-                    &derived_origin_targets,
-                );
-            }
-        }
-        for version in &mut derived.versions {
-            match &mut version.semantics {
-                DerivedSemanticsSpec::Scalar { expr } => {
-                    rewrite_scalar_relation_references(
-                        expr,
-                        origin_target,
-                        rewrites,
-                        &unambiguous_short_rewrites,
-                        &derived_origin_targets,
-                    );
-                }
-                DerivedSemanticsSpec::Judgment { expr } => {
-                    rewrite_judgment_relation_references(
-                        expr,
-                        origin_target,
-                        rewrites,
-                        &unambiguous_short_rewrites,
-                        &derived_origin_targets,
-                    );
-                }
+            });
+            Expression::Semantics(semantics).check_size(
+                &derived.name,
+                derived.id.as_deref(),
+                Some(&bindings),
+            )?;
+            if !bindings.is_empty() {
+                rules.push((semantics, bindings));
             }
         }
     }
-    for relation in &mut program.relations {
-        let Some(origin_target) = relation
-            .name
-            .split_once("#relation.")
-            .map(|(target, _)| target)
-        else {
+    // Like the alias index, resolve only the first derivation per id.
+    // append_missing_relations still checks every declaration's schema.
+    let mut seen = HashSet::new();
+    let mut bodies = Vec::new();
+    for (rule, relation) in explicit_relations {
+        let Some(derivation) = &mut relation.derivation else {
             continue;
         };
-        if let Some(derivation) = &mut relation.derivation {
-            rewrite_relation_name(&mut derivation.source_relation, origin_target, rewrites);
-            rewrite_judgment_relation_references(
-                &mut derivation.predicate,
-                origin_target,
-                rewrites,
-                &unambiguous_short_rewrites,
-                &derived_origin_targets,
-            );
+        let citing = &relation.name;
+        if !seen.insert(citing) {
+            continue;
+        }
+        let module = rule.origin_target.as_deref();
+        Expression::Judgment(&derivation.predicate).check_depth(citing)?;
+        let mut bindings = HashMap::new();
+        visit_derivation_relations(derivation, &mut |name, site| {
+            resolve(&mut bindings, name, site, module, citing, None);
+        });
+        Expression::Judgment(&derivation.predicate).check_size(
+            citing,
+            Some(citing),
+            Some(&bindings),
+        )?;
+        if !bindings.is_empty() {
+            bodies.push((derivation, bindings));
         }
     }
-    let used_relations = used_relation_names(program);
-    program.relations.retain(|relation| {
-        !namespaced_short_names.contains(&relation.name) || used_relations.contains(&relation.name)
-    });
+    if !refused.is_empty() {
+        return Err(RuleSpecError::RelationReferences {
+            references: refused.into_iter().collect(),
+        });
+    }
+    if let Some(error) = arity_conflict {
+        return Err(error);
+    }
+    for (semantics, bindings) in rules {
+        visit_semantics_relations(semantics, &mut |name, _| bind_relation(name, &bindings));
+    }
+    for (derivation, bindings) in bodies {
+        visit_derivation_relations(derivation, &mut |name, _| bind_relation(name, &bindings));
+    }
+    // Direct reads have passed their arity checks. A placeholder from a
+    // different module's read must not constrain a filter reached by alias.
+    program
+        .relations
+        .retain(|relation| !declared.contains_key(&relation.name));
     Ok(())
 }
 
-fn unambiguous_relation_rewrites(
-    rewrites: &HashMap<(String, String), String>,
-) -> HashMap<String, String> {
-    let mut candidates: HashMap<String, Option<String>> = HashMap::new();
-    for ((_, short_name), canonical_name) in rewrites {
-        candidates
-            .entry(short_name.clone())
-            .and_modify(|candidate| {
-                if candidate.as_deref() != Some(canonical_name.as_str()) {
-                    *candidate = None;
-                }
-            })
-            .or_insert_with(|| Some(canonical_name.clone()));
+fn bind_relation(name: &mut String, bindings: &HashMap<String, String>) {
+    if let Some(id) = bindings.get(name) {
+        name.clone_from(id);
     }
-    candidates
-        .into_iter()
-        .filter_map(|(short_name, canonical_name)| {
-            canonical_name.map(|canonical_name| (short_name, canonical_name))
-        })
-        .collect()
 }
 
-fn derived_origin_targets(program: &ProgramSpec) -> HashMap<String, String> {
-    let mut candidates: HashMap<String, Option<String>> = HashMap::new();
-    for derived in &program.derived {
-        let Some(origin_target) = derived
-            .id
-            .as_deref()
-            .and_then(|id| id.split_once('#').map(|(target, _)| target.to_string()))
-        else {
-            continue;
-        };
-        candidates
-            .entry(derived.name.clone())
-            .and_modify(|candidate| {
-                if candidate.as_ref() != Some(&origin_target) {
-                    *candidate = None;
-                }
-            })
-            .or_insert(Some(origin_target));
+fn visit_semantics_relations(
+    semantics: &mut DerivedSemanticsSpec,
+    visit: &mut dyn FnMut(&mut String, RelationSite),
+) {
+    match semantics {
+        DerivedSemanticsSpec::Scalar { expr } => visit_scalar_relations(expr, visit),
+        DerivedSemanticsSpec::Judgment { expr } => visit_judgment_relations(expr, visit),
     }
-    candidates
-        .into_iter()
-        .filter_map(|(name, origin_target)| {
-            origin_target.map(|origin_target| (name, origin_target))
-        })
-        .collect()
+}
+
+fn visit_derivation_relations(
+    derivation: &mut RelationDerivationSpec,
+    visit: &mut dyn FnMut(&mut String, RelationSite),
+) {
+    if let Some(source) = &mut derivation.source_relation {
+        visit(source, RelationSite::Other);
+    }
+    for step in derivation.source_path.iter_mut().flatten() {
+        visit(&mut step.relation, RelationSite::Other);
+    }
+    visit_judgment_relations(&mut derivation.predicate, visit);
 }
 
 fn used_relation_names(program: &ProgramSpec) -> HashSet<String> {
@@ -3695,7 +5705,7 @@ fn used_relation_names(program: &ProgramSpec) -> HashSet<String> {
     }
     for relation in &program.relations {
         if let Some(derivation) = &relation.derivation {
-            names.insert(derivation.source_relation.clone());
+            names.extend(derivation.source_relations().map(str::to_string));
             collect_judgment_relation_names(&derivation.predicate, &mut names);
         }
     }
@@ -3705,14 +5715,19 @@ fn used_relation_names(program: &ProgramSpec) -> HashSet<String> {
 fn collect_scalar_relation_names(expr: &ScalarExprSpec, names: &mut HashSet<String>) {
     match expr {
         ScalarExprSpec::Literal { .. }
+        | ScalarExprSpec::InputForYear { .. }
         | ScalarExprSpec::Input { .. }
         | ScalarExprSpec::Derived { .. }
+        | ScalarExprSpec::RoleInput { .. }
+        | ScalarExprSpec::RoleDerived { .. }
         | ScalarExprSpec::PeriodStart
         | ScalarExprSpec::PeriodEnd => {}
         ScalarExprSpec::InputOrElse { default: _, .. } => {}
         ScalarExprSpec::ParameterLookup { index, .. }
+        | ScalarExprSpec::IntervalTable { input: index, .. }
         | ScalarExprSpec::Ceil { value: index }
-        | ScalarExprSpec::Floor { value: index } => {
+        | ScalarExprSpec::Floor { value: index }
+        | ScalarExprSpec::CalendarYearsToMonths { years: index } => {
             collect_scalar_relation_names(index, names);
         }
         ScalarExprSpec::Add { items }
@@ -3744,6 +5759,9 @@ fn collect_scalar_relation_names(expr: &ScalarExprSpec, names: &mut HashSet<Stri
             collect_scalar_relation_names(from, names);
             collect_scalar_relation_names(to, names);
         }
+        ScalarExprSpec::OnlyRelated { relation, .. } => {
+            names.insert(relation.clone());
+        }
         ScalarExprSpec::CountRelated {
             relation,
             where_clause,
@@ -3755,6 +5773,16 @@ fn collect_scalar_relation_names(expr: &ScalarExprSpec, names: &mut HashSet<Stri
             }
         }
         ScalarExprSpec::SumRelated {
+            relation,
+            where_clause,
+            ..
+        }
+        | ScalarExprSpec::ExtremeRelated {
+            relation,
+            where_clause,
+            ..
+        }
+        | ScalarExprSpec::SingleRelated {
             relation,
             where_clause,
             ..
@@ -3790,9 +5818,16 @@ fn collect_scalar_relation_names(expr: &ScalarExprSpec, names: &mut HashSet<Stri
 
 fn collect_judgment_relation_names(expr: &JudgmentExprSpec, names: &mut HashSet<String>) {
     match expr {
-        JudgmentExprSpec::Derived { .. } => {}
-        JudgmentExprSpec::RelationMember { relation, .. } => {
+        JudgmentExprSpec::Derived { .. }
+        | JudgmentExprSpec::RoleDerived { .. }
+        | JudgmentExprSpec::SameEntity { .. } => {}
+        JudgmentExprSpec::RelationMember { relation, .. }
+        | JudgmentExprSpec::RelationAtom { relation, .. } => {
             names.insert(relation.clone());
+        }
+        JudgmentExprSpec::Exists { relation, body, .. } => {
+            names.insert(relation.clone());
+            collect_judgment_relation_names(body, names);
         }
         JudgmentExprSpec::Comparison { left, right, .. } => {
             collect_scalar_relation_names(left, names);
@@ -3811,175 +5846,82 @@ fn collect_judgment_relation_names(expr: &JudgmentExprSpec, names: &mut HashSet<
     }
 }
 
-fn rewrite_scalar_relation_references(
+/// Call `visit` on every relation name `expr` reads, with the kind of node
+/// that reads it.
+fn visit_scalar_relations(
     expr: &mut ScalarExprSpec,
-    origin_target: &str,
-    rewrites: &HashMap<(String, String), String>,
-    unambiguous_short_rewrites: &HashMap<String, String>,
-    derived_origin_targets: &HashMap<String, String>,
+    visit: &mut dyn FnMut(&mut String, RelationSite),
 ) {
     match expr {
         ScalarExprSpec::Literal { .. }
         | ScalarExprSpec::Input { .. }
+        | ScalarExprSpec::InputForYear { .. }
+        | ScalarExprSpec::InputOrElse { .. }
         | ScalarExprSpec::Derived { .. }
+        | ScalarExprSpec::RoleInput { .. }
+        | ScalarExprSpec::RoleDerived { .. }
         | ScalarExprSpec::PeriodStart
         | ScalarExprSpec::PeriodEnd => {}
-        ScalarExprSpec::InputOrElse { default: _, .. } => {}
-        ScalarExprSpec::ParameterLookup { index, .. }
-        | ScalarExprSpec::Ceil { value: index }
-        | ScalarExprSpec::Floor { value: index } => {
-            rewrite_scalar_relation_references(
-                index,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
+        ScalarExprSpec::ParameterLookup { index: value, .. }
+        | ScalarExprSpec::IntervalTable { input: value, .. }
+        | ScalarExprSpec::Ceil { value }
+        | ScalarExprSpec::Floor { value }
+        | ScalarExprSpec::CalendarYearsToMonths { years: value } => {
+            visit_scalar_relations(value, visit)
         }
         ScalarExprSpec::Add { items }
         | ScalarExprSpec::Max { items }
         | ScalarExprSpec::Min { items } => {
             for item in items {
-                rewrite_scalar_relation_references(
-                    item,
-                    origin_target,
-                    rewrites,
-                    unambiguous_short_rewrites,
-                    derived_origin_targets,
-                );
+                visit_scalar_relations(item, visit);
             }
         }
         ScalarExprSpec::Sub { left, right }
         | ScalarExprSpec::Mul { left, right }
-        | ScalarExprSpec::Div { left, right } => {
-            rewrite_scalar_relation_references(
-                left,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-            rewrite_scalar_relation_references(
-                right,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
+        | ScalarExprSpec::Div { left, right }
+        | ScalarExprSpec::DateAddDays {
+            date: left,
+            days: right,
         }
-        ScalarExprSpec::DateAddDays { date, days } => {
-            rewrite_scalar_relation_references(
-                date,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-            rewrite_scalar_relation_references(
-                days,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
+        | ScalarExprSpec::DateAddMonths {
+            date: left,
+            months: right,
         }
-        ScalarExprSpec::DateAddMonths { date, months } => {
-            rewrite_scalar_relation_references(
-                date,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-            rewrite_scalar_relation_references(
-                months,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
+        | ScalarExprSpec::DateAddYears {
+            date: left,
+            years: right,
         }
-        ScalarExprSpec::DateAddYears { date, years } => {
-            rewrite_scalar_relation_references(
-                date,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-            rewrite_scalar_relation_references(
-                years,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
+        | ScalarExprSpec::DaysBetween {
+            from: left,
+            to: right,
+        } => {
+            visit_scalar_relations(left, visit);
+            visit_scalar_relations(right, visit);
         }
-        ScalarExprSpec::DaysBetween { from, to } => {
-            rewrite_scalar_relation_references(
-                from,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-            rewrite_scalar_relation_references(
-                to,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-        }
+        ScalarExprSpec::OnlyRelated { relation, .. } => visit(relation, RelationSite::Aggregation),
         ScalarExprSpec::CountRelated {
             relation,
             where_clause,
             ..
-        } => {
-            if !rewrite_relation_name(relation, origin_target, rewrites)
-                && related_aggregation_uses_imported_derived(
-                    None,
-                    where_clause.as_deref(),
-                    origin_target,
-                    derived_origin_targets,
-                )
-            {
-                rewrite_unambiguous_relation_name(relation, unambiguous_short_rewrites);
-            }
-            if let Some(where_clause) = where_clause {
-                rewrite_judgment_relation_references(
-                    where_clause,
-                    origin_target,
-                    rewrites,
-                    unambiguous_short_rewrites,
-                    derived_origin_targets,
-                );
-            }
         }
-        ScalarExprSpec::SumRelated {
+        | ScalarExprSpec::SumRelated {
             relation,
-            value,
+            where_clause,
+            ..
+        }
+        | ScalarExprSpec::ExtremeRelated {
+            relation,
+            where_clause,
+            ..
+        }
+        | ScalarExprSpec::SingleRelated {
+            relation,
             where_clause,
             ..
         } => {
-            if !rewrite_relation_name(relation, origin_target, rewrites)
-                && related_aggregation_uses_imported_derived(
-                    Some(value),
-                    where_clause.as_deref(),
-                    origin_target,
-                    derived_origin_targets,
-                )
-            {
-                rewrite_unambiguous_relation_name(relation, unambiguous_short_rewrites);
-            }
+            visit(relation, RelationSite::Aggregation);
             if let Some(where_clause) = where_clause {
-                rewrite_judgment_relation_references(
-                    where_clause,
-                    origin_target,
-                    rewrites,
-                    unambiguous_short_rewrites,
-                    derived_origin_targets,
-                );
+                visit_judgment_relations(where_clause, visit);
             }
         }
         ScalarExprSpec::If {
@@ -3987,282 +5929,53 @@ fn rewrite_scalar_relation_references(
             then_expr,
             else_expr,
         } => {
-            rewrite_judgment_relation_references(
-                condition,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-            rewrite_scalar_relation_references(
-                then_expr,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-            rewrite_scalar_relation_references(
-                else_expr,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
+            visit_judgment_relations(condition, visit);
+            visit_scalar_relations(then_expr, visit);
+            visit_scalar_relations(else_expr, visit);
         }
         ScalarExprSpec::NoMatch { subject, patterns } => {
-            rewrite_scalar_relation_references(
-                subject,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
+            visit_scalar_relations(subject, visit);
             for pattern in patterns {
-                rewrite_scalar_relation_references(
-                    pattern,
-                    origin_target,
-                    rewrites,
-                    unambiguous_short_rewrites,
-                    derived_origin_targets,
-                );
+                visit_scalar_relations(pattern, visit);
             }
         }
         ScalarExprSpec::OverPeriods { value, n, .. } => {
-            rewrite_scalar_relation_references(
-                value,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
+            visit_scalar_relations(value, visit);
             if let Some(n) = n {
-                rewrite_scalar_relation_references(
-                    n,
-                    origin_target,
-                    rewrites,
-                    unambiguous_short_rewrites,
-                    derived_origin_targets,
-                );
+                visit_scalar_relations(n, visit);
             }
         }
     }
 }
 
-fn rewrite_judgment_relation_references(
+/// [`visit_scalar_relations`] for a judgment.
+fn visit_judgment_relations(
     expr: &mut JudgmentExprSpec,
-    origin_target: &str,
-    rewrites: &HashMap<(String, String), String>,
-    unambiguous_short_rewrites: &HashMap<String, String>,
-    derived_origin_targets: &HashMap<String, String>,
+    visit: &mut dyn FnMut(&mut String, RelationSite),
 ) {
     match expr {
         JudgmentExprSpec::Comparison { left, right, .. } => {
-            rewrite_scalar_relation_references(
-                left,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-            rewrite_scalar_relation_references(
-                right,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
+            visit_scalar_relations(left, visit);
+            visit_scalar_relations(right, visit);
         }
-        JudgmentExprSpec::Derived { .. } => {}
-        JudgmentExprSpec::RelationMember { relation, .. } => {
-            rewrite_relation_name(relation, origin_target, rewrites);
+        JudgmentExprSpec::Derived { .. }
+        | JudgmentExprSpec::RoleDerived { .. }
+        | JudgmentExprSpec::SameEntity { .. } => {}
+        JudgmentExprSpec::RelationMember { relation, .. }
+        | JudgmentExprSpec::RelationAtom { relation, .. } => visit(relation, RelationSite::Other),
+        JudgmentExprSpec::Exists { relation, body, .. } => {
+            visit(relation, RelationSite::Other);
+            visit_judgment_relations(body, visit);
         }
         JudgmentExprSpec::And { items }
         | JudgmentExprSpec::Or { items }
         | JudgmentExprSpec::ExactlyOne { items } => {
             for item in items {
-                rewrite_judgment_relation_references(
-                    item,
-                    origin_target,
-                    rewrites,
-                    unambiguous_short_rewrites,
-                    derived_origin_targets,
-                );
+                visit_judgment_relations(item, visit);
             }
         }
-        JudgmentExprSpec::Not { item } => {
-            rewrite_judgment_relation_references(
-                item,
-                origin_target,
-                rewrites,
-                unambiguous_short_rewrites,
-                derived_origin_targets,
-            );
-        }
+        JudgmentExprSpec::Not { item } => visit_judgment_relations(item, visit),
     }
-}
-
-fn rewrite_relation_name(
-    relation: &mut String,
-    origin_target: &str,
-    rewrites: &HashMap<(String, String), String>,
-) -> bool {
-    if let Some(rewrite) = rewrites.get(&(origin_target.to_string(), relation.clone())) {
-        *relation = rewrite.clone();
-        true
-    } else {
-        false
-    }
-}
-
-fn rewrite_unambiguous_relation_name(
-    relation: &mut String,
-    unambiguous_short_rewrites: &HashMap<String, String>,
-) -> bool {
-    if relation.contains("#relation.") {
-        return false;
-    }
-    if let Some(rewrite) = unambiguous_short_rewrites.get(relation) {
-        *relation = rewrite.clone();
-        true
-    } else {
-        false
-    }
-}
-
-fn related_aggregation_uses_imported_derived(
-    value: Option<&RelatedValueRefSpec>,
-    where_clause: Option<&JudgmentExprSpec>,
-    origin_target: &str,
-    derived_origin_targets: &HashMap<String, String>,
-) -> bool {
-    if let Some(RelatedValueRefSpec::Derived { name }) = value {
-        if derived_reference_is_imported(name, origin_target, derived_origin_targets) {
-            return true;
-        }
-    }
-    where_clause
-        .map(|expr| judgment_uses_imported_derived(expr, origin_target, derived_origin_targets))
-        .unwrap_or(false)
-}
-
-fn judgment_uses_imported_derived(
-    expr: &JudgmentExprSpec,
-    origin_target: &str,
-    derived_origin_targets: &HashMap<String, String>,
-) -> bool {
-    match expr {
-        JudgmentExprSpec::Comparison { left, right, .. } => {
-            scalar_uses_imported_derived(left, origin_target, derived_origin_targets)
-                || scalar_uses_imported_derived(right, origin_target, derived_origin_targets)
-        }
-        JudgmentExprSpec::Derived { name } => {
-            derived_reference_is_imported(name, origin_target, derived_origin_targets)
-        }
-        JudgmentExprSpec::RelationMember { .. } => false,
-        JudgmentExprSpec::And { items }
-        | JudgmentExprSpec::Or { items }
-        | JudgmentExprSpec::ExactlyOne { items } => items.iter().any(|item| {
-            judgment_uses_imported_derived(item, origin_target, derived_origin_targets)
-        }),
-        JudgmentExprSpec::Not { item } => {
-            judgment_uses_imported_derived(item, origin_target, derived_origin_targets)
-        }
-    }
-}
-
-fn scalar_uses_imported_derived(
-    expr: &ScalarExprSpec,
-    origin_target: &str,
-    derived_origin_targets: &HashMap<String, String>,
-) -> bool {
-    match expr {
-        ScalarExprSpec::Literal { .. }
-        | ScalarExprSpec::Input { .. }
-        | ScalarExprSpec::InputOrElse { .. }
-        | ScalarExprSpec::PeriodStart
-        | ScalarExprSpec::PeriodEnd => false,
-        ScalarExprSpec::Derived { name } => {
-            derived_reference_is_imported(name, origin_target, derived_origin_targets)
-        }
-        ScalarExprSpec::ParameterLookup { index, .. }
-        | ScalarExprSpec::Ceil { value: index }
-        | ScalarExprSpec::Floor { value: index } => {
-            scalar_uses_imported_derived(index, origin_target, derived_origin_targets)
-        }
-        ScalarExprSpec::Add { items }
-        | ScalarExprSpec::Max { items }
-        | ScalarExprSpec::Min { items } => items
-            .iter()
-            .any(|item| scalar_uses_imported_derived(item, origin_target, derived_origin_targets)),
-        ScalarExprSpec::Sub { left, right }
-        | ScalarExprSpec::Mul { left, right }
-        | ScalarExprSpec::Div { left, right } => {
-            scalar_uses_imported_derived(left, origin_target, derived_origin_targets)
-                || scalar_uses_imported_derived(right, origin_target, derived_origin_targets)
-        }
-        ScalarExprSpec::DateAddDays { date, days } => {
-            scalar_uses_imported_derived(date, origin_target, derived_origin_targets)
-                || scalar_uses_imported_derived(days, origin_target, derived_origin_targets)
-        }
-        ScalarExprSpec::DateAddMonths { date, months } => {
-            scalar_uses_imported_derived(date, origin_target, derived_origin_targets)
-                || scalar_uses_imported_derived(months, origin_target, derived_origin_targets)
-        }
-        ScalarExprSpec::DateAddYears { date, years } => {
-            scalar_uses_imported_derived(date, origin_target, derived_origin_targets)
-                || scalar_uses_imported_derived(years, origin_target, derived_origin_targets)
-        }
-        ScalarExprSpec::DaysBetween { from, to } => {
-            scalar_uses_imported_derived(from, origin_target, derived_origin_targets)
-                || scalar_uses_imported_derived(to, origin_target, derived_origin_targets)
-        }
-        ScalarExprSpec::CountRelated { where_clause, .. } => where_clause
-            .as_deref()
-            .map(|expr| judgment_uses_imported_derived(expr, origin_target, derived_origin_targets))
-            .unwrap_or(false),
-        ScalarExprSpec::SumRelated {
-            value,
-            where_clause,
-            ..
-        } => related_aggregation_uses_imported_derived(
-            Some(value),
-            where_clause.as_deref(),
-            origin_target,
-            derived_origin_targets,
-        ),
-        ScalarExprSpec::If {
-            condition,
-            then_expr,
-            else_expr,
-        } => {
-            judgment_uses_imported_derived(condition, origin_target, derived_origin_targets)
-                || scalar_uses_imported_derived(then_expr, origin_target, derived_origin_targets)
-                || scalar_uses_imported_derived(else_expr, origin_target, derived_origin_targets)
-        }
-        ScalarExprSpec::NoMatch { subject, patterns } => {
-            scalar_uses_imported_derived(subject, origin_target, derived_origin_targets)
-                || patterns.iter().any(|pattern| {
-                    scalar_uses_imported_derived(pattern, origin_target, derived_origin_targets)
-                })
-        }
-        ScalarExprSpec::OverPeriods { value, n, .. } => {
-            scalar_uses_imported_derived(value, origin_target, derived_origin_targets)
-                || n.as_deref().is_some_and(|n| {
-                    scalar_uses_imported_derived(n, origin_target, derived_origin_targets)
-                })
-        }
-    }
-}
-
-fn derived_reference_is_imported(
-    name: &str,
-    origin_target: &str,
-    derived_origin_targets: &HashMap<String, String>,
-) -> bool {
-    derived_origin_targets
-        .get(name)
-        .map(|derived_origin| derived_origin != origin_target)
-        .unwrap_or(false)
 }
 
 fn write_metadata(out: &mut String, key: &str, value: Option<&str>) {
@@ -4352,6 +6065,23 @@ where
     }
 }
 
+// A supplied optional field must contain its declared type. Serde's default
+// handles absence; explicit null must not stand in for a forbidden block.
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_optional_strict_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_strict_string(deserializer).map(Some)
+}
+
 fn deserialize_strict_string_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -4412,6 +6142,528 @@ fn scalar_value_from_yaml<E: serde::de::Error>(
 }
 
 #[cfg(test)]
+mod set_tests {
+    use super::*;
+    use crate::spec::{ComparisonOpSpec, DerivedVersionSpec, MAX_EXPRESSION_BYTES, SpecError};
+    use proptest::prelude::*;
+
+    // The lowered form of four nested ten-arm matches over len(r), with
+    // the resolved relation id in each of the 10,000 subject reads.
+    fn nested_matches(relation: String) -> ScalarExprSpec {
+        let integer = |value| ScalarExprSpec::Literal {
+            value: ScalarValueSpec::Integer { value },
+        };
+        let mut expr = ScalarExprSpec::CountRelated {
+            relation,
+            current_slot: 1,
+            related_slot: 0,
+            where_clause: None,
+        };
+        for _ in 0..4 {
+            let subject = expr;
+            expr = integer(0);
+            for n in (1..=10).rev() {
+                expr = ScalarExprSpec::If {
+                    condition: Box::new(JudgmentExprSpec::Comparison {
+                        left: Box::new(subject.clone()),
+                        op: ComparisonOpSpec::Eq,
+                        right: Box::new(integer(n)),
+                    }),
+                    then_expr: Box::new(integer(n)),
+                    else_expr: Box::new(expr),
+                };
+            }
+        }
+        expr
+    }
+
+    fn set_program(origin: &str, initial: i64) -> ProgramSpec {
+        let rule = |name: &str, value: i64| {
+            serde_json::json!({
+                "id": format!("{origin}#{name}"), "name": name, "entity": "Household",
+                "dtype": "integer", "semantics": "scalar",
+                "expr": {"kind":"literal", "value":{"kind":"integer", "value":value}}
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "derived": [rule("first", initial), rule("second", 0), rule("large", 0)]
+        }))
+        .unwrap()
+    }
+
+    fn set(origin: &str, target: &str, value: &str) -> RuleDefinition {
+        RuleDefinition {
+            source_relation: Some(SourceRelationRef {
+                relation_type: Some(SourceRelationType::Sets),
+                target: Some(format!("{origin}#{target}")),
+                value: Some(format!("{origin}#{value}")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn filter(origin: &str, name: &str, entity: &str, alias: &str) -> RuleDefinition {
+        RuleDefinition {
+            name: name.into(),
+            origin_target: Some(origin.into()),
+            kind: Some(RuleKind::DerivedRelation),
+            derived_relation: Some(DerivedRelationRef {
+                entity: Some(entity.into()),
+                member_relation: Some(alias.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn declaration(rule: &RuleDefinition) -> (&RuleDefinition, RelationSpec) {
+        let derivation = rule
+            .derived_relation
+            .as_ref()
+            .map(|filter| RelationDerivationSpec {
+                source_relation: Some("members".into()),
+                source_path: None,
+                current_slot: 1,
+                related_slot: 0,
+                entity: filter.entity.clone(),
+                member_relation: filter.member_relation.clone(),
+                slot_entities: vec![],
+                predicate: JudgmentExprSpec::Derived {
+                    name: "eligible".into(),
+                },
+            });
+        (
+            rule,
+            RelationSpec {
+                name: rule.canonical_relation_id(),
+                arity: 2,
+                slot_entities: vec![],
+                derivation,
+            },
+        )
+    }
+
+    fn member(name: &str) -> JudgmentExprSpec {
+        JudgmentExprSpec::RelationMember {
+            relation: name.into(),
+            current_slot: 1,
+            related_slot: 0,
+        }
+    }
+
+    fn sum_where(predicate: JudgmentExprSpec) -> ScalarExprSpec {
+        ScalarExprSpec::SumRelated {
+            relation: "s".into(),
+            current_slot: 1,
+            related_slot: 0,
+            value: crate::spec::RelatedValueRefSpec::Input { name: "x".into() },
+            where_clause: Some(Box::new(predicate)),
+        }
+    }
+
+    /// Give rule `large` `expr`, as its own semantics and a dated version.
+    fn with_large(program: &mut ProgramSpec, expr: ScalarExprSpec) {
+        let source = &mut program.derived[2];
+        source.semantics = DerivedSemanticsSpec::Scalar { expr };
+        source.versions.push(DerivedVersionSpec {
+            effective_from: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            effective_to: None,
+            semantics: source.semantics.clone(),
+        });
+    }
+
+    /// Set `first` and `second` to `large`. A refusal at `refused` payload
+    /// bytes leaves both targets as they were.
+    fn assert_sets(program: &mut ProgramSpec, origin: &str, refused: Option<u64>) {
+        let sets = [
+            set(origin, "first", "large"),
+            set(origin, "second", "large"),
+        ];
+        let before = serde_json::to_value(&program.derived[..2]).unwrap();
+        let result = apply_source_relation_sets(program, &sets);
+        match refused {
+            Some(bytes) => {
+                assert!(
+                    matches!(&result, Err(RuleSpecError::Spec(SpecError::ExpressionPayloadTooLarge {
+                        measured, ..
+                    })) if *measured == bytes),
+                    "{result:?}"
+                );
+                assert_eq!(serde_json::to_value(&program.derived[..2]).unwrap(), before);
+            }
+            None => {
+                result.unwrap();
+                assert_eq!(program.derived[0].versions.len(), 1);
+                assert_eq!(program.derived[1].versions.len(), 1);
+            }
+        }
+    }
+
+    // Exactly 6,400,000 payload bytes after expansion, with only 100
+    // stored leaves. Adding any read forces the checker to report its size.
+    fn full_payload() -> JudgmentExprSpec {
+        JudgmentExprSpec::ExactlyOne {
+            items: vec![
+                JudgmentExprSpec::Derived {
+                    name: "x".repeat(640)
+                };
+                100
+            ],
+        }
+    }
+
+    fn assert_binding_refused(
+        program: &mut ProgramSpec,
+        scope: &RelationScope<'_>,
+        declarations: &mut [(&RuleDefinition, RelationSpec)],
+        bytes: u64,
+    ) {
+        let snapshot = |program: &ProgramSpec, declarations: &[(&RuleDefinition, RelationSpec)]| {
+            let relations = declarations.iter().map(|(_, r)| r).collect::<Vec<_>>();
+            serde_json::to_vec(&(program, relations)).unwrap()
+        };
+        let before = snapshot(program, declarations);
+        let result = rewrite_relation_references(program, scope, declarations);
+        assert!(
+            matches!(&result, Err(RuleSpecError::Spec(SpecError::ExpressionPayloadTooLarge {
+            measured, ..
+        })) if *measured == bytes),
+            "{result:?}"
+        );
+        assert_eq!(snapshot(program, declarations), before);
+    }
+
+    #[test]
+    fn alias_is_charged_at_its_filter_id_before_either_assignment() {
+        let origin = "us:policies/root";
+        let other = filter(origin, &"y".repeat(900), "Person", "r");
+        for bytes in [640, 641] {
+            let name = "x".repeat(bytes - origin.len() - "#relation.".len());
+            let rule = filter(origin, &name, "Household", "r");
+            let mut declarations = [declaration(&other), declaration(&rule)];
+            let doc = RulesDocument::default();
+            let scope = RelationScope::new(&doc, &declarations);
+            let mut program = set_program(origin, 1);
+            with_large(&mut program, nested_matches("r".into()));
+            if bytes == 641 {
+                assert_binding_refused(&mut program, &scope, &mut declarations, 6_410_000);
+            } else {
+                rewrite_relation_references(&mut program, &scope, &mut declarations).unwrap();
+                assert_sets(&mut program, origin, None);
+                for rule in &program.derived {
+                    let DerivedSemanticsSpec::Scalar { expr } = &rule.versions[0].semantics else {
+                        panic!("expected scalar version")
+                    };
+                    assert_eq!(expr.runtime_size().bytes, MAX_EXPRESSION_BYTES);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn imported_reads_in_sum_and_relation_predicates_are_charged_before_binding() {
+        let root = "us:policies/root";
+        let module = format!(
+            "us:policies/{}",
+            "x".repeat(640 - "us:policies/#relation.r".len())
+        );
+        let doc = RulesDocument {
+            module_imports: vec![(Some(root.into()), vec![module.clone()])],
+            ..Default::default()
+        };
+        let imported = RuleDefinition {
+            name: "r".into(),
+            origin_target: Some(module),
+            kind: Some(RuleKind::DataRelation),
+            ..Default::default()
+        };
+        let local = filter(root, "local", "Person", "r");
+        let mut declarations = [declaration(&imported), declaration(&local)];
+        let scope = RelationScope::new(&doc, &declarations);
+        let mut program = set_program(root, 1);
+        // One hundred copies of one hundred reads at 640 bytes each.
+        let full = JudgmentExprSpec::ExactlyOne {
+            items: vec![member("r"); 100],
+        };
+        with_large(&mut program, sum_where(member("r")));
+        let small = program.derived[2].semantics.clone();
+        program.derived[2].versions[0].semantics = DerivedSemanticsSpec::Scalar {
+            expr: sum_where(full.clone()),
+        };
+        // The sum itself holds "s" and "x". Only the dated version is over.
+        assert_binding_refused(
+            &mut program,
+            &scope,
+            &mut declarations,
+            MAX_EXPRESSION_BYTES + 2,
+        );
+        program.derived[2].versions[0].semantics = small;
+        let derived = declarations[1].1.derivation.as_mut().unwrap();
+        derived.source_relation = Some("r".into());
+        derived.predicate = JudgmentExprSpec::And {
+            items: vec![full.clone(), JudgmentExprSpec::Derived { name: "x".into() }],
+        };
+        // The derived relation cannot read its own member alias.
+        assert_binding_refused(
+            &mut program,
+            &scope,
+            &mut declarations,
+            MAX_EXPRESSION_BYTES + 1,
+        );
+        declarations[1].1.derivation.as_mut().unwrap().predicate = full;
+        rewrite_relation_references(&mut program, &scope, &mut declarations).unwrap();
+        let derived = declarations[1].1.derivation.as_ref().unwrap();
+        assert_eq!(derived.predicate.runtime_size().bytes, MAX_EXPRESSION_BYTES);
+        assert_eq!(
+            derived.source_relation.as_deref(),
+            Some(declarations[0].1.name.as_str())
+        );
+        let DerivedSemanticsSpec::Scalar { expr } = &program.derived[2].semantics else {
+            panic!("expected sum")
+        };
+        assert_eq!(expr.runtime_size().bytes, 642);
+    }
+
+    #[test]
+    fn refused_read_keeps_its_spelling_and_diagnostic() {
+        let root = "us:policies/root";
+        let first = filter(root, "first_filter", "Household", "a");
+        let second = filter(root, "second_filter", "Household", "a");
+        let mut declarations = [declaration(&first), declaration(&second)];
+        let doc = RulesDocument::default();
+        let scope = RelationScope::new(&doc, &declarations);
+        let mut program = set_program(root, 1);
+        program.derived[0].semantics = DerivedSemanticsSpec::Judgment {
+            expr: JudgmentExprSpec::And {
+                items: vec![full_payload(), member("a")],
+            },
+        };
+        assert_binding_refused(
+            &mut program,
+            &scope,
+            &mut declarations,
+            MAX_EXPRESSION_BYTES + 1,
+        );
+        let mut items = vec![member("first_filter"), member("a")];
+        items.push(member(&format!("invalid#relation.{}", "x".repeat(120_000))));
+        program.derived[0].semantics = DerivedSemanticsSpec::Judgment {
+            expr: JudgmentExprSpec::And { items },
+        };
+        let before = serde_json::to_vec(&program).unwrap();
+        let error =
+            rewrite_relation_references(&mut program, &scope, &mut declarations).unwrap_err();
+        let RuleSpecError::RelationReferences { references } = error else {
+            panic!("expected relation diagnostics")
+        };
+        assert_eq!(references.len(), 2);
+        assert_eq!(references[0].code, RelationReferenceCode::Ambiguous);
+        assert_eq!(references[1].code, RelationReferenceCode::InvalidId);
+        assert!(references[1].to_string().len() < 300);
+        assert_eq!(serde_json::to_vec(&program).unwrap(), before);
+    }
+
+    /// `max` of 10,000 `input_for_year(…, 2025)` reads of `input`.
+    fn year_reads(input: &str) -> ScalarExprSpec {
+        ScalarExprSpec::Max {
+            items: vec![
+                ScalarExprSpec::InputForYear {
+                    input: input.into(),
+                    year: 2025,
+                };
+                10_000
+            ],
+        }
+    }
+
+    /// Binding turns each read of `x` into `<module>#input.x`. Both the final
+    /// check, which runs before binding, and `sets` charge that id, and an id
+    /// already in that form counts once.
+    #[test]
+    fn selected_year_reads_are_charged_their_qualified_id() {
+        for bytes in [640, 641] {
+            let origin = format!(
+                "us:policies/{}",
+                "x".repeat(bytes - "us:policies/#input.x".len())
+            );
+            let charged = bytes as u64 * 10_000;
+            let refused = (charged > MAX_EXPRESSION_BYTES).then_some(charged);
+            for input in ["x".to_string(), format!("{origin}#input.x")] {
+                let mut program = set_program(&origin, 1);
+                with_large(&mut program, year_reads(&input));
+                match program.check_expressions() {
+                    Ok(()) => assert_eq!(refused, None),
+                    Err(error) => assert!(
+                        matches!(error, SpecError::ExpressionPayloadTooLarge { measured, .. }
+                            if Some(measured) == refused)
+                    ),
+                }
+                assert_sets(&mut program, &origin, refused);
+            }
+        }
+    }
+
+    #[test]
+    fn sets_charge_selected_year_reads_in_the_final_target_module() {
+        let root = "us:policies/root";
+        let target = format!(
+            "us:policies/{}#second",
+            "x".repeat(641 - "us:policies/#input.x".len())
+        );
+        let mut program = set_program(root, 1);
+        program.derived[1].id = Some(target.clone());
+        with_large(&mut program, year_reads("x"));
+        let assign = |value| {
+            let mut rule = set(root, "second", value);
+            rule.source_relation.as_mut().unwrap().target = Some(target.clone());
+            rule
+        };
+        // The second assignment reads the result of the first. Its module
+        // alone pushes the qualified input id past the byte budget.
+        let before = serde_json::to_vec(&program).unwrap();
+        let sets = [set(root, "first", "large"), assign("first")];
+        let error = apply_source_relation_sets(&mut program, &sets).unwrap_err();
+        assert!(matches!(
+            error,
+            RuleSpecError::Spec(SpecError::ExpressionPayloadTooLarge {
+                measured: 6_410_000,
+                ..
+            })
+        ));
+        assert_eq!(serde_json::to_vec(&program).unwrap(), before);
+
+        // Only the final value will be qualified in the target module.
+        apply_source_relation_sets(&mut program, &[assign("large"), assign("first")]).unwrap();
+        program.check_expressions().unwrap();
+        assert!(program.derived[1].versions.is_empty());
+    }
+
+    #[test]
+    fn oversized_set_references_are_refused_before_use() {
+        let origin = "us:policies/root";
+        let mut program = set_program(origin, 1);
+        let long = "x".repeat(120_000);
+        let before = serde_json::to_value(&program).unwrap();
+        for sets in [
+            [set(origin, "first", "large"), set(origin, &long, "large")],
+            [set(origin, "first", "large"), set(origin, "second", &long)],
+        ] {
+            let messages = [
+                apply_source_relation_sets(&mut program, &sets).unwrap_err(),
+                sets[1].validate_source_relation().unwrap_err(),
+            ]
+            .map(|error| error.to_string());
+            for message in messages {
+                assert!(message.contains("source relation reference") && message.len() < 200);
+            }
+            assert_eq!(serde_json::to_value(&program).unwrap(), before);
+        }
+    }
+
+    #[cfg(feature = "fs")]
+    #[test]
+    fn composed_dependency_errors_quote_a_bounded_target() {
+        let target = format!("us:policies/{}", "x".repeat(120_000 - "us:policies/".len()));
+        let message =
+            canonical_composed_dependency(Path::new("composition.yaml"), &target, "import")
+                .unwrap_err()
+                .to_string();
+        assert!(
+            message.len() < 300 && message.contains("120000 bytes"),
+            "{message}"
+        );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 4, failure_persistence: None, ..Default::default() })]
+
+        #[test]
+        fn oversized_resolved_source_leaves_all_set_targets_unchanged(
+            initial in 1i64..100, dated_only in any::<bool>(),
+        ) {
+            let origin = format!("us:policies/{}", "x".repeat(641 - "us:policies/#relation.r".len()));
+            let mut program = set_program(&origin, initial);
+            let expr = nested_matches(format!("{origin}#relation.r"));
+            prop_assert_eq!(expr.runtime_size().nodes, 55_551);
+            let source = &mut program.derived[2];
+            if !dated_only {
+                source.semantics = DerivedSemanticsSpec::Scalar { expr: expr.clone() };
+            }
+            source.versions.push(DerivedVersionSpec {
+                effective_from: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+                effective_to: None,
+                semantics: DerivedSemanticsSpec::Scalar { expr },
+            });
+            // Even the earlier, small assignment must not happen.
+            let sets = [set(&origin, "first", "second"), set(&origin, "second", "large")];
+            let before = serde_json::to_value(&program.derived[..2]).unwrap();
+            let error = apply_source_relation_sets(&mut program, &sets).unwrap_err();
+            assert!(matches!(error, RuleSpecError::Spec(crate::spec::SpecError::ExpressionPayloadTooLarge {
+                measured: 6_410_000, ..
+            })));
+            prop_assert_eq!(serde_json::to_value(&program.derived[..2]).unwrap(), before);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 64, failure_persistence: None, ..Default::default() })]
+
+        /// Pad a second copy to force a size diagnostic even for small
+        /// expressions. Compare its charge with the actual bound tree.
+        #[test]
+        fn relation_charges_match_the_bound_expression(
+            root_len in 1usize..48, import_len in 1usize..100,
+            alias_len in 1usize..128, filter_len in 1usize..48,
+            local in any::<bool>(), transitive in any::<bool>(),
+            person in any::<bool>(), alias_person in any::<bool>(), reads in 2usize..12,
+        ) {
+            let root = format!("us:policies/{}", "a".repeat(root_len));
+            let module = format!("us:policies/{}", "b".repeat(import_len));
+            let via = "us:policies/via".to_string();
+            let imports = if transitive {
+                vec![(Some(root.clone()), vec![via.clone()]), (Some(via), vec![module.clone()])]
+            } else {
+                vec![(Some(root.clone()), vec![module.clone()])]
+            };
+            let doc = RulesDocument { module_imports: imports, ..Default::default() };
+            let entity = |person| if person { "Person" } else { "Household" };
+            let read = "r".repeat(alias_len);
+            let alias = filter(
+                if local { &root } else { &module },
+                &"c".repeat(filter_len),
+                entity(alias_person),
+                &read,
+            );
+            let direct = RuleDefinition {
+                name: read.clone(), origin_target: Some(module), kind: Some(RuleKind::DataRelation),
+                ..Default::default()
+            };
+            let mut declarations = [declaration(&alias), declaration(&direct)];
+            let scope = RelationScope::new(&doc, &declarations);
+            let mut program = set_program(&root, 0);
+            let predicate = JudgmentExprSpec::ExactlyOne { items: vec![member(&read); reads] };
+            program.derived[2].entity = entity(person).into();
+            program.derived[2].semantics = DerivedSemanticsSpec::Scalar {
+                expr: sum_where(predicate.clone()),
+            };
+            rewrite_relation_references(&mut program, &scope, &mut declarations).unwrap();
+            let DerivedSemanticsSpec::Scalar { expr: bound } = &program.derived[2].semantics else {
+                panic!("expected sum")
+            };
+            let expected = bound.runtime_size().bytes;
+            program.derived[2].semantics = DerivedSemanticsSpec::Scalar {
+                expr: sum_where(JudgmentExprSpec::And { items: vec![predicate, full_payload()] }),
+            };
+            let error = rewrite_relation_references(&mut program, &scope, &mut declarations).unwrap_err();
+            let RuleSpecError::Spec(SpecError::ExpressionPayloadTooLarge { measured, .. }) = error else {
+                panic!("expected size error")
+            };
+            prop_assert_eq!(measured, MAX_EXPRESSION_BYTES + expected);
+        }
+    }
+}
+
+#[cfg(test)]
 mod source_integrity_properties {
     use super::{ModuleMetadata, RulesDocument};
     use proptest::prelude::*;
@@ -4451,4 +6703,180 @@ mod source_integrity_properties {
             })
             .expect("a header value without a line feed must keep its exact bytes");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fixture_key_mutations() {
+    use crate::compile::CompiledProgramArtifact as Artifact;
+    use std::path::PathBuf;
+
+    let mut pending = vec![PathBuf::from("tests/fixtures")];
+    let mut seed = 0x5137_u64;
+    let mut checked = 0;
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            let mut children: Vec<_> = std::fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            children.sort();
+            pending.extend(children);
+            continue;
+        }
+        let extension = path.extension().and_then(|s| s.to_str());
+        if !matches!(extension, Some("yaml" | "yml")) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        if !looks_like_rulespec_yaml(&text) {
+            continue;
+        }
+        // Bypass the new checks for the baseline, retaining the original lowerer.
+        let mut doc: RulesDocument = serde_yaml::from_str(&text).unwrap();
+        doc.assign_origin_target(None);
+        let baseline = doc
+            .to_program_spec()
+            .ok()
+            .and_then(|p| Artifact::compile(p).ok());
+        let mut raw: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+        let mut expected = Vec::new();
+        let mut inject = |node: &mut serde_yaml::Value, prefix: String| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let key = format!("probe_{seed:x}");
+            node[key.as_str()] = true.into();
+            expected.push(format!("\"{prefix}.{key}\""));
+        };
+        let rules = raw["rules"].as_sequence_mut().unwrap();
+        for (i, rule) in rules.iter_mut().enumerate() {
+            inject(rule, format!("rules[{i}]"));
+            if let Some(versions) = rule.get_mut("versions").and_then(|v| v.as_sequence_mut()) {
+                for (j, version) in versions.iter_mut().enumerate() {
+                    inject(version, format!("rules[{i}].versions[{j}]"));
+                }
+            }
+        }
+        // Also exercise the reader on fixtures rejected later in compilation.
+        doc.check_keys(&raw, "<memory>").unwrap();
+        assert_eq!(doc.key_diagnostics.len(), expected.len());
+        for (d, key) in doc.key_diagnostics.iter().zip(&expected) {
+            assert!(d.message.contains(key), "{path:?}: {d}");
+        }
+        checked += expected.len();
+        if let Some(original) = baseline {
+            let changed = serde_yaml::to_string(&raw).unwrap();
+            for (yaml, count) in [(&text, 0), (&changed, expected.len())] {
+                let mut artifact = Artifact::from_rulespec_str(yaml).unwrap();
+                let warnings = artifact
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.code == "unknown_rulespec_key");
+                assert_eq!(warnings.count(), count, "{path:?}");
+                // Exact input text hashes necessarily change with injected keys.
+                artifact.source_closure = None;
+                let bytes = serde_json::to_vec(&artifact).unwrap();
+                assert_eq!(bytes, serde_json::to_vec(&original).unwrap(), "{path:?}");
+            }
+        }
+    }
+    assert!(checked >= 529);
+}
+
+#[cfg(all(test, feature = "schema"))]
+#[test]
+fn module_properties_match_serde() {
+    use crate::spec::UnitKindSpec;
+    use serde_json::Value;
+
+    fn keys(node: &Value) -> BTreeSet<&str> {
+        node.as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn check<T: serde::de::DeserializeOwned>(node: &Value) {
+        let expected = field_names::<T>().iter().copied().collect::<BTreeSet<_>>();
+        let name = std::any::type_name::<T>();
+        assert_eq!(keys(&node["properties"]), expected, "{name}");
+    }
+
+    let schema = crate::schema::rulespec_module_schema();
+    check::<RulesDocument>(&schema);
+    let root = &schema["properties"];
+    let module = &root["module"];
+    check::<ModuleMetadata>(module);
+    let m = &module["properties"];
+    check::<EncodingProvenance>(&m["encoding_provenance"]);
+    check::<ValidationRecord>(&m["validation"]["items"]);
+    check::<SourceVerification>(&m["source_verification"]);
+    check::<UpstreamSourceCheck>(&m["source_verification"]["properties"]["upstream_source_check"]);
+    let reading = &m["interpretations"]["items"];
+    check::<Interpretation>(reading);
+    let fields = &reading["properties"];
+    check::<InterpretationText>(&fields["texts"]["items"]);
+    check::<InterpretationAlternative>(&fields["alternatives"]["items"]);
+    check::<InterpretationRuling>(&fields["ruling"]);
+    check::<InterpretationConfirmation>(&fields["confirmation"]);
+    for form in ["items", "additionalProperties"] {
+        check::<InputElection>(&root["inputs"][form]["then"]["properties"]["election"]);
+    }
+    let rule = &root["rules"]["items"];
+    let r = &rule["properties"];
+    // `kind: interval_table` has keys of its own and reads `versions` another
+    // way, so its keys are under `then` and every other kind's `versions` is
+    // under `else`.
+    assert_eq!(
+        keys(&rule["then"]["properties"]),
+        BTreeSet::from(crate::interval_table::RULE_KEYS)
+    );
+    let others = &rule["else"]["properties"];
+    assert_eq!(keys(others), BTreeSet::from(["versions"]));
+    let mut published = keys(r);
+    for key in crate::interval_table::OWN_RULE_KEYS
+        .into_iter()
+        .chain(["versions"])
+    {
+        assert!(published.insert(key), "`{key}` is listed for every kind");
+    }
+    let expected = field_names::<RuleDefinition>()
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    assert_eq!(published, expected);
+    check::<RuleVersion>(&others["versions"]["items"]);
+    check::<SourceRef>(&r["sources"]["items"]);
+    check::<DataRelationRef>(&r["data_relation"]);
+    // An untagged variant has no field list to ask for, so name the keys here.
+    let argument = &r["data_relation"]["properties"]["arguments"]["items"]["oneOf"][1];
+    assert_eq!(
+        keys(&argument["properties"]),
+        BTreeSet::from(["entity", "name"])
+    );
+    check::<DerivedRelationRef>(&r["derived_relation"]);
+    check::<RelationPathStepSpec>(&r["derived_relation"]["properties"]["source_path"]["items"]);
+    check::<SourceRelationRef>(&r["source_relation"]);
+    let source = &r["source_relation"]["properties"];
+    check::<SourceRelationBasis>(&source["basis"]);
+    check::<SourceRelationAmendment>(&source["amendment"]);
+
+    // UnitSpec flattens an internally tagged enum, so serde requests a map.
+    let mut units = BTreeSet::new();
+    for kind in [
+        UnitKindSpec::Currency { minor_units: 2 },
+        UnitKindSpec::Count,
+        UnitKindSpec::Ratio,
+        UnitKindSpec::Duration,
+        UnitKindSpec::Custom { label: "x".into() },
+    ] {
+        let unit = UnitSpec {
+            name: "u".into(),
+            kind,
+        };
+        let value = serde_json::to_value(unit).unwrap();
+        units.extend(keys(&value).into_iter().map(str::to_string));
+    }
+    let published = keys(&root["units"]["items"]["properties"]);
+    assert_eq!(published, units.iter().map(String::as_str).collect());
 }

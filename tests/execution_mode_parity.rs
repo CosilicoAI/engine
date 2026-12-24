@@ -8,7 +8,11 @@
 //! explain returns, value kinds and errors included, or decline and fall back to
 //! explain. Dense (`src/dense.rs`) must hold explain's value on every row and
 //! fail exactly when explain fails for some row, within its documented
-//! representation limits.
+//! representation limits. Dense compiled for a case's requested outputs alone
+//! (#266) must give the whole-root program's exact outcome wherever the whole
+//! root compiles, explain's wherever it compiles itself, and the same outcome
+//! when the program also holds a rule the outputs do not reach that reads
+//! another entity's rule directly.
 //!
 //! The file has two halves.
 //!
@@ -61,7 +65,7 @@ use axiom_rules_engine::dense::{
 use axiom_rules_engine::engine::EvalError;
 use axiom_rules_engine::model::{DType, Period, PeriodKind, Program};
 use axiom_rules_engine::spec::{
-    ComparisonOpSpec, DTypeSpec, DatasetSpec, DerivedSemanticsSpec, DerivedSpec,
+    ComparisonOpSpec, DTypeSpec, DatasetSpec, DerivedSemanticsSpec, DerivedSpec, ExtremeSpec,
     IndexedParameterSpec, InputRecordSpec, IntervalSpec, JudgmentExprSpec, JudgmentOutcomeSpec,
     ParameterVersionSpec, PeriodKindSpec, PeriodSpec, ProgramSpec, RelatedValueRefSpec,
     RelationDerivationSpec, RelationRecordSpec, RelationSpec, RoundingModeSpec, ScalarExprSpec,
@@ -138,6 +142,13 @@ enum NumG {
     /// set and the program declares it.
     Count(bool, Option<PBoolG>),
     Sum(bool, PValG, Option<PBoolG>),
+    /// `max` (first flag) or `min` over [`MEMBERS`], or over [`FILTERED`]
+    /// when the second flag is set and the program declares it. With the last
+    /// flag, guarded by a count of the same members: `if count > 0`.
+    Extreme(bool, bool, PValG, Option<PBoolG>, bool),
+    /// `only` over [`MEMBERS`] or [`FILTERED`] as for [`NumG::Extreme`]; with
+    /// the last flag, guarded by `if count == 1`.
+    Only(bool, PValG, Option<PBoolG>, bool),
     /// `count` over [`LINKED`], or with a value a `sum` of an earlier numeric
     /// household rule (a `count` when there is none).
     Linked(Option<u8>, Option<LinkedPredG>),
@@ -380,6 +391,10 @@ struct Profile {
     /// weight, rows linked to one or two rows of the batch, and one or two
     /// aggregation-free rules ([`ProgramG::plain_rules`]) for them to read.
     linked_relation: bool,
+    /// Weight of each of the `min`/`max` and `only` leaves over the members
+    /// relation (with `relations` on); 0 generates none, so the profiles that
+    /// predate them generate the same cases.
+    related_extremes_weight: u32,
 }
 
 /// Evaluation order in isolation: lazy `if`, short-circuit `and`/`or`, divisor
@@ -400,6 +415,7 @@ const EVAL_ORDER: Profile = Profile {
     aggregation_weight: 1,
     source_membership_weight: 1,
     linked_relation: false,
+    related_extremes_weight: 0,
 };
 
 /// Everything the generator knows.
@@ -421,6 +437,7 @@ const FULL: Profile = Profile {
     aggregation_weight: 1,
     source_membership_weight: 1,
     linked_relation: false,
+    related_extremes_weight: 0,
 };
 
 /// Relation aggregation in depth, the shapes behind the two divergences the
@@ -444,6 +461,7 @@ const RELATIONS: Profile = Profile {
     aggregation_weight: 3,
     source_membership_weight: 1,
     linked_relation: false,
+    related_extremes_weight: 0,
 };
 
 /// The dense-compatible subset: every row requests every household rule,
@@ -468,6 +486,7 @@ const DENSE: Profile = Profile {
     aggregation_weight: 2,
     source_membership_weight: 4,
     linked_relation: false,
+    related_extremes_weight: 0,
 };
 
 /// [`DENSE`] with counts and sums over [`LINKED`], a relation between two
@@ -480,6 +499,27 @@ const LINKED_DENSE: Profile = Profile {
     name: "linked-dense",
     relation_member_weight: 0,
     linked_relation: true,
+    ..DENSE
+};
+
+/// [`RELATIONS`] with `min`/`max` and `only` over the members relation and
+/// over [`FILTERED`], bare (failing a household with no member, or with
+/// other than one for `only`) or guarded by a count of the same members. A
+/// `relation_member` outside [`FILTERED`]'s predicate, which [`RELATIONS`]
+/// covers, is left out: its errors would mask the aggregates' own.
+const RELATED_EXTREMES: Profile = Profile {
+    name: "related-extremes",
+    relation_member_weight: 0,
+    aggregation_weight: 1,
+    related_extremes_weight: 2,
+    ..RELATIONS
+};
+
+/// [`DENSE`] with the [`RELATED_EXTREMES`] leaves: dense reduces them per row
+/// over the relation's offsets and must hold explain's values and errors.
+const DENSE_EXTREMES: Profile = Profile {
+    name: "dense-extremes",
+    related_extremes_weight: 2,
     ..DENSE
 };
 
@@ -723,6 +763,41 @@ fn num_strategy(profile: Profile) -> BoxedStrategy<NumG> {
         };
         leaves.push((profile.aggregation_weight, count));
         leaves.push((profile.aggregation_weight, sum));
+        if profile.related_extremes_weight > 0 {
+            // A bare aggregate fails every household with no member (or, for
+            // `only`, with other than one), which fails the whole request, so
+            // most are guarded and most cases still answer.
+            let guarded = || proptest::bool::weighted(0.9);
+            let filtered = || {
+                if profile.derived_relation {
+                    any::<bool>().boxed()
+                } else {
+                    Just(false).boxed()
+                }
+            };
+            leaves.push((
+                profile.related_extremes_weight,
+                (
+                    any::<bool>(),
+                    filtered(),
+                    pval_strategy(),
+                    predicate(),
+                    guarded(),
+                )
+                    .prop_map(|(max, filtered, value, predicate, guarded)| {
+                        NumG::Extreme(max, filtered, value, predicate, guarded)
+                    })
+                    .boxed(),
+            ));
+            leaves.push((
+                profile.related_extremes_weight,
+                (filtered(), pval_strategy(), predicate(), guarded())
+                    .prop_map(|(filtered, value, predicate, guarded)| {
+                        NumG::Only(filtered, value, predicate, guarded)
+                    })
+                    .boxed(),
+            ));
+        }
     }
     if profile.linked_relation {
         let predicate = || proptest::option::weighted(0.8, linked_pred_strategy());
@@ -1328,6 +1403,24 @@ fn aggregated_relation(filtered: bool, cx: &Cx<'_>) -> &'static str {
     }
 }
 
+/// The person value a `sum`, `min`/`max` or `only` reads: a person input, or
+/// an earlier numeric person rule (the input when there is none).
+fn lower_pval(value: &PValG, cx: &Cx<'_>) -> RelatedValueRefSpec {
+    match value {
+        PValG::Input(index) => RelatedValueRefSpec::Input {
+            name: person_num_input(*index),
+        },
+        PValG::Rule(index) => match Cx::pick(cx.person, RuleTag::Num, *index) {
+            Some(name) => RelatedValueRefSpec::Derived {
+                name: name.to_string(),
+            },
+            None => RelatedValueRefSpec::Input {
+                name: person_num_input(*index),
+            },
+        },
+    }
+}
+
 fn lower_num(expr: &NumG, cx: &Cx<'_>) -> ScalarExprSpec {
     let integer_kinds = cx.profile.integer_kinds;
     match expr {
@@ -1360,23 +1453,70 @@ fn lower_num(expr: &NumG, cx: &Cx<'_>) -> ScalarExprSpec {
             relation: aggregated_relation(*filtered, cx).to_string(),
             current_slot: 1,
             related_slot: 0,
-            value: match value {
-                PValG::Input(index) => RelatedValueRefSpec::Input {
-                    name: person_num_input(*index),
-                },
-                PValG::Rule(index) => match Cx::pick(cx.person, RuleTag::Num, *index) {
-                    Some(name) => RelatedValueRefSpec::Derived {
-                        name: name.to_string(),
-                    },
-                    None => RelatedValueRefSpec::Input {
-                        name: person_num_input(*index),
-                    },
-                },
-            },
+            value: lower_pval(value, cx),
             where_clause: predicate
                 .as_ref()
                 .map(|predicate| Box::new(lower_pbool(predicate, cx))),
         },
+        NumG::Extreme(max, filtered, value, predicate, guarded) => {
+            let relation = aggregated_relation(*filtered, cx).to_string();
+            let where_clause = predicate
+                .as_ref()
+                .map(|predicate| Box::new(lower_pbool(predicate, cx)));
+            let extreme = ScalarExprSpec::ExtremeRelated {
+                extreme: if *max {
+                    ExtremeSpec::Max
+                } else {
+                    ExtremeSpec::Min
+                },
+                relation: relation.clone(),
+                current_slot: 1,
+                related_slot: 0,
+                value: lower_pval(value, cx),
+                where_clause: where_clause.clone(),
+            };
+            if !*guarded {
+                return extreme;
+            }
+            let count = ScalarExprSpec::CountRelated {
+                relation,
+                current_slot: 1,
+                related_slot: 0,
+                where_clause,
+            };
+            if_expr(
+                cmp(count, ComparisonOpSpec::Gt, int_lit(0)),
+                extreme,
+                lit(num_literal(0, integer_kinds)),
+            )
+        }
+        NumG::Only(filtered, value, predicate, guarded) => {
+            let relation = aggregated_relation(*filtered, cx).to_string();
+            let where_clause = predicate
+                .as_ref()
+                .map(|predicate| Box::new(lower_pbool(predicate, cx)));
+            let only = ScalarExprSpec::SingleRelated {
+                relation: relation.clone(),
+                current_slot: 1,
+                related_slot: 0,
+                value: lower_pval(value, cx),
+                where_clause: where_clause.clone(),
+            };
+            if !*guarded {
+                return only;
+            }
+            let count = ScalarExprSpec::CountRelated {
+                relation,
+                current_slot: 1,
+                related_slot: 0,
+                where_clause,
+            };
+            if_expr(
+                cmp(count, ComparisonOpSpec::Eq, int_lit(1)),
+                only,
+                lit(num_literal(0, integer_kinds)),
+            )
+        }
         NumG::Linked(value, predicate) => {
             let where_clause = predicate
                 .as_ref()
@@ -2123,7 +2263,8 @@ fn lower_program_reading(
             arity: 2,
             slot_entities: vec![PERSON.to_string(), HOUSEHOLD.to_string()],
             derivation: Some(RelationDerivationSpec {
-                source_relation: MEMBERS.to_string(),
+                source_relation: Some(MEMBERS.to_string()),
+                source_path: None,
                 current_slot: 1,
                 related_slot: 0,
                 entity: None,
@@ -2164,17 +2305,25 @@ fn lower_program_reading(
 
 fn walk_scalar(expr: &ScalarExprSpec, visit: &mut dyn FnMut(Ref<'_>)) {
     match expr {
+        ScalarExprSpec::OnlyRelated { value, .. } => match value {
+            RelatedValueRefSpec::Input { name } => visit(Ref::Input(name)),
+            RelatedValueRefSpec::Derived { name } => visit(Ref::Derived(name)),
+        },
         ScalarExprSpec::Literal { .. }
         | ScalarExprSpec::PeriodStart
         | ScalarExprSpec::PeriodEnd => {}
+        ScalarExprSpec::InputForYear { input, .. } => visit(Ref::Input(input)),
         ScalarExprSpec::Input { name } | ScalarExprSpec::InputOrElse { name, .. } => {
             visit(Ref::Input(name))
         }
         ScalarExprSpec::Derived { name } => visit(Ref::Derived(name)),
+        ScalarExprSpec::RoleInput { name, .. } => visit(Ref::Input(name)),
+        ScalarExprSpec::RoleDerived { name, .. } => visit(Ref::Derived(name)),
         ScalarExprSpec::ParameterLookup { parameter, index } => {
             visit(Ref::Parameter(parameter));
             walk_scalar(index, visit);
         }
+        ScalarExprSpec::IntervalTable { input, .. } => walk_scalar(input, visit),
         ScalarExprSpec::Add { items }
         | ScalarExprSpec::Max { items }
         | ScalarExprSpec::Min { items } => {
@@ -2188,9 +2337,9 @@ fn walk_scalar(expr: &ScalarExprSpec, visit: &mut dyn FnMut(Ref<'_>)) {
             walk_scalar(left, visit);
             walk_scalar(right, visit);
         }
-        ScalarExprSpec::Ceil { value } | ScalarExprSpec::Floor { value } => {
-            walk_scalar(value, visit)
-        }
+        ScalarExprSpec::Ceil { value }
+        | ScalarExprSpec::Floor { value }
+        | ScalarExprSpec::CalendarYearsToMonths { years: value } => walk_scalar(value, visit),
         ScalarExprSpec::NoMatch { subject, patterns } => {
             walk_scalar(subject, visit);
             for pattern in patterns {
@@ -2217,6 +2366,16 @@ fn walk_scalar(expr: &ScalarExprSpec, visit: &mut dyn FnMut(Ref<'_>)) {
             }
         }
         ScalarExprSpec::SumRelated {
+            value,
+            where_clause,
+            ..
+        }
+        | ScalarExprSpec::ExtremeRelated {
+            value,
+            where_clause,
+            ..
+        }
+        | ScalarExprSpec::SingleRelated {
             value,
             where_clause,
             ..
@@ -2254,8 +2413,15 @@ fn walk_judgment(expr: &JudgmentExprSpec, visit: &mut dyn FnMut(Ref<'_>)) {
             walk_scalar(left, visit);
             walk_scalar(right, visit);
         }
-        JudgmentExprSpec::Derived { name } => visit(Ref::Derived(name)),
+        JudgmentExprSpec::Derived { name } | JudgmentExprSpec::RoleDerived { name, .. } => {
+            visit(Ref::Derived(name))
+        }
         JudgmentExprSpec::RelationMember { .. } => {}
+        // This walk collects scalar inputs, rules, parameters and
+        // aggregations. An atom names only a relation and bound ids.
+        JudgmentExprSpec::RelationAtom { .. } => {}
+        // Comparing bound ids reads no input or rule.
+        JudgmentExprSpec::SameEntity { .. } => {}
         JudgmentExprSpec::And { items }
         | JudgmentExprSpec::Or { items }
         | JudgmentExprSpec::ExactlyOne { items } => {
@@ -2263,7 +2429,9 @@ fn walk_judgment(expr: &JudgmentExprSpec, visit: &mut dyn FnMut(Ref<'_>)) {
                 walk_judgment(item, visit);
             }
         }
-        JudgmentExprSpec::Not { item } => walk_judgment(item, visit),
+        JudgmentExprSpec::Not { item } | JudgmentExprSpec::Exists { body: item, .. } => {
+            walk_judgment(item, visit)
+        }
     }
 }
 
@@ -2725,6 +2893,8 @@ fn lower_dense_batch(
         DenseRelationBatchSpec {
             offsets,
             inputs: person_inputs,
+            related_row_count: Some(case.rows.iter().map(|row| row.members.len()).sum()),
+            ..Default::default()
         },
     )]);
     if profile.linked_relation {
@@ -2741,6 +2911,8 @@ fn lower_dense_batch(
             DenseRelationBatchSpec {
                 offsets,
                 inputs: linked_inputs,
+                related_row_count: Some(targets.iter().map(Vec::len).sum()),
+                ..Default::default()
             },
         );
     }
@@ -2765,7 +2937,7 @@ fn dense_column(slot: &[ScalarValueSpec], values: Vec<ScalarValueSpec>) -> Dense
             values
                 .iter()
                 .map(|value| match value {
-                    ScalarValueSpec::Text { value } => value.clone(),
+                    ScalarValueSpec::Text { value } => value.as_str().into(),
                     _ => unreachable!(),
                 })
                 .collect(),
@@ -3177,6 +3349,15 @@ fn spec_decimal(value: &ScalarValueSpec) -> Option<Decimal> {
 /// reaches (#197); `DenseCompiledProgram::from_program` takes a lowered
 /// program as given, as `Engine::new` does.
 fn compile_dense(program: &ProgramSpec) -> Result<(DenseCompiledProgram, Program), DenseOutcome> {
+    compile_dense_for(program, None)
+}
+
+/// [`compile_dense`] for every household rule, or, given `requested`, for
+/// those outputs and the rules they reach alone (#266).
+fn compile_dense_for(
+    program: &ProgramSpec,
+    requested: Option<&[String]>,
+) -> Result<(DenseCompiledProgram, Program), DenseOutcome> {
     let artifact = CompiledProgramArtifact::compile(program.clone()).map_err(|error| {
         DenseOutcome::Refused {
             key: compile_error_key(&error),
@@ -3188,13 +3369,28 @@ fn compile_dense(program: &ProgramSpec) -> Result<(DenseCompiledProgram, Program
         .program
         .to_program()
         .map_err(|error| unsupported(error.into()))?;
-    let dense =
-        DenseCompiledProgram::from_artifact(&artifact, Some(HOUSEHOLD)).map_err(unsupported)?;
+    let dense = match requested {
+        None => DenseCompiledProgram::from_artifact(&artifact, Some(HOUSEHOLD)),
+        Some(outputs) => {
+            DenseCompiledProgram::from_artifact_for_outputs(&artifact, Some(HOUSEHOLD), outputs)
+        }
+    }
+    .map_err(unsupported)?;
     Ok((dense, model))
 }
 
 fn run_dense(program: &ProgramSpec, batch: DenseBatchSpec, outputs: &[String]) -> DenseOutcome {
-    let (dense, model) = match compile_dense(program) {
+    run_dense_for(program, batch, outputs, None)
+}
+
+/// [`run_dense`] on the program [`compile_dense_for`] compiles.
+fn run_dense_for(
+    program: &ProgramSpec,
+    batch: DenseBatchSpec,
+    outputs: &[String],
+    requested: Option<&[String]>,
+) -> DenseOutcome {
+    let (dense, model) = match compile_dense_for(program, requested) {
         Ok(compiled) => compiled,
         Err(outcome) => return outcome,
     };
@@ -3272,6 +3468,119 @@ fn check_dense_order_independence(
             }
             _ => {}
         }
+    }
+    Ok(())
+}
+
+/// A household rule that reads a person rule directly, with no relation, and
+/// that no generated rule or query reaches: the shape that refused the 26 USC
+/// 32 program in #266. Dense refuses it wherever it compiles it.
+const UNREACHED_CROSSING: &str = "unreached_crossing";
+/// The person rule [`UNREACHED_CROSSING`] reads.
+const UNREACHED_PERSON_RULE: &str = "unreached_person_rule";
+
+/// `program` with [`UNREACHED_CROSSING`] and the person rule it reads.
+fn with_unreached_crossing(program: &ProgramSpec) -> ProgramSpec {
+    let mut program = program.clone();
+    program.derived.push(derived_spec(
+        UNREACHED_PERSON_RULE,
+        PERSON,
+        DTypeSpec::Decimal,
+        DerivedSemanticsSpec::Scalar { expr: dec_lit("1") },
+    ));
+    program.derived.push(derived_spec(
+        UNREACHED_CROSSING,
+        HOUSEHOLD,
+        DTypeSpec::Decimal,
+        DerivedSemanticsSpec::Scalar {
+            expr: derived(UNREACHED_PERSON_RULE),
+        },
+    ));
+    program
+}
+
+/// The dense program compiled for the requested outputs alone (#266),
+/// against the whole root and explain:
+///
+/// * wherever the whole root compiles, or the artifact compiler refuses the
+///   program, it gives exactly the whole root's outcome, messages included;
+/// * wherever it compiles, it holds explain's values and fails with explain's
+///   error variants, whatever the whole root does;
+/// * adding [`UNREACHED_CROSSING`] leaves its outcome unchanged, while the
+///   whole root refuses that program, naming the crossing when nothing else
+///   refuses it.
+fn check_requested_closure(
+    program: &ProgramSpec,
+    batch: &DenseBatchSpec,
+    outputs: &[String],
+    explain: &Outcome,
+    whole_root: &DenseOutcome,
+    stats: &mut Stats,
+) -> Result<(), String> {
+    if outputs.is_empty() {
+        // A request for nothing is refused before compiling anything.
+        return Ok(());
+    }
+    let requested = run_dense_for(program, batch.clone(), outputs, Some(outputs));
+    let ran = !matches!(
+        requested,
+        DenseOutcome::Unsupported(_) | DenseOutcome::Refused { .. }
+    );
+    let whole_ran = !matches!(
+        whole_root,
+        DenseOutcome::Unsupported(_) | DenseOutcome::Refused { .. }
+    );
+    if !matches!(whole_root, DenseOutcome::Unsupported(_)) {
+        let (whole, closure) = (render_dense(whole_root), render_dense(&requested));
+        if whole != closure {
+            return Err(format!(
+                "the requested closure's outcome differs from the whole root's:\n  whole root: {whole}\n  requested closure: {closure}"
+            ));
+        }
+    }
+    compare_dense(explain, &requested, outputs)
+        .map_err(|problem| format!("requested closure against explain: {problem}"))?;
+
+    let crossing = with_unreached_crossing(program);
+    let whole_with_crossing = run_dense_for(&crossing, batch.clone(), outputs, None);
+    let names_crossing =
+        format!("`{UNREACHED_PERSON_RULE}` from `{UNREACHED_CROSSING}` crosses into `{PERSON}`");
+    match (whole_root, &whole_with_crossing) {
+        (DenseOutcome::Refused { .. }, DenseOutcome::Refused { .. })
+        | (DenseOutcome::Unsupported(_), DenseOutcome::Unsupported(_)) => {}
+        (_, DenseOutcome::Unsupported(message)) if message.contains(&names_crossing) => {}
+        (_, other) => {
+            return Err(format!(
+                "the whole root holding {UNREACHED_CROSSING} must refuse it, got: {}",
+                render_dense(other)
+            ));
+        }
+    }
+    let requested_with_crossing = run_dense_for(&crossing, batch.clone(), outputs, Some(outputs));
+    let (closure, with_crossing) = (
+        render_dense(&requested),
+        render_dense(&requested_with_crossing),
+    );
+    if closure != with_crossing {
+        return Err(format!(
+            "{UNREACHED_CROSSING}, which no requested output reaches, changed the requested closure's outcome:\n  without it: {closure}\n  with it: {with_crossing}"
+        ));
+    }
+    if whole_ran {
+        stats.closure_checked_where_whole_root_ran += 1;
+        let compiled = |requested| {
+            compile_dense_for(program, requested)
+                .map(|(dense, _)| dense.output_names().into_iter().collect::<BTreeSet<_>>())
+                .ok()
+        };
+        if let (Some(whole), Some(closure)) = (compiled(None), compiled(Some(outputs)))
+            && closure.len() < whole.len()
+            && closure.is_subset(&whole)
+        {
+            stats.closure_smaller_than_whole_root += 1;
+        }
+    } else if ran {
+        stats.closure_compiled_where_whole_root_declined += 1;
     }
     Ok(())
 }
@@ -3432,6 +3741,38 @@ fn fmt_scalar(expr: &ScalarExprSpec) -> String {
                 None => format!("sum({relation}.{value})"),
             }
         }
+        ScalarExprSpec::ExtremeRelated {
+            relation,
+            value,
+            where_clause,
+            ..
+        }
+        | ScalarExprSpec::SingleRelated {
+            relation,
+            value,
+            where_clause,
+            ..
+        } => {
+            let function = match expr {
+                ScalarExprSpec::ExtremeRelated {
+                    extreme: ExtremeSpec::Min,
+                    ..
+                } => "min",
+                ScalarExprSpec::ExtremeRelated { .. } => "max",
+                _ => "only",
+            };
+            let relation = fmt_relation(relation);
+            let value = match value {
+                RelatedValueRefSpec::Input { name } | RelatedValueRefSpec::Derived { name } => name,
+            };
+            match where_clause {
+                Some(predicate) => format!(
+                    "{function}({relation}.{value} where {})",
+                    fmt_judgment(predicate)
+                ),
+                None => format!("{function}({relation}.{value})"),
+            }
+        }
         ScalarExprSpec::If {
             condition,
             then_expr,
@@ -3478,13 +3819,39 @@ fn fmt_judgment(expr: &JudgmentExprSpec) -> String {
             format!("{} {} {}", fmt_scalar(left), fmt_op(*op), fmt_scalar(right))
         }
         JudgmentExprSpec::Derived { name } => name.clone(),
+        JudgmentExprSpec::RoleDerived { term, name } => {
+            format!("{}.{name}", term.to_model().as_str())
+        }
         JudgmentExprSpec::RelationMember { relation, .. } => {
             format!("member_of({})", fmt_relation(relation))
         }
+        JudgmentExprSpec::RelationAtom { relation, terms } => {
+            let arguments = terms
+                .iter()
+                .map(|term| term.to_model().as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{}({arguments})", fmt_relation(relation))
+        }
+        JudgmentExprSpec::Exists { .. } => {
+            unreachable!("the legacy parity generator builds no exists expressions")
+        }
+        JudgmentExprSpec::SameEntity {
+            left,
+            right,
+            negated,
+        } => {
+            let op = if *negated { "!=" } else { "==" };
+            format!(
+                "{} {op} {}",
+                left.to_model().as_str(),
+                right.to_model().as_str()
+            )
+        }
         JudgmentExprSpec::And { items } => format!("({})", join(items, " and ")),
         JudgmentExprSpec::Or { items } => format!("({})", join(items, " or ")),
+        JudgmentExprSpec::ExactlyOne { items } => format!("exactly_one({})", join(items, ", ")),
         JudgmentExprSpec::Not { item } => format!("not {}", fmt_judgment(item)),
-        other => format!("{other:?}"),
     }
 }
 
@@ -3496,7 +3863,11 @@ fn render_program(program: &ProgramSpec) -> String {
                 text,
                 "\n    relation {} = {} where {}",
                 relation.name,
-                fmt_relation(&derivation.source_relation),
+                derivation
+                    .source_relations()
+                    .map(fmt_relation)
+                    .collect::<Vec<_>>()
+                    .join(" / "),
                 fmt_judgment(&derivation.predicate)
             );
         }
@@ -3683,6 +4054,17 @@ struct Stats {
     decisive_links: u32,
     /// Dense ran on a case with decisive links.
     dense_decisive_links: u32,
+    /// The whole root ran, and the program compiled for the requested outputs
+    /// alone gave its exact outcome, also with [`UNREACHED_CROSSING`] added
+    /// (see [`check_requested_closure`]).
+    closure_checked_where_whole_root_ran: u32,
+    /// Of those, the cases whose requested program compiled fewer rules than
+    /// the whole root.
+    closure_smaller_than_whole_root: u32,
+    /// The dense compiler declined the whole root, but the program compiled
+    /// for the requested outputs alone ran and matched explain, also with
+    /// [`UNREACHED_CROSSING`] added.
+    closure_compiled_where_whole_root_declined: u32,
     /// Explain succeeded, and fixing every membership test in the derived
     /// relation's predicate to hold, or not to, changes its answer: a
     /// `relation_member` was evaluated where explain allows it, and decided an
@@ -3700,7 +4082,7 @@ struct Stats {
 impl Stats {
     fn summary(&self, name: &str) -> String {
         format!(
-            "{name}: {} cases; explain ok {} / err {}; laziness hazards {}; uncovered matches {} / hidden {}; fast path {} / fallback {}; dense ran {} / declined {}; dense relation_member errors {} / decisive memberships {} / membership declines {} / refusals {} / decisive links {}; relation_member errors {} / decisive memberships {} / decisive links {}; kind crossings {}; reference panics {}; divergences {}",
+            "{name}: {} cases; explain ok {} / err {}; laziness hazards {}; uncovered matches {} / hidden {}; fast path {} / fallback {}; dense ran {} / declined {}; dense relation_member errors {} / decisive memberships {} / membership declines {} / refusals {} / decisive links {}; relation_member errors {} / decisive memberships {} / decisive links {}; kind crossings {}; reference panics {}; divergences {}; requested closures checked where the whole root ran {} / smaller than it {} / compiled where it declined {}",
             self.cases,
             self.explain_ok,
             self.explain_err,
@@ -3721,7 +4103,10 @@ impl Stats {
             self.decisive_links,
             self.kind_crossings,
             self.reference_panics,
-            self.divergences
+            self.divergences,
+            self.closure_checked_where_whole_root_ran,
+            self.closure_smaller_than_whole_root,
+            self.closure_compiled_where_whole_root_declined
         )
     }
 }
@@ -4094,13 +4479,22 @@ fn retired_sums_in_scalar(expr: &ScalarExprSpec) -> usize {
             usize::from(matches!(value, RelatedValueRefSpec::Derived { .. }))
         }
         ScalarExprSpec::Literal { .. }
+        | ScalarExprSpec::InputForYear { .. }
         | ScalarExprSpec::Input { .. }
         | ScalarExprSpec::InputOrElse { .. }
         | ScalarExprSpec::Derived { .. }
         | ScalarExprSpec::CountRelated { .. }
+        // Added after #201: no earlier engine listed a blocker for them.
+        | ScalarExprSpec::OnlyRelated { .. }
+        | ScalarExprSpec::ExtremeRelated { .. }
+        | ScalarExprSpec::SingleRelated { .. }
+        | ScalarExprSpec::RoleInput { .. }
+        | ScalarExprSpec::RoleDerived { .. }
         | ScalarExprSpec::PeriodStart
         | ScalarExprSpec::PeriodEnd => 0,
         ScalarExprSpec::ParameterLookup { index, .. } => retired_sums_in_scalar(index),
+        // A table read is no blocker itself; its input can hold one.
+        ScalarExprSpec::IntervalTable { input, .. } => retired_sums_in_scalar(input),
         ScalarExprSpec::Add { items }
         | ScalarExprSpec::Max { items }
         | ScalarExprSpec::Min { items } => items.iter().map(retired_sums_in_scalar).sum(),
@@ -4109,9 +4503,9 @@ fn retired_sums_in_scalar(expr: &ScalarExprSpec) -> usize {
         | ScalarExprSpec::Div { left, right } => {
             retired_sums_in_scalar(left) + retired_sums_in_scalar(right)
         }
-        ScalarExprSpec::Ceil { value } | ScalarExprSpec::Floor { value } => {
-            retired_sums_in_scalar(value)
-        }
+        ScalarExprSpec::Ceil { value }
+        | ScalarExprSpec::Floor { value }
+        | ScalarExprSpec::CalendarYearsToMonths { years: value } => retired_sums_in_scalar(value),
         ScalarExprSpec::DateAddDays { date, days: other }
         | ScalarExprSpec::DateAddMonths {
             date,
@@ -4146,13 +4540,20 @@ fn retired_sums_in_judgment(expr: &JudgmentExprSpec) -> usize {
         JudgmentExprSpec::Comparison { left, right, .. } => {
             retired_sums_in_scalar(left) + retired_sums_in_scalar(right)
         }
-        JudgmentExprSpec::Derived { .. } | JudgmentExprSpec::RelationMember { .. } => 0,
+        JudgmentExprSpec::Derived { .. }
+        | JudgmentExprSpec::RoleDerived { .. }
+        | JudgmentExprSpec::RelationMember { .. } => 0,
+        // These judgments contain only relation names and bound ids, so
+        // neither can contain a retired scalar sum.
+        JudgmentExprSpec::RelationAtom { .. } | JudgmentExprSpec::SameEntity { .. } => 0,
         JudgmentExprSpec::And { items }
         | JudgmentExprSpec::Or { items }
         | JudgmentExprSpec::ExactlyOne { items } => {
             items.iter().map(retired_sums_in_judgment).sum()
         }
-        JudgmentExprSpec::Not { item } => retired_sums_in_judgment(item),
+        JudgmentExprSpec::Not { item } | JudgmentExprSpec::Exists { body: item, .. } => {
+            retired_sums_in_judgment(item)
+        }
     }
 }
 
@@ -4209,8 +4610,9 @@ fn bump(counter: &Cell<u32>) {
 ///    fast mode never falls back with a construct-decline reason.
 /// 2. **Round trip.** A fresh artifact loads with no stale diagnostic and
 ///    re-serializes to the same bytes.
-/// 3. **Retired stamps load unchanged.** The same artifact stamped with what an
-///    engine before #201 wrote loads, keeps those bytes, and reports exactly
+/// 3. **Retired stamps load unchanged.** The same artifact as format 2,
+///    stamped with what an engine before #201 wrote, loads through the
+///    format-2 compatibility loader, keeps those bytes, and reports exactly
 ///    one `stale_fast_path_metadata` diagnostic when the stamp differs.
 /// 4. **Nothing else loads.** Flipping `compatible`, dropping a blocker or
 ///    adding one is rejected as a metadata mismatch.
@@ -4248,16 +4650,25 @@ fn check_fast_path_metadata(
         ));
     }
 
+    // A pre-#201 stamp is on a format-2 artifact, which the format-2
+    // compatibility loader reads.
+    let mut format_2 = artifact.clone();
+    format_2.artifact_format_version = 2;
+    format_2.engine_build = None;
+    format_2.source_closure = None;
+    format_2.interface = None;
     let legacy = pre_lazy_fast_path(&artifact.program);
     let retired = !legacy.blockers.is_empty();
-    let mut stamped = artifact.clone();
+    let mut stamped = format_2.clone();
     stamped.metadata.fast_path = legacy.clone();
     let stamped_source = serde_json::to_string(&stamped).expect("artifact serialises");
-    let loaded = CompiledProgramArtifact::from_json_str(&stamped_source).map_err(|error| {
-        fail(format!(
-            "the pre-#201 stamp {legacy:?} failed to load: {error}"
-        ))
-    })?;
+    let loaded = CompiledProgramArtifact::from_legacy_format_2_json_str(&stamped_source).map_err(
+        |error| {
+            fail(format!(
+                "the pre-#201 stamp {legacy:?} failed to load: {error}"
+            ))
+        },
+    )?;
     if serde_json::to_string(&loaded).expect("serialises") != stamped_source {
         return Err(fail("loading changed a pre-#201 stamp".to_string()));
     }
@@ -4278,10 +4689,10 @@ fn check_fast_path_metadata(
         let mut extra = legacy.clone();
         extra.blockers.push(legacy.blockers[0].clone());
         for (name, corrupt) in [("flipped", flipped), ("dropped", dropped), ("extra", extra)] {
-            let mut corrupted = artifact.clone();
+            let mut corrupted = format_2.clone();
             corrupted.metadata.fast_path = corrupt;
             let json = serde_json::to_string(&corrupted).expect("artifact serialises");
-            match CompiledProgramArtifact::from_json_str(&json) {
+            match CompiledProgramArtifact::from_legacy_format_2_json_str(&json) {
                 Err(error) if error.to_string().contains("metadata does not match") => {}
                 other => {
                     return Err(fail(format!(
@@ -4402,6 +4813,9 @@ fn check_dense(case: &CaseG, profile: Profile, stats: &mut Stats) -> Result<(), 
     }
     compare_dense(&explain, &dense, &outputs)
         .and_then(|()| check_dense_order_independence(&lowered.program, &batch, &outputs))
+        .and_then(|()| {
+            check_requested_closure(&lowered.program, &batch, &outputs, &explain, &dense, stats)
+        })
         .map_err(|problem| {
             render_case(
                 profile,
@@ -4458,6 +4872,13 @@ fn random_programs_dense_matches_explain() {
                 0.0,
                 "refuse a relation-routed cycle as explain does",
             ),
+            // Issue #266: a rule the requested outputs do not reach must not
+            // refuse the program compiled for them.
+            (
+                stats.closure_compiled_where_whole_root_declined,
+                0.01,
+                "compile for the requested outputs alone where the whole root declined",
+            ),
         ] {
             assert!(
                 count > 0 && f64::from(count) >= share * cases,
@@ -4465,7 +4886,25 @@ fn random_programs_dense_matches_explain() {
                 stats.summary("dense")
             );
         }
+        assert_closure_exercised("dense", &stats);
     }
+}
+
+/// Every case the whole root ran was also run compiled for its requested
+/// outputs alone, and again with [`UNREACHED_CROSSING`] added, and in a
+/// useful share of them the requested program left rules out.
+fn assert_closure_exercised(name: &str, stats: &Stats) {
+    assert_eq!(
+        stats.closure_checked_where_whole_root_ran,
+        stats.dense_ran,
+        "{name}: the requested closure was not checked on every case dense ran: {}",
+        stats.summary(name)
+    );
+    assert!(
+        f64::from(stats.closure_smaller_than_whole_root) >= 0.25 * f64::from(stats.dense_ran),
+        "{name}: too few requested programs left rules out: {}",
+        stats.summary(name)
+    );
 }
 
 /// Dense must match explain on counts and sums over [`LINKED`], whose `where`
@@ -4492,6 +4931,85 @@ fn random_programs_dense_matches_explain_over_linked_households() {
             "linked-dense: too few cases run where household rules read for a linked household decide an output: {}",
             stats.summary("linked-dense")
         );
+        assert_closure_exercised("linked-dense", &stats);
+    }
+}
+
+/// Whether a case's lowered program contains `min`/`max` or `only` over
+/// related entities. This counts presence in the program, not evaluation: an
+/// aggregate in a branch no row takes still counts. The roster properties in
+/// `tests/related_extremes.rs` check evaluation of every new aggregate
+/// directly.
+fn uses_related_extremes(case: &CaseG, profile: Profile) -> bool {
+    let program = serde_json::to_string(&lower(case, profile).program).expect("serializes");
+    program.contains(r#""kind":"extreme_related""#)
+        || program.contains(r#""kind":"single_related""#)
+}
+
+/// Fails unless at least a quarter of a full run's programs contain the new
+/// aggregates, so the property cannot pass on programs that never use them.
+fn assert_related_extremes_present(name: &str, stats: &Stats, present: u32) {
+    eprintln!(
+        "{name}: {present} of {} programs contain min/max/only",
+        stats.cases
+    );
+    if report_only() || stats.cases < 200 {
+        return;
+    }
+    assert!(
+        present >= stats.cases.div_ceil(4),
+        "{name}: only {present} of {} programs contain min/max/only",
+        stats.cases
+    );
+}
+
+/// Fast must return exactly what explain returns on programs with `min`,
+/// `max` and `only` over the members relation and over a derived relation
+/// filtering it, bare or guarded by a count, with `where` clauses.
+#[test]
+fn random_programs_fast_matches_explain_on_related_extremes() {
+    let present = Cell::new(0);
+    let stats = run_property(
+        "random_programs_fast_matches_explain_on_related_extremes",
+        8,
+        RELATED_EXTREMES,
+        |case, stats| {
+            if uses_related_extremes(case, RELATED_EXTREMES) {
+                present.set(present.get() + 1);
+            }
+            check_explain_vs_fast(case, RELATED_EXTREMES, stats)
+        },
+    );
+    assert_exercised("related-extremes", &stats, 0.05);
+    assert_related_extremes_present("related-extremes", &stats, present.get());
+}
+
+/// Dense must hold explain's value for every row and output, and fail exactly
+/// when explain fails (same error variant), on programs with `min`, `max` and
+/// `only` over the members relation and over a derived relation filtering it.
+#[test]
+fn random_programs_dense_matches_explain_on_related_extremes() {
+    let present = Cell::new(0);
+    let stats = run_property(
+        "random_programs_dense_matches_explain_on_related_extremes",
+        9,
+        DENSE_EXTREMES,
+        |case, stats| {
+            if uses_related_extremes(case, DENSE_EXTREMES) {
+                present.set(present.get() + 1);
+            }
+            check_dense(case, DENSE_EXTREMES, stats)
+        },
+    );
+    assert_exercised("dense-extremes", &stats, 0.05);
+    assert_related_extremes_present("dense-extremes", &stats, present.get());
+    if !report_only() && stats.cases >= 200 {
+        assert!(
+            stats.dense_declined <= stats.cases * 2 / 10,
+            "the dense compiler declined too many generated programs: {}",
+            stats.summary("dense-extremes")
+        );
+        assert_closure_exercised("dense-extremes", &stats);
     }
 }
 
@@ -4570,6 +5088,7 @@ fn random_pins_match_explain_and_never_read_original_inputs() {
                         dataset: dataset.clone(),
                         queries: lowered.queries.clone(),
                         pins: pins.clone(),
+                        interval_table_overrides: vec![],
                     },
                 )
             };
@@ -4819,7 +5338,10 @@ fn check_deferral_independence(
             checks.push(checked);
         }
     }
-    if profile.name == DENSE.name || profile.name == LINKED_DENSE.name {
+    if profile.name == DENSE.name
+        || profile.name == LINKED_DENSE.name
+        || profile.name == DENSE_EXTREMES.name
+    {
         let mut outputs = Vec::new();
         for output in lowered
             .queries
@@ -4871,6 +5393,9 @@ fn random_programs_are_independent_of_the_deferral_threshold() {
         // Aggregations over related households, whose folds evaluate rules
         // for an entity other than the row's.
         ("deferral: linked dense", 14, LINKED_DENSE),
+        // `min`/`max`/`only` folds, which resume where a member deferred.
+        ("deferral: related extremes", 16, RELATED_EXTREMES),
+        ("deferral: dense related extremes", 17, DENSE_EXTREMES),
         ("deferral: evaluation order", 15, EVAL_ORDER),
     ] {
         let stats = run_property_cases(name, property, profile, cases, |case, stats| {

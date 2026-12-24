@@ -4,7 +4,6 @@ use axiom_rules_engine::api::{
 use axiom_rules_engine::compile::{
     CompileError, CompileOptions, CompiledProgramArtifact, compile_program_file_to_json,
 };
-use axiom_rules_engine::relation_typing::RelationTypingCode;
 use axiom_rules_engine::rulespec::{
     CanonicalRuleSpecRoots, RuleSpecDiagnosticCode, RuleSpecError, RuleSpecLoweringOptions,
     ValidationStatus, load_rulespec_file, load_rulespec_file_with_options, lower_rulespec_str,
@@ -409,6 +408,42 @@ rules:
         matches!(ils.kind, UnitKindSpec::Currency { minor_units: 2 }),
         "ILS must carry the ISO 4217 exponent (100 agorot = 1 shekel): {:?}",
         ils.kind
+    );
+}
+
+#[test]
+fn rulespec_lowers_new_taiwan_dollar_money_parameter() {
+    // New Taiwan Dollar (TWD, ISO 4217, 2 minor units) must be a seeded
+    // currency so rulespec-tw modules can declare `unit: TWD` without a repo
+    // inline unit declaration, exactly like ILS/DKK/AMD/ETB.
+    let rulespec = r#"
+format: rulespec/v1
+module:
+  title: New Taiwan dollar currency unit check
+rules:
+  - name: minimum_qualifying_investment_spend
+    kind: parameter
+    dtype: Money
+    unit: TWD
+    source: "Statute for Industrial Innovation Art. 10-1: 新臺幣一百萬元以上"
+    versions:
+      - effective_from: 2025-01-01
+        formula: "1000000"
+"#;
+
+    let artifact =
+        CompiledProgramArtifact::from_rulespec_str(rulespec).expect("TWD RuleSpec compiles");
+    assert_eq!(artifact.program.parameters.len(), 1);
+    let twd = artifact
+        .program
+        .units
+        .iter()
+        .find(|u| u.name == "TWD")
+        .expect("TWD should be a seeded currency unit");
+    assert!(
+        matches!(twd.kind, UnitKindSpec::Currency { minor_units: 2 }),
+        "TWD must carry the ISO 4217 exponent 2: {:?}",
+        twd.kind
     );
 }
 
@@ -1683,13 +1718,12 @@ rules:
     let _ = fs::remove_dir_all(root);
 }
 
-/// A short name the root aggregates without declaring it is the root's own
-/// formula-synthesized relation, separate from an imported declaration of the
-/// same name, and it declares no entity kinds. Relation typing is mandatory,
-/// so compiling refuses the untyped relation, and the error points at the
-/// same-named declaration the author probably meant.
+/// A short name the root aggregates without declaring it reads the one
+/// same-named declaration its imports supply (#226). Lowering rewrites the
+/// read to the declaration's legal id and keeps no separate, untyped relation
+/// of the short name, so tuples supplied under that id reach the rule.
 #[test]
-fn rulespec_refuses_an_unscoped_relation_whose_import_uses_the_same_short_name() {
+fn rulespec_binds_an_undeclared_short_name_to_its_imported_declaration() {
     let root = unique_test_root();
     let imported_file = root.join("rulespec-us/us/statutes/26/63/c.yaml");
     let program_file = root.join("rulespec-us/us/policies/test/unscoped-relation.yaml");
@@ -1731,51 +1765,32 @@ rules:
 
     let program = load_rulespec_file(&program_file, &canonical_roots_for(&program_file))
         .expect("RuleSpec lowers");
-    let declared = program
-        .relations
-        .iter()
-        .find(|relation| relation.name == "us:statutes/26/63/c#relation.member_of_tax_unit")
-        .expect("the imported declaration keeps its scoped name");
-    assert_eq!(declared.slot_entities, vec!["Person", "TaxUnit"]);
-    let unscoped = program
-        .relations
-        .iter()
-        .find(|relation| relation.name == "member_of_tax_unit")
-        .expect("the root's own short-name relation stays unscoped");
-    assert!(
-        unscoped.slot_entities.is_empty(),
-        "the unscoped relation does not take the declaration's kinds: {:?}",
-        unscoped.slot_entities
-    );
-
-    let error =
-        compile_rulespec_file(&program_file).expect_err("the root aggregates an untyped relation");
-    let CompileError::RelationTyping { report, .. } = &error else {
-        panic!("expected a relation typing error, got {error}");
-    };
     assert_eq!(
-        report
-            .violations
+        program
+            .relations
             .iter()
-            .map(|violation| (
-                violation.code,
-                violation.relation.as_str(),
-                violation.citing.as_str()
-            ))
+            .map(|relation| (relation.name.as_str(), relation.slot_entities.clone()))
             .collect::<Vec<_>>(),
         [(
-            RelationTypingCode::UntypedRelation,
-            "member_of_tax_unit",
-            "us:policies/test/unscoped-relation#local_member_count",
+            "us:statutes/26/63/c#relation.member_of_tax_unit",
+            vec!["Person".to_string(), "TaxUnit".to_string()]
         )],
-        "{report}"
+        "no separate short-name relation survives lowering"
     );
-    assert!(
-        report.violations[0]
-            .message
-            .contains("`us:statutes/26/63/c#relation.member_of_tax_unit`"),
-        "{report}"
-    );
+    let count = program
+        .derived
+        .iter()
+        .find(|derived| derived.name == "local_member_count")
+        .expect("the root's rule lowers");
+    let DerivedSemanticsSpec::Scalar {
+        expr: ScalarExprSpec::CountRelated { relation, .. },
+    } = &count.semantics
+    else {
+        panic!("expected a relation count, got {:?}", count.semantics);
+    };
+    assert_eq!(relation, "us:statutes/26/63/c#relation.member_of_tax_unit");
+
+    compile_rulespec_file(&program_file).expect("the bound relation is typed");
 
     let _ = fs::remove_dir_all(root);
 }
@@ -2483,18 +2498,21 @@ fn relation_orientation_mismatch_is_refused_at_compile_load_and_migration() {
         assert!(message.contains("eitc_qualifying_child"), "{message}");
     }
 
-    // Load: an artifact carrying those slots is refused in either mode, with
-    // a pointer to the migration.
-    let mut legacy = serde_json::to_value(
-        CompiledProgramArtifact::from_rulespec_str(ORIENTATION_MISMATCH_RULESPEC)
-            .expect("the declared order compiles"),
-    )
-    .expect("artifact serializes");
+    // Load: an artifact carrying those slots (format 2, as earlier engines
+    // wrote it) is refused in either mode, with a pointer to the migration.
+    let mut legacy = CompiledProgramArtifact::from_rulespec_str(ORIENTATION_MISMATCH_RULESPEC)
+        .expect("the declared order compiles");
+    legacy.artifact_format_version = 2;
+    legacy.engine_build = None;
+    legacy.source_closure = None;
+    legacy.interface = None;
+    let mut legacy = serde_json::to_value(legacy).expect("artifact serializes");
     force_legacy_count_slots(&mut legacy);
     let legacy = serde_json::to_string(&legacy).expect("artifact JSON serializes");
     for options in [CompileOptions::default(), strict] {
-        let error = CompiledProgramArtifact::from_json_str_with_options(&legacy, options)
-            .expect_err("an artifact whose slots contradict its declaration must not load");
+        let error =
+            CompiledProgramArtifact::from_legacy_format_2_json_str_with_options(&legacy, options)
+                .expect_err("an artifact whose slots contradict its declaration must not load");
         let CompileError::LegacyArtifactRelationTyping { report, .. } = &error else {
             panic!("expected a legacy artifact typing error, got {error}");
         };
@@ -2542,7 +2560,7 @@ fn relation_orientation_mismatch_is_refused_at_compile_load_and_migration() {
         migration.changes[0].slot_entities,
         vec!["Person", "TaxUnit"]
     );
-    CompiledProgramArtifact::from_json_str(
+    CompiledProgramArtifact::from_legacy_format_2_json_str(
         &serde_json::to_string(&migration.artifact).expect("migrated artifact serializes"),
     )
     .expect("the migrated artifact loads");
@@ -4879,7 +4897,7 @@ rules:
                 .unwrap();
             assert_eq!(
                 relation.derivation.as_ref().unwrap().source_relation,
-                format!("{prefix}{source}")
+                Some(format!("{prefix}{source}"))
             );
         }
     }

@@ -451,6 +451,7 @@ fn dense_family_allowance_matches_explain_mode() {
                             "earned_income".to_string(),
                             DenseColumn::Decimal(earned_income),
                         )]),
+                        ..Default::default()
                     },
                 )]),
             },
@@ -688,6 +689,7 @@ fn dense_sum_related_over_derived_matches_explain_mode() {
                                 DenseColumn::Bool(is_eligible_column),
                             ),
                         ]),
+                        ..Default::default()
                     },
                 )]),
             },
@@ -721,6 +723,65 @@ fn dense_sum_related_over_derived_matches_explain_mode() {
     for (award, expected) in awards.iter().zip(expected) {
         assert_eq!(award.normalize(), decimal(expected).normalize());
     }
+}
+
+#[test]
+fn rulespec_bounds_declarations_before_rewriting_member_aliases() {
+    use axiom_rules_engine::rulespec::RulesDocument;
+
+    let document = || serde_yaml::from_str::<RulesDocument>(FILTERED_ENTITY_RULESPEC).unwrap();
+    for bytes in [1024, 1025] {
+        for kind in ["relation", "rule", "input"] {
+            let mut doc = document();
+            let name = "x".repeat(bytes);
+            match kind {
+                "relation" => doc.rules[2].name = name,
+                "rule" => doc.rules[3].name = name,
+                _ => {
+                    doc.inputs =
+                        serde_yaml::to_value([std::collections::BTreeMap::from([("name", name)])])
+                            .unwrap()
+                }
+            }
+            let result = doc.to_program_spec();
+            if bytes == 1024 {
+                result.unwrap();
+            } else {
+                let message = result.unwrap_err().to_string();
+                assert!(
+                    message.contains(kind) && message.contains("1024"),
+                    "{message}"
+                );
+                assert!(!message.contains(&"x".repeat(65)));
+            }
+        }
+    }
+
+    for bytes in [1000, 1024] {
+        let mut doc = document();
+        doc.rules[2].origin_target = Some("us/statutes/example".into());
+        doc.rules[2].name = "x".repeat(bytes);
+        let error = doc.to_program_spec().unwrap_err().to_string();
+        assert!(
+            error.contains("relation id `us/statutes/example#relation."),
+            "{error}"
+        );
+    }
+
+    // Four ten-arm matches copy the resolved name 10,000 times.
+    let mut doc = document();
+    doc.rules[2].name = "x".repeat(641);
+    let arms = (1..=10).map(|i| format!(" {i} => {i}")).collect::<String>();
+    let mut formula = "len(members)".to_string();
+    for _ in 0..4 {
+        formula = format!("(match {formula}:{arms} _ => 0)");
+    }
+    doc.rules[3].versions[0].formula = Some(formula);
+    let error = doc.to_program_spec().unwrap_err().to_string();
+    assert!(
+        error.contains("6,410,000 payload bytes; the limit is 6,400,000"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -838,6 +899,7 @@ fn dense_filtered_entity_scope_matches_explain_mode() {
                                 ]),
                             ),
                         ]),
+                        ..Default::default()
                     },
                 )]),
             },
@@ -960,6 +1022,7 @@ fn dense_filtered_entity_membership_can_depend_on_current_entity_predicates() {
                             "has_ssn".to_string(),
                             DenseColumn::Bool(vec![true, true]),
                         )]),
+                        ..Default::default()
                     },
                 )]),
             },
@@ -1087,6 +1150,7 @@ fn dense_filtered_entities_can_compose_source_relations() {
                             ),
                             ("age".to_string(), DenseColumn::Integer(vec![30, 12, 40])),
                         ]),
+                        ..Default::default()
                     },
                 )]),
             },
@@ -1375,6 +1439,7 @@ fn dense_scottish_ctr_max_matches_explain_mode() {
                             "is_not_student".to_string(),
                             DenseColumn::Bool(is_not_student),
                         )]),
+                        ..Default::default()
                     },
                 )]),
             },
@@ -1525,6 +1590,7 @@ fn dense_child_benefit_rates_matches_explain_mode() {
                             "is_enhanced_eligible".to_string(),
                             DenseColumn::Bool(is_enhanced),
                         )]),
+                        ..Default::default()
                     },
                 )]),
             },
@@ -2049,6 +2115,8 @@ fn dense_ct_marginal_relief_matches_explain_mode() {
                     DenseRelationBatchSpec {
                         offsets,
                         inputs: HashMap::new(),
+                        related_row_count: Some(cursor),
+                        ..Default::default()
                     },
                 )]),
             },
@@ -2247,6 +2315,7 @@ fn dense_state_pension_transitional_matches_explain_mode() {
                                 DenseColumn::Bool(is_post_commencement_qy),
                             ),
                         ]),
+                        ..Default::default()
                     },
                 )]),
             },
@@ -2728,6 +2797,7 @@ fn uc_dense_batch(cases: &[UcCase]) -> DenseBatchSpec {
                         ("has_lcwra".to_string(), DenseColumn::Bool(adult_has_lcwra)),
                         ("is_carer".to_string(), DenseColumn::Bool(adult_is_carer)),
                     ]),
+                    ..Default::default()
                 },
             ),
             (
@@ -2760,6 +2830,7 @@ fn uc_dense_batch(cases: &[UcCase]) -> DenseBatchSpec {
                             DenseColumn::Bool(child_dis_higher),
                         ),
                     ]),
+                    ..Default::default()
                 },
             ),
         ]),
@@ -3137,6 +3208,7 @@ fn dense_notional_capital_matches_explain_mode() {
                                 DenseColumn::Bool(disposal_counts_for_ctr),
                             ),
                         ]),
+                        ..Default::default()
                     },
                 )]),
             },
@@ -3242,9 +3314,9 @@ fn child_benefit_dense_batch(cases: &[ChildBenefitCase]) -> DenseBatchSpec {
         cursor += case.cb_recipients.len();
         offsets.push(cursor);
         cb_claim_count.push(case.cb_claim_count);
-        cb_recipient_id.push(case.cb_recipient_id.clone());
-        sole_claimant_id.push(case.sole_claimant_id.clone());
-        usual_resident_id.push(case.usual_resident_id.clone());
+        cb_recipient_id.push(case.cb_recipient_id.as_str().into());
+        sole_claimant_id.push(case.sole_claimant_id.as_str().into());
+        usual_resident_id.push(case.usual_resident_id.as_str().into());
     }
 
     DenseBatchSpec {
@@ -3276,6 +3348,8 @@ fn child_benefit_dense_batch(cases: &[ChildBenefitCase]) -> DenseBatchSpec {
             DenseRelationBatchSpec {
                 offsets,
                 inputs: HashMap::new(),
+                related_row_count: Some(cursor),
+                ..Default::default()
             },
         )]),
     }

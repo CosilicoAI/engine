@@ -1,8 +1,8 @@
 {
   "schema": "axiom/unit-aggregation-plan-stage3/1",
   "plan": "nz:incomeexplorer:family-aggregation-2026-27",
-  "plan_digest": "sha256:dc9335cb0167cc2e2da12c95f8f53a666412ec05e7d056e9d8a07efaf712209a",
-  "trace_root": "sha256:e22c76b1941a8ead8e4e27b4f7f66b22068595b51bf07cbe62c6dae3af2e8ecd",
+  "plan_digest": "sha256:a4cb03e68b6b1c6a8e2917b19be5a64f30d19fea38aa3cea971511080e21d5c6",
+  "trace_root": "sha256:5b824de52e99554c2be58aac18c3f253b315e1e5395b0d6e5c34c6b457c9c04a",
   "families": {
     "status": "determined",
     "value": [

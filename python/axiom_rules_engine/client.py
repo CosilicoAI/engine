@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
+from typing import Iterable, Literal
 
 from .models import (
     CompiledExecutionRequest,
@@ -11,12 +13,26 @@ from .models import (
     ExecutionQuery,
     ExecutionRequest,
     ExecutionResponse,
+    IntervalTableOverride,
     Program,
     RelationBinding,
 )
 
 
 DEFAULT_TIMEOUT_SECONDS = 600.0
+
+
+def engine_path(binary_path: str | Path) -> Path:
+    """Return ``binary_path`` as a ``Path`` that runs the same file.
+
+    ``Path("./engine")`` is ``Path("engine")``, which ``subprocess`` looks up on
+    ``PATH``. A string like that becomes absolute, so it still names the file in
+    the working directory.
+    """
+    path = Path(binary_path)
+    if len(path.parts) == 1 and os.fspath(binary_path).startswith(("./", f".{os.sep}")):
+        return path.absolute()
+    return path
 
 
 class AxiomRulesEngine:
@@ -28,12 +44,15 @@ class AxiomRulesEngine:
     ) -> None:
         """Wrap the Rust engine binary.
 
+        A bare ``binary_path`` such as ``"engine"`` is looked up on ``PATH``.
+        ``"./engine"`` is the file in the current working directory.
+
         ``timeout`` bounds every engine subprocess in seconds so a
         pathological program cannot hang the caller; ``None`` disables the
         bound. On expiry the engine process is killed and
         ``subprocess.TimeoutExpired`` is raised.
         """
-        self.binary_path = Path(binary_path)
+        self.binary_path = engine_path(binary_path)
         self.timeout = timeout
 
     def execute(self, request: ExecutionRequest) -> ExecutionResponse:
@@ -51,15 +70,33 @@ class AxiomRulesEngine:
         return ExecutionResponse.model_validate_json(process.stdout)
 
     def execute_compiled(
-        self, *, artifact_path: str | Path, request: CompiledExecutionRequest
+        self,
+        *,
+        artifact_path: str | Path,
+        request: CompiledExecutionRequest,
+        accept_artifact_format: Literal[2] | None = None,
     ) -> ExecutionResponse:
+        """Run a compiled artifact.
+
+        The artifact must be format 3. ``accept_artifact_format=2`` also
+        runs a format-2 artifact, unchanged, through the engine's format-2
+        compatibility loader; the engine notes that on stderr.
+        """
+        argv = [
+            str(self.binary_path),
+            "run-compiled",
+            "--artifact",
+            str(Path(artifact_path)),
+        ]
+        if accept_artifact_format is not None:
+            if accept_artifact_format != 2:
+                raise ValueError(
+                    "accept_artifact_format accepts only 2, the format the engine "
+                    "reads through its compatibility loader"
+                )
+            argv.extend(["--accept-artifact-format", "2"])
         process = subprocess.run(
-            [
-                str(self.binary_path),
-                "run-compiled",
-                "--artifact",
-                str(Path(artifact_path)),
-            ],
+            argv,
             input=request.model_dump_json(exclude_none=True),
             text=True,
             capture_output=True,
@@ -158,6 +195,8 @@ class AxiomRulesEngine:
         dataset: Dataset,
         queries: list[ExecutionQuery],
         relation_binding: RelationBinding = "strict",
+        accept_artifact_format: Literal[2] | None = None,
+        interval_table_overrides: Iterable[IntervalTableOverride] = (),
     ) -> ExecutionResponse:
         return self.execute_compiled(
             artifact_path=artifact_path,
@@ -166,5 +205,7 @@ class AxiomRulesEngine:
                 dataset=dataset,
                 queries=queries,
                 relation_binding=relation_binding,
+                interval_table_overrides=list(interval_table_overrides),
             ),
+            accept_artifact_format=accept_artifact_format,
         )

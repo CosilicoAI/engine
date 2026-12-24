@@ -85,11 +85,12 @@ dependencies = [
 
 [[package]]
 name = "axiom-rules-engine"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "jsonschema",
  "num-bigint",
+ "num-integer",
  "proptest",
  "rust_decimal",
  "rust_decimal_macros",

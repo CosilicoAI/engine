@@ -1,11 +1,14 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::compile::CompiledProgramArtifact;
-use crate::engine::{Engine, EvalError};
+use crate::engine::{CacheKey, Engine, EvalError};
+use crate::interval_table::{
+    IntervalRowSpec, IntervalTableOp, IntervalTableOverride, apply_overrides,
+};
 use crate::model::{DerivedSemantics, JudgmentOutcome};
 use crate::spec::{
     ComparisonOpSpec, DTypeSpec, DatasetBindingOptions, DatasetSpec, DerivedSemanticsSpec,
@@ -25,6 +28,15 @@ pub struct ExecutionRequest {
     pub queries: Vec<ExecutionQuery>,
 }
 
+impl ExecutionRequest {
+    /// Read a request from JSON. Its inline program may nest as deep as a
+    /// compiled artifact's, up to [`crate::compile::MAX_JSON_DEPTH`] levels
+    /// of JSON, where `serde_json::from_str` stops at 128.
+    pub fn from_json_str(source: &str) -> Result<Self, serde_json::Error> {
+        crate::json::from_str(source)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CompiledExecutionRequest {
@@ -42,9 +54,14 @@ pub struct CompiledExecutionRequest {
     /// caller never has to edit an artifact. Naming a rule the program does
     /// not contain is an error, not a no-op: a pin that silently fails to
     /// bind would hand the caller baseline results labelled as a
-    /// counterfactual.
+    /// counterfactual. A rule named more than once takes its last pin.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pins: Vec<RulePin>,
+    /// Changes to the program's interval tables for this request, applied in
+    /// order before the pins and checked as a module's tables are. Naming a
+    /// table, version, row or column the program does not have is an error.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interval_table_overrides: Vec<IntervalTableOverride>,
 }
 
 /// One rule pin: `rule` is the derived rule's name, `value` the literal it
@@ -80,6 +97,14 @@ pub enum ExecutionMode {
 pub struct ExecutionQuery {
     pub entity_id: String,
     pub period: PeriodSpec,
+    /// Rules and parameters to answer at `entity_id`. A member output is a
+    /// rule whose entity differs from the one kind the input records give
+    /// `entity_id` (a `Person` rule asked at a `Household` id with household
+    /// records). It is evaluated at every id the dataset gives the rule's
+    /// kind, in explain mode, and its values are in `instance_trace`, not in
+    /// `outputs`. A member missing an input is left out, and any other error
+    /// fails the request. When no member answers, the output keeps its
+    /// ordinary meaning and is evaluated at `entity_id`.
     pub outputs: Vec<String>,
     /// Decision/assessment time: the date the determination is made, as
     /// opposed to `period`, which is valid time — the benefit period the law
@@ -125,6 +150,13 @@ pub struct QueryResult {
     pub outputs: BTreeMap<String, OutputValue>,
     #[serde(default)]
     pub trace: BTreeMap<String, DerivedTraceNode>,
+    /// Rule values at entity instances other than the query's own: public
+    /// rule key -> entity id -> node. It holds the member instances `trace`
+    /// reached (each also in `trace`, under its `@entity:` key) and the
+    /// instances a member output was evaluated at (see the query's
+    /// `outputs`). Explain mode only; omitted when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub instance_trace: BTreeMap<String, BTreeMap<String, DerivedTraceNode>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -146,6 +178,16 @@ pub enum OutputValue {
         unit: Option<String>,
         outcome: JudgmentOutcomeSpec,
     },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TraceSelectedYearRead {
+    pub input: String,
+    pub entity_id: String,
+    pub selected_start: chrono::NaiveDate,
+    pub selected_end: chrono::NaiveDate,
+    pub value: ScalarValueSpec,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -188,6 +230,11 @@ pub enum DerivedTraceNode {
         /// Exact temporal parameter cells read while executing this node.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         parameter_reads: Vec<TraceParameterRead>,
+        /// Interval table rows read while executing this node.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        interval_table_reads: Vec<TraceIntervalTableRead>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        selected_year_reads: Vec<TraceSelectedYearRead>,
         /// Derived edges actually traversed. Every key resolves in this trace.
         dependencies: Vec<String>,
         /// Parent-specific edges that were present in the selected expression
@@ -212,6 +259,11 @@ pub enum DerivedTraceNode {
         executed_expression: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         parameter_reads: Vec<TraceParameterRead>,
+        /// Interval table rows read while executing this node.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        interval_table_reads: Vec<TraceIntervalTableRead>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        selected_year_reads: Vec<TraceSelectedYearRead>,
         dependencies: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         not_evaluated_dependencies: Vec<NotEvaluatedDependency>,
@@ -245,6 +297,34 @@ pub struct TraceParameterRead {
     pub value: ScalarValueSpec,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    pub effective_from: NaiveDate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_to: Option<NaiveDate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+}
+
+/// One interval table operation and the rows it used.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TraceIntervalTableRead {
+    /// Public table identity (durable `id` when present, otherwise name).
+    pub table: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub op: IntervalTableOp,
+    /// The value looked up, written as a decimal. Its exact value picked the row.
+    pub input: String,
+    /// The key of the row that covers the exact value looked up.
+    #[cfg_attr(feature = "schema", schemars(range(min = i64::MIN, max = i64::MAX)))]
+    pub key: i64,
+    /// That row, after every row below it when the operation is `marginal`,
+    /// which charges those rows too.
+    pub rows: Vec<IntervalRowSpec>,
+    pub value: ScalarValueSpec,
     pub effective_from: NaiveDate,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_to: Option<NaiveDate>,
@@ -299,18 +379,27 @@ fn validate_assessment_dates(queries: &[ExecutionQuery]) -> Result<(), ApiError>
     Ok(())
 }
 
-pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, ApiError> {
-    validate_assessment_dates(&request.queries)?;
+fn validate_before_conversion(
+    program: &ProgramSpec,
+    queries: &[ExecutionQuery],
+) -> Result<(), ApiError> {
+    program.check_expressions()?;
+    validate_assessment_dates(queries)?;
     // Compiled artifacts are checked when loaded; a raw ProgramSpec is checked
     // here, before any evaluator recurses through its dependency graph.
-    crate::compile::validate_dependency_graph(&request.program)
-        .map_err(|error| ApiError::InvalidProgram(Box::new(error)))?;
+    crate::compile::validate_dependency_graph(program)
+        .map_err(|error| ApiError::InvalidProgram(Box::new(error)))
+}
+
+pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, ApiError> {
+    validate_before_conversion(&request.program, &request.queries)?;
     let requested_mode = request.mode.clone();
     let program = request.program.to_program()?;
     // A request can carry a raw program that never went through the compiler
     // or the artifact loader, so it faces the same mandatory relation typing.
     crate::relation_typing::check_program(&program).map_err(ApiError::RelationTyping)?;
-    let query_entities = query_entity_kinds(&program, &request.queries);
+    let members = MemberOutputs::find(&program, &request.dataset, &request.queries);
+    let query_entities = query_entity_kinds(&program, &request.queries, &members);
     let relation_binding = request.relation_binding;
     let outcome = request.dataset.to_dataset_for_queries_with_options(
         &program,
@@ -321,13 +410,23 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
     )?;
     crate::spec::emit_dataset_binding_diagnostics(&outcome.diagnostics);
     let dataset = outcome.dataset;
-    crate::engine::validate_input_spells(&dataset)?;
+    // Binding maps every input record to its slot in order, so record `i`
+    // of the request is record `i` of the dataset. The ambiguity error names
+    // the records as the request spelled them (#289).
+    let request_names = request
+        .dataset
+        .inputs
+        .iter()
+        .map(|input| input.name.as_str())
+        .collect::<Vec<_>>();
+    crate::engine::validate_input_spells(&dataset, &request_names)?;
 
-    match requested_mode {
+    let result = match requested_mode {
         ExecutionMode::Explain => execute_explain(
             &program,
             &dataset,
             request.queries,
+            &members,
             ExecutionMetadata {
                 relation_binding: Some(relation_binding),
                 requested_mode: ExecutionMode::Explain,
@@ -356,7 +455,17 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
                 &dataset
             };
 
-            match crate::bulk::try_execute(&program, fast_dataset, &request.queries)? {
+            // Bulk answers each output at its query's id only; a member
+            // output is answered at other ids, which only Explain does.
+            let fast = match members.first_member_output() {
+                Some(output) => crate::bulk::FastPathResult::Unsupported {
+                    reason: format!(
+                        "output `{output}` is a member rule, evaluated at each member instance, which only explain mode does"
+                    ),
+                },
+                None => crate::bulk::try_execute(&program, fast_dataset, &request.queries)?,
+            };
+            match fast {
                 crate::bulk::FastPathResult::Executed(response) => {
                     Ok(response.with_metadata(ExecutionMetadata {
                         relation_binding: Some(relation_binding),
@@ -367,8 +476,11 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
                 }
                 crate::bulk::FastPathResult::Unsupported { reason } => execute_explain(
                     &program,
-                    fast_dataset,
+                    // Explain performs its own period selection. Preserve facts
+                    // outside the bulk query period for temporal expressions.
+                    &dataset,
                     request.queries,
+                    &members,
                     ExecutionMetadata {
                         relation_binding: Some(relation_binding),
                         requested_mode: ExecutionMode::Fast,
@@ -378,19 +490,56 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
                 ),
             }
         }
-    }
+    };
+    result.map_err(|error| with_request_input_name(error, &program))
+}
+
+/// Name a missing input the way a dataset must spell it (#120). Evaluators
+/// report the rule-local slot (`amount`), but a program with public ids binds
+/// only the qualified request name (`us:...#input.amount`), so the bare slot
+/// pasted back into the dataset is refused. The slot becomes the input
+/// catalog's canonical request name, which the dataset binder accepts; a
+/// program without public ids keeps the bare slot, which is its request name.
+fn with_request_input_name(error: ApiError, program: &crate::model::Program) -> ApiError {
+    let ApiError::Eval(EvalError::MissingInput {
+        name,
+        entity_id,
+        period_start,
+        period_end,
+    }) = error
+    else {
+        return error;
+    };
+    let name = program
+        .input_catalog()
+        .get(&name)
+        .map(|request_names| {
+            crate::compile::canonical_request_name(&name, request_names).to_string()
+        })
+        .unwrap_or(name);
+    ApiError::Eval(EvalError::MissingInput {
+        name,
+        entity_id,
+        period_start,
+        period_end,
+    })
 }
 
 /// Each query evaluates its output rules on its `entity_id`, so that id has
 /// each rule's entity kind. Entity-free (`Scalar`) rules and parameters say
-/// nothing about the id.
+/// nothing about the id, and neither does a member output, which is
+/// evaluated at other ids.
 fn query_entity_kinds(
     program: &crate::model::Program,
     queries: &[ExecutionQuery],
+    members: &MemberOutputs,
 ) -> Vec<(String, String)> {
     let mut kinds = std::collections::BTreeSet::new();
-    for query in queries {
+    for (position, query) in queries.iter().enumerate() {
         for output in &query.outputs {
+            if members.entity_of(position, output).is_some() {
+                continue;
+            }
             let Some(derived) = program
                 .resolve_derived_name(output)
                 .and_then(|name| program.derived.get(&name))
@@ -405,12 +554,179 @@ fn query_entity_kinds(
     kinds.into_iter().collect()
 }
 
+/// The member outputs of a request (see [`ExecutionQuery::outputs`]) and the
+/// ids each is evaluated at.
+///
+/// A query id's kind comes from its input records only, the evidence that
+/// binding also trusts (`relation_slot_entity_diagnostics`): a filtered
+/// entity (a derived relation's `entity`, such as `SnapUnit`) counts as its
+/// source kind, and an id given two kinds has none. Relation tuples are what
+/// binding checks against that evidence, so they never type a query's id:
+/// a tuple in the wrong order is still refused, because the member output
+/// takes no evidence away that binding would use. An output is a member
+/// output only when its query's id has one kind and the rule's kind is
+/// another; a rule of the id's own kind, an id with no input records and an
+/// ambiguous id all keep the ordinary meaning, so the rule is evaluated at
+/// the query's id.
+///
+/// A member output is evaluated at every id of its kind, from the input
+/// records and the relation slots both, so a member with no facts of its own
+/// is still found (and left out when its rule needs one). When no member
+/// answers, `execute_explain` evaluates the output at the query's id after
+/// all, so a request that fails without member outputs still fails.
+struct MemberOutputs {
+    /// Per query position: output reference -> the rule's canonical kind.
+    by_query: Vec<BTreeMap<String, String>>,
+    /// Canonical kind -> the ids the dataset gives that kind alone, sorted.
+    ids_by_kind: BTreeMap<String, Vec<String>>,
+}
+
+/// Record that the dataset gives `entity_id` the kind `entity`; an id given
+/// two kinds has none.
+fn note_kind(kinds: &mut BTreeMap<String, Option<String>>, entity_id: &str, entity: String) {
+    kinds
+        .entry(entity_id.to_string())
+        .and_modify(|known| {
+            if known.as_deref() != Some(entity.as_str()) {
+                *known = None;
+            }
+        })
+        .or_insert(Some(entity));
+}
+
+impl MemberOutputs {
+    fn find(
+        program: &crate::model::Program,
+        dataset: &DatasetSpec,
+        queries: &[ExecutionQuery],
+    ) -> Self {
+        let slot_kinds = crate::relation_typing::EffectiveSlotEntities::new(program);
+        let filtered_kinds =
+            crate::relation_typing::filtered_entity_kinds_with(program, &slot_kinds);
+        let canonical = |entity: &str| {
+            filtered_kinds
+                .get(entity)
+                .cloned()
+                .unwrap_or_else(|| entity.to_string())
+        };
+
+        let mut input_kinds = BTreeMap::<String, Option<String>>::new();
+        for input in &dataset.inputs {
+            note_kind(&mut input_kinds, &input.entity_id, canonical(&input.entity));
+        }
+        let mut kind_by_id = input_kinds.clone();
+        for record in &dataset.relations {
+            let Some(slots) = program
+                .resolve_relation_name(&record.name)
+                .and_then(|name| slot_kinds.get(&name))
+            else {
+                continue;
+            };
+            for (entity_id, entity) in record.tuple.iter().zip(slots) {
+                note_kind(&mut kind_by_id, entity_id, canonical(entity));
+            }
+        }
+
+        let by_query = queries
+            .iter()
+            .map(|query| {
+                let Some(Some(id_kind)) = input_kinds.get(&query.entity_id) else {
+                    return BTreeMap::new();
+                };
+                query
+                    .outputs
+                    .iter()
+                    .filter_map(|output| {
+                        let derived = program
+                            .resolve_derived_name(output)
+                            .and_then(|name| program.derived.get(&name))?;
+                        if derived.entity == crate::model::SCALAR_ENTITY {
+                            return None;
+                        }
+                        let rule_kind = canonical(&derived.entity);
+                        (rule_kind != *id_kind).then(|| (output.clone(), rule_kind))
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let mut ids_by_kind = BTreeMap::<String, Vec<String>>::new();
+        for (entity_id, kind) in kind_by_id {
+            if let Some(kind) = kind {
+                ids_by_kind.entry(kind).or_default().push(entity_id);
+            }
+        }
+        Self {
+            by_query,
+            ids_by_kind,
+        }
+    }
+
+    /// The canonical kind of `output` when it is a member output of the
+    /// query at `position`.
+    fn entity_of(&self, position: usize, output: &str) -> Option<&str> {
+        self.by_query
+            .get(position)
+            .and_then(|outputs| outputs.get(output))
+            .map(String::as_str)
+    }
+
+    /// The ids a member output of `kind` is evaluated at.
+    fn ids_of(&self, kind: &str) -> &[String] {
+        self.ids_by_kind.get(kind).map_or(&[], Vec::as_slice)
+    }
+
+    fn first_member_output(&self) -> Option<&str> {
+        self.by_query
+            .iter()
+            .flat_map(|outputs| outputs.keys())
+            .next()
+            .map(String::as_str)
+    }
+}
+
 pub fn execute_compiled_request(
     artifact: CompiledProgramArtifact,
     request: CompiledExecutionRequest,
 ) -> Result<ExecutionResponse, ApiError> {
     let mut program = artifact.program;
-    apply_pins(&mut program, &request.pins)?;
+    // Check caller-built artifacts before pinning copies an expression.
+    program.check_expressions()?;
+    apply_overrides(&mut program, &request.interval_table_overrides)?;
+    match apply_pins(&mut program, &request.pins) {
+        Ok(()) => {}
+        Err(ApiError::Spec(error @ crate::spec::SpecError::InvalidDecimal { .. })) => {
+            // Report it where converting every pin used to: after dates and
+            // dependencies, and after an earlier rule's own conversion
+            // error. `apply_pins` built it for the first rule in program
+            // order with an invalid pin, which conversion reaches first. The
+            // refused pins left the program untouched.
+            validate_before_conversion(&program, &request.queries)?;
+            let invalid: HashSet<&str> = request
+                .pins
+                .iter()
+                .filter(|pin| !pin.value.converts())
+                .map(|pin| pin.rule.as_str())
+                .collect();
+            // Stop at that rule with an empty placeholder, not a second copy.
+            let mut reached = false;
+            let converted = program.to_program_with(|rule| {
+                reached = invalid.contains(rule);
+                if reached {
+                    Err(crate::spec::SpecError::InvalidDecimal {
+                        literal: String::new(),
+                    })
+                } else {
+                    Ok(())
+                }
+            });
+            return Err(match converted {
+                Err(earlier) if !reached => earlier.into(),
+                _ => error.into(),
+            });
+        }
+        Err(error) => return Err(error),
+    }
     execute_request(ExecutionRequest {
         relation_binding: request.relation_binding,
         mode: request.mode,
@@ -436,6 +752,14 @@ pub fn execute_compiled_request(
 ///
 /// Runs on the program the engine is about to execute, so every execution
 /// mode sees the same pinned program.
+///
+/// A rule pinned more than once is wrapped once, with its last pin. Each pin
+/// used to wrap the one before it, so the last was already the one evaluated,
+/// but a request with many pins on one rule built an expression as deep as
+/// the pins were many, from flat JSON, and overflowed the stack. Every pin
+/// still names a scalar rule the program has, checked here in request order,
+/// and every pin's literal is checked before any rewrite. A refusal leaves
+/// the program unchanged.
 fn apply_pins(program: &mut ProgramSpec, pins: &[RulePin]) -> Result<(), ApiError> {
     if pins.is_empty() {
         return Ok(());
@@ -453,12 +777,22 @@ fn apply_pins(program: &mut ProgramSpec, pins: &[RulePin]) -> Result<(), ApiErro
             first.get_or_insert(position);
         }
     }
-    for pin in pins {
-        let rule = positions[pin.rule.as_str()]
-            .map(|position| &mut program.derived[position])
-            .ok_or_else(|| ApiError::UnknownPinnedRule {
+    // Each pinned name's last pin: the only one applied.
+    let last_pin: HashMap<&str, usize> = pins
+        .iter()
+        .enumerate()
+        .map(|(index, pin)| (pin.rule.as_str(), index))
+        .collect();
+    // Every check precedes the first rewrite. The first unknown or judgment
+    // rule in request order reports first, as when each pin applied in turn.
+    let mut pending = Vec::new();
+    for (index, pin) in pins.iter().enumerate() {
+        let Some(position) = positions[pin.rule.as_str()] else {
+            return Err(ApiError::UnknownPinnedRule {
                 rule: pin.rule.clone(),
-            })?;
+            });
+        };
+        let rule = &program.derived[position];
         let judgment = matches!(rule.semantics, DerivedSemanticsSpec::Judgment { .. })
             || rule
                 .versions
@@ -469,6 +803,32 @@ fn apply_pins(program: &mut ProgramSpec, pins: &[RulePin]) -> Result<(), ApiErro
                 rule: pin.rule.clone(),
             });
         }
+        if last_pin[pin.rule.as_str()] == index {
+            pending.push((position, pin));
+        }
+    }
+    // The depth check after wrapping walked the program in order, so the
+    // first rule in program order too deep to wrap reports. Sizes follow.
+    pending.sort_unstable_by_key(|&(position, _)| position);
+    for &(position, _) in &pending {
+        program.derived[position].check_pin_depth()?;
+    }
+    for &(position, pin) in &pending {
+        program.derived[position].check_pin_size(&pin.value)?;
+    }
+    // Superseded literals must convert too. Conversion reported the first
+    // rule in program order with an invalid pin, its latest pin first.
+    // Check without copying, and build that one error.
+    if let Some((_, pin)) = pins
+        .iter()
+        .enumerate()
+        .filter(|(_, pin)| !pin.value.converts())
+        .min_by_key(|&(index, pin)| (positions[pin.rule.as_str()], std::cmp::Reverse(index)))
+    {
+        pin.value.check_literal()?;
+    }
+    for (position, pin) in pending {
+        let rule = &mut program.derived[position];
         let pin_expr = |original: ScalarExprSpec| DerivedSemanticsSpec::Scalar {
             expr: ScalarExprSpec::If {
                 condition: Box::new(JudgmentExprSpec::Comparison {
@@ -500,19 +860,24 @@ fn apply_pins(program: &mut ProgramSpec, pins: &[RulePin]) -> Result<(), ApiErro
 
 #[cfg(test)]
 mod pin_tests;
+#[cfg(test)]
+mod trace_tests;
 
 fn execute_explain(
     program: &crate::model::Program,
     dataset: &crate::model::DataSet,
     queries: Vec<ExecutionQuery>,
+    members: &MemberOutputs,
     metadata: ExecutionMetadata,
 ) -> Result<ExecutionResponse, ApiError> {
     let mut engine = Engine::new(&program, &dataset);
     let mut results = Vec::with_capacity(queries.len());
 
-    for query in queries {
+    for (position, query) in queries.into_iter().enumerate() {
         let period = query.period.to_model()?;
         let mut outputs = BTreeMap::new();
+        let mut trace_roots = Vec::new();
+        let mut member_instances = Vec::new();
 
         for output_reference in &query.outputs {
             let Some(output_name) = program.resolve_derived_name(output_reference) else {
@@ -561,6 +926,42 @@ fn execute_explain(
                     at: period.start,
                 }
             })?;
+            let key = |entity_id: &str| CacheKey {
+                derived: output_name.clone(),
+                entity_id: entity_id.to_string(),
+                period: period.clone(),
+            };
+            if let Some(kind) = members.entity_of(position, output_reference) {
+                let mut answered = false;
+                for entity_id in members.ids_of(kind) {
+                    // Even an attempt that lacks an input can finish a rule
+                    // at the query id before it fails.
+                    member_instances.push(key(entity_id));
+                    let evaluated = match semantics {
+                        DerivedSemantics::Scalar(_) => engine
+                            .evaluate_scalar(&output_name, entity_id, &period)
+                            .map(|_| ()),
+                        DerivedSemantics::Judgment(_) => engine
+                            .evaluate_judgment(&output_name, entity_id, &period)
+                            .map(|_| ()),
+                    };
+                    match evaluated {
+                        Ok(()) => answered = true,
+                        // A member without the facts its rule reads has no
+                        // value; the other members still answer.
+                        Err(EvalError::MissingInput { .. }) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                if answered {
+                    continue;
+                }
+                // No member answered, so the output keeps its ordinary
+                // meaning below: a request that member reading cannot answer
+                // (an input record naming the wrong entity, say) fails as it
+                // did before, rather than succeeding with no value.
+            }
+            trace_roots.push(key(&query.entity_id));
             match semantics {
                 DerivedSemantics::Scalar(_) => {
                     let value = engine.evaluate_scalar(&output_name, &query.entity_id, &period)?;
@@ -595,7 +996,14 @@ fn execute_explain(
             }
         }
 
-        let trace = collect_trace(program, &engine, &query.entity_id, &period);
+        let (trace, instance_trace) = collect_trace(
+            program,
+            &engine,
+            &query.entity_id,
+            &period,
+            trace_roots,
+            &member_instances,
+        );
 
         results.push(QueryResult {
             entity_id: query.entity_id,
@@ -603,133 +1011,236 @@ fn execute_explain(
             assessment_date: query.assessment_date,
             outputs,
             trace,
+            instance_trace,
         });
     }
 
     Ok(ExecutionResponse { metadata, results })
 }
 
+type InstanceTrace = BTreeMap<String, BTreeMap<String, DerivedTraceNode>>;
+
+/// Keep the same roots a fresh engine would have at the query id, including
+/// rules reached through member outputs. Only completed evaluations have
+/// values to put in either trace.
 fn collect_trace(
     program: &crate::model::Program,
     engine: &Engine,
     entity_id: &str,
     period: &crate::model::Period,
-) -> BTreeMap<String, DerivedTraceNode> {
+    mut roots: Vec<CacheKey>,
+    member_instances: &[CacheKey],
+) -> (BTreeMap<String, DerivedTraceNode>, InstanceTrace) {
     let mut trace = BTreeMap::new();
-    let mut instances = engine.evaluated_trace_instances(period, entity_id);
+    let mut instance_trace = InstanceTrace::new();
+    if !member_instances.is_empty() {
+        let requested = member_instances.iter().collect::<HashSet<_>>();
+        for instance in engine.evaluated_trace_instances_from(period, member_instances) {
+            if instance.key.entity_id == entity_id {
+                roots.push(instance.key);
+            } else if requested.contains(&instance.key)
+                && let Some(node) = trace_node(program, &instance, entity_id, period)
+            {
+                instance_trace
+                    .entry(program.public_derived_key(&instance.key.derived))
+                    .or_default()
+                    .insert(instance.key.entity_id, node);
+            }
+        }
+    }
+    let mut instances = engine.evaluated_trace_instances_from(period, &roots);
     instances.sort_by(|left, right| {
         (&left.key.derived, &left.key.entity_id).cmp(&(&right.key.derived, &right.key.entity_id))
     });
 
-    for instance in instances {
-        let Some(derived) = program.derived.get(&instance.key.derived) else {
+    for instance in &instances {
+        let Some(node) = trace_node(program, instance, entity_id, period) else {
             continue;
         };
-        let Some(semantics) = derived.semantics_at(period) else {
-            continue;
-        };
-        let trace_key = trace_instance_key(program, &instance.key, entity_id);
-        let dependencies = instance
-            .execution
-            .dependencies
-            .iter()
-            .map(|dependency| trace_instance_key(program, dependency, entity_id))
-            .collect();
-        let not_evaluated_dependencies = instance
-            .execution
-            .not_evaluated_dependencies
-            .iter()
-            .map(|dependency| match dependency {
-                crate::engine::SkippedTraceDependency::Derived { key, reason } => {
-                    NotEvaluatedDependency {
-                        dependency: trace_instance_key(program, key, entity_id),
-                        reason: trace_skip_reason(*reason),
-                    }
-                }
-                crate::engine::SkippedTraceDependency::Parameter { parameter, reason } => {
-                    NotEvaluatedDependency {
-                        dependency: public_parameter_key(program, parameter),
-                        reason: trace_skip_reason(*reason),
-                    }
-                }
-            })
-            .collect();
-        let parameter_reads = instance
-            .execution
-            .parameter_reads
-            .iter()
-            .map(|read| {
-                let parameter = program
-                    .parameters
-                    .get(&read.parameter)
-                    .expect("an evaluated parameter remains in the program");
-                TraceParameterRead {
-                    parameter: public_parameter_key(program, &read.parameter),
-                    name: parameter.name.clone(),
-                    id: parameter.id.clone(),
-                    index: read.index,
-                    value: ScalarValueSpec::from_model(read.value.clone()),
-                    unit: parameter.unit.clone(),
-                    effective_from: read.effective_from,
-                    effective_to: read.effective_to,
-                    source: parameter.source.clone(),
-                    source_url: parameter.source_url.clone(),
-                }
-            })
-            .collect();
-
-        let node = match (&instance.value, semantics) {
-            (
-                crate::engine::EvaluatedTraceValue::Scalar {
-                    value,
-                    pre_rounding_value,
-                },
-                DerivedSemantics::Scalar(expr),
-            ) => DerivedTraceNode::Scalar {
-                name: derived.name.clone(),
-                id: derived.id.clone(),
-                entity_id: instance.key.entity_id.clone(),
-                dtype: DTypeSpec::from_model(&derived.dtype),
-                unit: derived.unit.clone(),
-                value: ScalarValueSpec::from_model(value.clone()),
-                rounding: derived
-                    .rounding
-                    .map(|rounding| RoundingModeSpec::from_model(rounding.mode)),
-                pre_rounding_value: pre_rounding_value.clone().map(ScalarValueSpec::from_model),
-                source: derived.source.clone(),
-                source_url: derived.source_url.clone(),
-                executed_expression: format_scalar_expression(program, expr),
-                parameter_reads,
-                dependencies,
-                not_evaluated_dependencies,
-            },
-            (
-                crate::engine::EvaluatedTraceValue::Judgment(outcome),
-                DerivedSemantics::Judgment(expr),
-            ) => DerivedTraceNode::Judgment {
-                name: derived.name.clone(),
-                id: derived.id.clone(),
-                entity_id: instance.key.entity_id.clone(),
-                unit: derived.unit.clone(),
-                outcome: match outcome {
-                    JudgmentOutcome::Holds => JudgmentOutcomeSpec::Holds,
-                    JudgmentOutcome::NotHolds => JudgmentOutcomeSpec::NotHolds,
-                    JudgmentOutcome::Undetermined => JudgmentOutcomeSpec::Undetermined,
-                },
-                source: derived.source.clone(),
-                source_url: derived.source_url.clone(),
-                executed_expression: format_judgment_expression(program, expr),
-                parameter_reads,
-                dependencies,
-                not_evaluated_dependencies,
-            },
-            // A cache entry and its selected semantics are created together;
-            // a type mismatch here would indicate internal corruption.
-            _ => continue,
-        };
-        trace.insert(trace_key, node);
+        if instance.key.entity_id != entity_id {
+            instance_trace
+                .entry(program.public_derived_key(&instance.key.derived))
+                .or_default()
+                .insert(instance.key.entity_id.clone(), node.clone());
+        }
+        trace.insert(trace_instance_key(program, &instance.key, entity_id), node);
     }
-    trace
+
+    (trace, instance_trace)
+}
+
+/// One evaluated instance as a trace node, its dependencies keyed the way
+/// the trace of the query at `entity_id` keys them.
+fn trace_node(
+    program: &crate::model::Program,
+    instance: &crate::engine::EvaluatedTraceInstance,
+    entity_id: &str,
+    period: &crate::model::Period,
+) -> Option<DerivedTraceNode> {
+    let derived = program.derived.get(&instance.key.derived)?;
+    let semantics = derived.semantics_at(period)?;
+    let dependencies = instance
+        .execution
+        .dependencies
+        .iter()
+        .map(|dependency| trace_instance_key(program, dependency, entity_id))
+        .collect();
+    let not_evaluated_dependencies = instance
+        .execution
+        .not_evaluated_dependencies
+        .iter()
+        .map(|dependency| match dependency {
+            crate::engine::SkippedTraceDependency::Derived { key, reason } => {
+                NotEvaluatedDependency {
+                    dependency: trace_instance_key(program, key, entity_id),
+                    reason: trace_skip_reason(*reason),
+                }
+            }
+            crate::engine::SkippedTraceDependency::Parameter { parameter, reason } => {
+                NotEvaluatedDependency {
+                    dependency: public_parameter_key(program, parameter),
+                    reason: trace_skip_reason(*reason),
+                }
+            }
+        })
+        .collect();
+    let parameter_reads = instance
+        .execution
+        .parameter_reads
+        .iter()
+        .map(|read| {
+            let parameter = program
+                .parameters
+                .get(&read.parameter)
+                .expect("an evaluated parameter remains in the program");
+            TraceParameterRead {
+                parameter: public_parameter_key(program, &read.parameter),
+                name: parameter.name.clone(),
+                id: parameter.id.clone(),
+                index: read.index,
+                value: ScalarValueSpec::from_model(read.value.clone()),
+                unit: parameter.unit.clone(),
+                effective_from: read.effective_from,
+                effective_to: read.effective_to,
+                source: parameter.source.clone(),
+                source_url: parameter.source_url.clone(),
+            }
+        })
+        .collect();
+
+    let interval_table_reads = instance
+        .execution
+        .interval_table_reads
+        .iter()
+        .map(|read| trace_interval_table_read(program, read))
+        .collect();
+    let selected_year_reads = instance
+        .execution
+        .selected_year_reads
+        .iter()
+        .map(|read| TraceSelectedYearRead {
+            input: read.input.clone(),
+            entity_id: read.entity_id.clone(),
+            selected_start: read.selected_period.start,
+            selected_end: read.selected_period.end,
+            value: ScalarValueSpec::from_model(read.value.clone()),
+        })
+        .collect();
+    let node = match (&instance.value, semantics) {
+        (
+            crate::engine::EvaluatedTraceValue::Scalar {
+                value,
+                pre_rounding_value,
+            },
+            DerivedSemantics::Scalar(expr),
+        ) => DerivedTraceNode::Scalar {
+            name: derived.name.clone(),
+            id: derived.id.clone(),
+            entity_id: instance.key.entity_id.clone(),
+            dtype: DTypeSpec::from_model(&derived.dtype),
+            unit: derived.unit.clone(),
+            value: ScalarValueSpec::from_model(value.clone()),
+            rounding: derived
+                .rounding
+                .map(|rounding| RoundingModeSpec::from_model(rounding.mode)),
+            pre_rounding_value: pre_rounding_value.clone().map(ScalarValueSpec::from_model),
+            source: derived.source.clone(),
+            source_url: derived.source_url.clone(),
+            executed_expression: format_scalar_expression(program, expr),
+            parameter_reads,
+            interval_table_reads,
+            selected_year_reads,
+            dependencies,
+            not_evaluated_dependencies,
+        },
+        (
+            crate::engine::EvaluatedTraceValue::Judgment(outcome),
+            DerivedSemantics::Judgment(expr),
+        ) => DerivedTraceNode::Judgment {
+            name: derived.name.clone(),
+            id: derived.id.clone(),
+            entity_id: instance.key.entity_id.clone(),
+            unit: derived.unit.clone(),
+            outcome: match outcome {
+                JudgmentOutcome::Holds => JudgmentOutcomeSpec::Holds,
+                JudgmentOutcome::NotHolds => JudgmentOutcomeSpec::NotHolds,
+                JudgmentOutcome::Undetermined => JudgmentOutcomeSpec::Undetermined,
+            },
+            source: derived.source.clone(),
+            source_url: derived.source_url.clone(),
+            executed_expression: format_judgment_expression(program, expr),
+            parameter_reads,
+            interval_table_reads,
+            selected_year_reads,
+            dependencies,
+            not_evaluated_dependencies,
+        },
+        // A cache entry and its selected semantics are created together;
+        // a type mismatch here would indicate internal corruption.
+        _ => return None,
+    };
+    Some(node)
+}
+
+fn trace_interval_table_read(
+    program: &crate::model::Program,
+    read: &crate::engine::IntervalTableTraceRead,
+) -> TraceIntervalTableRead {
+    let table = program
+        .interval_tables
+        .get(&read.table)
+        .expect("an evaluated interval table remains in the program");
+    let version = table
+        .versions
+        .iter()
+        .find(|version| version.effective_from == read.effective_from)
+        .expect("an evaluated version remains in its table");
+    let last = version
+        .rows
+        .iter()
+        .position(|row| row.key == read.key)
+        .expect("an evaluated row remains in its version");
+    let first = match read.op {
+        IntervalTableOp::Marginal { .. } => 0,
+        _ => last,
+    };
+    TraceIntervalTableRead {
+        table: public_parameter_key(program, &read.table),
+        name: table.name.clone(),
+        id: table.id.clone(),
+        op: read.op.clone(),
+        input: read.input.written().normalize().to_string(),
+        key: read.key,
+        rows: version.rows[first..=last]
+            .iter()
+            .map(IntervalRowSpec::from_model)
+            .collect(),
+        value: ScalarValueSpec::from_model(read.value.clone()),
+        effective_from: version.effective_from,
+        effective_to: version.effective_to,
+        source: table.source.clone(),
+        source_url: table.source_url.clone(),
+    }
 }
 
 fn trace_skip_reason(reason: crate::engine::TraceSkipReason) -> NotEvaluatedReason {
@@ -756,11 +1267,14 @@ fn trace_instance_key(
     format!("{public}@entity:{encoded_entity}")
 }
 
+/// The public id of the parameter or interval table `name`. No two share a
+/// name.
 fn public_parameter_key(program: &crate::model::Program, name: &str) -> String {
-    program
-        .parameters
-        .get(name)
-        .and_then(|parameter| parameter.id.clone())
+    let parameter = program.parameters.get(name).map(|parameter| &parameter.id);
+    let table = || program.interval_tables.get(name).map(|table| &table.id);
+    parameter
+        .or_else(table)
+        .and_then(Clone::clone)
         .unwrap_or_else(|| name.to_string())
 }
 
@@ -768,9 +1282,21 @@ fn format_scalar_expression(
     program: &crate::model::Program,
     expr: &crate::model::ScalarExpr,
 ) -> String {
-    use crate::model::{RelatedValueRef, ScalarExpr};
+    use crate::model::{Extreme, RelatedValueRef, ScalarExpr};
     match expr {
+        ScalarExpr::OnlyRelated {
+            relation,
+            current_slot,
+            related_slot,
+            value,
+        } => format!(
+            "only_related({}, {current_slot}, {related_slot}, {value:?})",
+            json_string(relation)
+        ),
         ScalarExpr::Literal(value) => format_scalar_value(value),
+        ScalarExpr::InputForYear { input, year } => {
+            format!("input_for_year({}, {year})", json_string(input))
+        }
         ScalarExpr::Input(name) => format!("input({})", json_string(name)),
         ScalarExpr::InputOrElse { name, default } => {
             format!(
@@ -780,10 +1306,20 @@ fn format_scalar_expression(
             )
         }
         ScalarExpr::Derived(name) => program.public_derived_key(name),
+        ScalarExpr::RoleInput { term, name } => {
+            format!("{}.input({})", term.as_str(), json_string(name))
+        }
+        ScalarExpr::RoleDerived { term, name } => {
+            format!("{}.{}", term.as_str(), program.public_derived_key(name))
+        }
         ScalarExpr::ParameterLookup { parameter, index } => format!(
             "{}[{}]",
             public_parameter_key(program, parameter),
             format_scalar_expression(program, index)
+        ),
+        ScalarExpr::IntervalTable { table, op, input } => op.describe(
+            &public_parameter_key(program, table),
+            &format_scalar_expression(program, input),
         ),
         ScalarExpr::Add(items) | ScalarExpr::Max(items) | ScalarExpr::Min(items) => {
             let (name, separator) = match expr {
@@ -826,6 +1362,10 @@ fn format_scalar_expression(
             };
             format!("{function}({})", format_scalar_expression(program, value))
         }
+        ScalarExpr::CalendarYearsToMonths { years } => format!(
+            "calendar_years_to_months({})",
+            format_scalar_expression(program, years)
+        ),
         ScalarExpr::PeriodStart => "period_start".to_string(),
         ScalarExpr::PeriodEnd => "period_end".to_string(),
         ScalarExpr::DateAddDays { date, days } => {
@@ -878,8 +1418,35 @@ fn format_scalar_expression(
             related_slot,
             value,
             where_clause,
+        }
+        | ScalarExpr::ExtremeRelated {
+            relation,
+            current_slot,
+            related_slot,
+            value,
+            where_clause,
+            ..
+        }
+        | ScalarExpr::SingleRelated {
+            relation,
+            current_slot,
+            related_slot,
+            value,
+            where_clause,
         } => format!(
-            "sum_related({}, {current_slot}, {related_slot}, {}{})",
+            "{}({}, {current_slot}, {related_slot}, {}{})",
+            match expr {
+                ScalarExpr::ExtremeRelated {
+                    extreme: Extreme::Min,
+                    ..
+                } => "min_related",
+                ScalarExpr::ExtremeRelated {
+                    extreme: Extreme::Max,
+                    ..
+                } => "max_related",
+                ScalarExpr::SingleRelated { .. } => "single_related",
+                _ => "sum_related",
+            },
             json_string(relation),
             match value {
                 RelatedValueRef::Input(name) => format!("input({})", json_string(name)),
@@ -943,6 +1510,41 @@ fn format_judgment_expression(
             format_scalar_expression(program, right)
         ),
         JudgmentExpr::Derived(name) => program.public_derived_key(name),
+        JudgmentExpr::RoleDerived { term, name } => {
+            format!("{}.{}", term.as_str(), program.public_derived_key(name))
+        }
+        JudgmentExpr::RelationAtom { relation, terms } => format!(
+            "{relation}({})",
+            terms
+                .iter()
+                .map(|term| term.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        JudgmentExpr::Exists {
+            relation,
+            terms,
+            body,
+            ..
+        } => format!(
+            "exists({relation}({}), {})",
+            terms
+                .iter()
+                .map(|term| term.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            format_judgment_expression(program, body)
+        ),
+        JudgmentExpr::SameEntity {
+            left,
+            right,
+            negated,
+        } => format!(
+            "({} {} {})",
+            left.as_str(),
+            if *negated { "!=" } else { "==" },
+            right.as_str()
+        ),
         JudgmentExpr::RelationMember {
             relation,
             current_slot,
@@ -978,6 +1580,7 @@ fn format_scalar_value(value: &crate::model::ScalarValue) -> String {
         ScalarValue::Bool(value) => value.to_string(),
         ScalarValue::Integer(value) => value.to_string(),
         ScalarValue::Decimal(value) => value.to_string(),
+        ScalarValue::Fraction(value) => value.to_string(),
         ScalarValue::Text(value) => json_string(value),
         ScalarValue::Date(value) => format!("date({})", json_string(&value.to_string())),
     }

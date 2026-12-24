@@ -10,7 +10,7 @@
 //! not at all. See `docs/execution-semantics.md`.
 //!
 //! rust_decimal and chrono operators panic on overflow. Evaluator arithmetic
-//! uses the checked helpers in engine.rs instead (see clippy.toml); an
+//! uses the checked operations of number.rs instead (see clippy.toml); an
 //! overflow fails its row like any other evaluation error.
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -22,14 +22,17 @@ use crate::api::{
     ExecutionMetadata, ExecutionMode, ExecutionQuery, ExecutionResponse, OutputValue, QueryResult,
 };
 use crate::engine::{
-    ArithmeticError, Engine, EvalError, checked_add, checked_div, checked_mul, checked_sub,
-    compare_scalar_values, relation_member_outside_derived_relation,
+    ArithmeticError, Engine, EvalError, compare_scalar_values,
+    relation_construct_outside_derived_relation, relation_member_outside_derived_relation,
+    relation_role_outside_derived_relation,
 };
+use crate::interval_table::{IntervalTableOp, TableValue};
 use crate::lazy::{RowErrors, RowMask};
 use crate::model::{
     ComparisonOp, DataSet, DerivedSemantics, JudgmentExpr, JudgmentOutcome, Period, Program,
     ScalarExpr, ScalarValue,
 };
+use crate::number::{ExactColumn, Number};
 use crate::spec::{DTypeSpec, JudgmentOutcomeSpec, PeriodSpec, ScalarValueSpec};
 
 /// Values of one scalar node for every row. Rows outside the node's mask, and
@@ -38,7 +41,8 @@ use crate::spec::{DTypeSpec, JudgmentOutcomeSpec, PeriodSpec, ScalarValueSpec};
 enum ScalarColumn {
     Bool(Vec<bool>),
     Integer(Vec<i64>),
-    Decimal(Vec<Decimal>),
+    /// Decimals and exact fractions.
+    Decimal(ExactColumn),
     Text(Vec<String>),
     /// Rows whose values differ in kind, such as an integer branch selected on
     /// some rows and a decimal one on others. Each row keeps the exact value
@@ -58,7 +62,7 @@ fn value_kind(value: &ScalarValue) -> Option<ValueKind> {
     match value {
         ScalarValue::Bool(_) => Some(ValueKind::Bool),
         ScalarValue::Integer(_) => Some(ValueKind::Integer),
-        ScalarValue::Decimal(_) => Some(ValueKind::Decimal),
+        ScalarValue::Decimal(_) | ScalarValue::Fraction(_) => Some(ValueKind::Decimal),
         ScalarValue::Text(_) => Some(ValueKind::Text),
         ScalarValue::Date(_) => None,
     }
@@ -69,19 +73,21 @@ impl ScalarColumn {
         Self::Integer(vec![0; len])
     }
 
-    fn broadcast(value: &ScalarValue, len: usize) -> Self {
-        match value {
+    fn broadcast(value: &ScalarValue, len: usize) -> Result<Self, EvalError> {
+        Ok(match value {
             ScalarValue::Bool(value) => Self::Bool(vec![*value; len]),
             ScalarValue::Integer(value) => Self::Integer(vec![*value; len]),
-            ScalarValue::Decimal(value) => Self::Decimal(vec![*value; len]),
+            ScalarValue::Decimal(value) => Self::Decimal(ExactColumn::filled(len, *value)?),
             ScalarValue::Text(value) => Self::Text(vec![value.clone(); len]),
-            ScalarValue::Date(_) => Self::Mixed(vec![value.clone(); len]),
-        }
+            ScalarValue::Fraction(_) | ScalarValue::Date(_) => {
+                Self::Mixed(vec![value.clone(); len])
+            }
+        })
     }
 
     /// Build a column from the values of the rows that produced one. Callers
     /// reject date values first: bulk columns never hold dates.
-    fn from_entries(len: usize, entries: Vec<(usize, ScalarValue)>) -> Self {
+    fn from_entries(len: usize, entries: Vec<(usize, ScalarValue)>) -> Result<Self, EvalError> {
         let mut kind = None;
         let mut mixed = false;
         for (_, value) in &entries {
@@ -97,9 +103,9 @@ impl ScalarColumn {
             for (row, value) in entries {
                 values[row] = value;
             }
-            return Self::Mixed(values);
+            return Ok(Self::Mixed(values));
         }
-        match kind {
+        Ok(match kind {
             None => Self::placeholder(len),
             Some(ValueKind::Bool) => {
                 let mut values = vec![false; len];
@@ -120,10 +126,10 @@ impl ScalarColumn {
                 Self::Integer(values)
             }
             Some(ValueKind::Decimal) => {
-                let mut values = vec![Decimal::ZERO; len];
+                let mut values = ExactColumn::filled(len, Decimal::ZERO)?;
                 for (row, value) in entries {
-                    if let ScalarValue::Decimal(value) = value {
-                        values[row] = value;
+                    if let Some(value) = value.as_number() {
+                        values.set(row, value)?;
                     }
                 }
                 Self::Decimal(values)
@@ -137,7 +143,7 @@ impl ScalarColumn {
                 }
                 Self::Text(values)
             }
-        }
+        })
     }
 
     fn len(&self) -> usize {
@@ -155,7 +161,7 @@ impl ScalarColumn {
         match self {
             Self::Bool(values) => ScalarValue::Bool(values[row]),
             Self::Integer(values) => ScalarValue::Integer(values[row]),
-            Self::Decimal(values) => ScalarValue::Decimal(values[row]),
+            Self::Decimal(values) => values.get(row).into(),
             Self::Text(values) => ScalarValue::Text(values[row].clone()),
             Self::Mixed(values) => values[row].clone(),
         }
@@ -163,15 +169,17 @@ impl ScalarColumn {
 
     /// Read the live rows as numbers, recording explain's type error for a row
     /// whose value is not numeric.
-    fn decimals(&self, live: &RowMask, errors: &mut RowErrors) -> Vec<Decimal> {
-        match self {
-            Self::Integer(values) => values.iter().map(|value| Decimal::from(*value)).collect(),
-            Self::Decimal(values) => values.clone(),
+    fn numbers(&self, live: &RowMask, errors: &mut RowErrors) -> Result<ExactColumn, EvalError> {
+        Ok(match self {
+            Self::Integer(values) => ExactColumn::from_decimals(
+                values.iter().map(|value| Decimal::from(*value)).collect(),
+            ),
+            Self::Decimal(values) => values.copied()?,
             Self::Mixed(values) => {
-                let mut numbers = vec![Decimal::ZERO; values.len()];
+                let mut numbers = ExactColumn::filled(values.len(), Decimal::ZERO)?;
                 for row in live.rows() {
-                    match values[row].as_decimal() {
-                        Some(value) => numbers[row] = value,
+                    match values[row].as_number() {
+                        Some(value) => numbers.set(row, value)?,
                         None => errors.record(row, not_numeric()),
                     }
                 }
@@ -179,14 +187,14 @@ impl ScalarColumn {
             }
             Self::Bool(_) | Self::Text(_) => {
                 errors.record_all(live, &not_numeric());
-                vec![Decimal::ZERO; self.len()]
+                ExactColumn::filled(self.len(), Decimal::ZERO)?
             }
-        }
+        })
     }
 
     /// Overwrite `rows` with `source`'s values, widening to [`Self::Mixed`]
     /// when the two columns hold different kinds.
-    fn assign_rows(&mut self, source: &ScalarColumn, rows: &RowMask) {
+    fn assign_rows(&mut self, source: &ScalarColumn, rows: &RowMask) -> Result<(), EvalError> {
         match (&mut *self, source) {
             (Self::Bool(target), Self::Bool(source)) => {
                 for row in rows.rows() {
@@ -200,7 +208,7 @@ impl ScalarColumn {
             }
             (Self::Decimal(target), Self::Decimal(source)) => {
                 for row in rows.rows() {
-                    target[row] = source[row];
+                    target.set(row, source.get(row))?;
                 }
             }
             (Self::Text(target), Self::Text(source)) => {
@@ -223,6 +231,7 @@ impl ScalarColumn {
                 *target = Self::Mixed(values);
             }
         }
+        Ok(())
     }
 
     /// The per-row choice of an `if`: `then_values` on `then_rows`,
@@ -233,39 +242,53 @@ impl ScalarColumn {
         then_values: ScalarColumn,
         else_rows: &RowMask,
         else_values: ScalarColumn,
-    ) -> Self {
+    ) -> Result<Self, EvalError> {
         if then_rows.is_empty() {
-            return else_values;
+            return Ok(else_values);
         }
         if else_rows.is_empty() {
-            return then_values;
+            return Ok(then_values);
         }
         let mut selected = then_values;
-        selected.assign_rows(&else_values, else_rows);
-        selected
+        selected.assign_rows(&else_values, else_rows)?;
+        Ok(selected)
     }
 
-    /// Round decimal values under a rule's currency rounding. Integers pass
-    /// through unchanged, as they do in the explain path.
-    fn rounded(self, rounding: crate::model::Rounding) -> Self {
+    /// Round decimal values under a rule's currency rounding, on the rows in
+    /// `live`. Integers pass through unchanged, as they do in the explain
+    /// path. A row whose value cannot be rounded fails in `errors`.
+    fn rounded(
+        self,
+        rounding: crate::model::Rounding,
+        live: &RowMask,
+        errors: &mut RowErrors,
+    ) -> Self {
         match self {
-            Self::Decimal(values) => Self::Decimal(
-                values
-                    .into_iter()
-                    .map(|value| rounding.apply(value))
-                    .collect(),
-            ),
-            Self::Mixed(values) => Self::Mixed(
-                values
-                    .into_iter()
-                    .map(|value| match value {
-                        ScalarValue::Decimal(amount) => {
-                            ScalarValue::Decimal(rounding.apply(amount))
+            Self::Decimal(values) => {
+                let mut rounded = vec![Decimal::ZERO; values.len()];
+                for row in live.rows() {
+                    match values.get(row).rounded(rounding) {
+                        Ok(value) => rounded[row] = value,
+                        Err(error) => errors.record(row, error.into()),
+                    }
+                }
+                Self::Decimal(ExactColumn::from_decimals(rounded))
+            }
+            Self::Mixed(mut values) => {
+                for row in live.rows() {
+                    let amount = match &values[row] {
+                        value @ (ScalarValue::Decimal(_) | ScalarValue::Fraction(_)) => {
+                            value.as_number().expect("a number")
                         }
-                        other => other,
-                    })
-                    .collect(),
-            ),
+                        _ => continue,
+                    };
+                    match amount.rounded(rounding) {
+                        Ok(value) => values[row] = ScalarValue::Decimal(value),
+                        Err(error) => errors.record(row, error.into()),
+                    }
+                }
+                Self::Mixed(values)
+            }
             other => other,
         }
     }
@@ -400,6 +423,8 @@ pub fn try_execute(
             assessment_date: query.assessment_date,
             outputs,
             trace: BTreeMap::new(),
+            // Fast mode keeps no trace; member outputs run in explain mode.
+            instance_trace: BTreeMap::new(),
         });
     }
 
@@ -512,6 +537,27 @@ struct BulkEvaluator<'a> {
     /// Expression levels evaluated since the driver last reported them (see
     /// [`crate::depth::count_visits`]).
     visits: usize,
+}
+
+/// Explain's error for a judgment node that runs only inside a derived
+/// relation's predicate, which bulk never evaluates directly.
+fn outside_derived_relation(expr: &JudgmentExpr) -> EvalError {
+    match expr {
+        JudgmentExpr::RelationMember { relation, .. } => {
+            relation_member_outside_derived_relation(relation)
+        }
+        JudgmentExpr::RoleDerived { term, name } => {
+            relation_role_outside_derived_relation(*term, name)
+        }
+        JudgmentExpr::RelationAtom { .. } => {
+            relation_construct_outside_derived_relation("relation atom")
+        }
+        JudgmentExpr::Exists { .. } => relation_construct_outside_derived_relation("exists"),
+        JudgmentExpr::SameEntity { .. } => {
+            relation_construct_outside_derived_relation("term comparison")
+        }
+        _ => unreachable!("only nodes bound by a derived relation's predicate"),
+    }
 }
 
 impl<'a> BulkEvaluator<'a> {
@@ -672,7 +718,7 @@ impl<'a> BulkEvaluator<'a> {
     /// rows no earlier reference asked for.
     fn evaluate_scalar(&mut self, name: &str, mask: &RowMask) -> Flow<Scalars> {
         let pending = match self.scalar_cache.get(name) {
-            Some(cached) => mask.difference(&cached.computed),
+            Some(cached) => mask.difference(&cached.computed)?,
             None => mask.clone(),
         };
         if !pending.is_empty() && self.depth >= self.suspend_depth {
@@ -688,9 +734,9 @@ impl<'a> BulkEvaluator<'a> {
                 Some(cached) => {
                     cached
                         .values
-                        .assign_rows(&values, &pending.without(&errors));
+                        .assign_rows(&values, &pending.without(&errors)?)?;
                     cached.errors.absorb(errors);
-                    cached.computed = cached.computed.union(&pending);
+                    cached.computed = cached.computed.union(&pending)?;
                 }
                 None => {
                     self.scalar_cache.insert(
@@ -718,18 +764,19 @@ impl<'a> BulkEvaluator<'a> {
             }
             Err(error) => return Ok(self.fail_all(mask, error)),
         };
-        let (mut values, errors) = self.eval_scalar_expr(expr, mask)?;
+        let (mut values, mut errors) = self.eval_scalar_expr(expr, mask)?;
         // Opt-in output rounding, applied before caching so dependents and
         // direct outputs both see rounded values, as on the explain path.
         if let Some(rounding) = self.get_derived(name)?.rounding {
-            values = values.rounded(rounding);
+            let live = mask.without(&errors)?;
+            values = values.rounded(rounding, &live, &mut errors);
         }
         Ok((values, errors))
     }
 
     fn evaluate_judgment(&mut self, name: &str, mask: &RowMask) -> Flow<Judgments> {
         let pending = match self.judgment_cache.get(name) {
-            Some(cached) => mask.difference(&cached.computed),
+            Some(cached) => mask.difference(&cached.computed)?,
             None => mask.clone(),
         };
         if !pending.is_empty() && self.depth >= self.suspend_depth {
@@ -743,11 +790,11 @@ impl<'a> BulkEvaluator<'a> {
             let (values, errors) = self.compute_judgment(name, &pending)?;
             match self.judgment_cache.get_mut(name) {
                 Some(cached) => {
-                    for row in pending.without(&errors).rows() {
+                    for row in pending.without(&errors)?.rows() {
                         cached.values[row] = values[row];
                     }
                     cached.errors.absorb(errors);
-                    cached.computed = cached.computed.union(&pending);
+                    cached.computed = cached.computed.union(&pending)?;
                 }
                 None => {
                     self.judgment_cache.insert(
@@ -809,6 +856,17 @@ impl<'a> BulkEvaluator<'a> {
         (ScalarColumn::placeholder(self.len()), errors)
     }
 
+    /// Every row failing with explain's error for a read through a term
+    /// outside a derived relation's predicate. Kept out of `scalar_node`,
+    /// whose frame every nesting level pays for.
+    fn fail_role_read(&self, expr: &ScalarExpr, mask: &RowMask) -> Scalars {
+        let (ScalarExpr::RoleInput { term, name } | ScalarExpr::RoleDerived { term, name }) = expr
+        else {
+            unreachable!("only reads through a term")
+        };
+        self.fail_all(mask, relation_role_outside_derived_relation(*term, name))
+    }
+
     fn eval_scalar_expr(&mut self, expr: &'a ScalarExpr, mask: &RowMask) -> Flow<Scalars> {
         self.visits += 1;
         self.depth += 1;
@@ -827,65 +885,81 @@ impl<'a> BulkEvaluator<'a> {
                 if matches!(value, ScalarValue::Date(_)) {
                     return Err(unsupported("date literals").into());
                 }
-                Ok((ScalarColumn::broadcast(value, len), RowErrors::new()))
+                Ok((ScalarColumn::broadcast(value, len)?, RowErrors::new()))
+            }
+            ScalarExpr::InputForYear { .. } => {
+                Err(unsupported("selected-year input requires Explain").into())
             }
             ScalarExpr::Input(name) => self.eval_input(name, None, mask),
             ScalarExpr::InputOrElse { name, default } => self.eval_input(name, Some(default), mask),
             ScalarExpr::Derived(name) => self.evaluate_scalar(name, mask),
+            // Bulk evaluates rule bodies, which have no relation context: a
+            // qualified read runs only inside a derived relation's predicate,
+            // which bulk evaluates on the explain interpreter. Every row
+            // fails with explain's error, as for `relation_member`.
+            ScalarExpr::RoleInput { .. } | ScalarExpr::RoleDerived { .. } => {
+                Ok(self.fail_role_read(expr, mask))
+            }
             ScalarExpr::ParameterLookup { parameter, index } => {
                 self.eval_parameter_lookup(parameter, index, mask)
+            }
+            ScalarExpr::IntervalTable { table, op, input } => {
+                self.eval_interval_table(table, op, input, mask)
             }
             ScalarExpr::Add(items) => {
                 let mut errors = RowErrors::new();
                 let mut live = mask.clone();
-                let mut total = vec![Decimal::ZERO; len];
+                let mut total = ExactColumn::filled(len, Decimal::ZERO)?;
                 for item in items {
-                    let (values, next) = self.eval_decimal_operand(item, &live, &mut errors)?;
+                    let (values, next) = self.eval_number_operand(item, &live, &mut errors)?;
                     let mut overflow = RowErrors::new();
                     for row in next.rows() {
-                        match checked_add(total[row], values[row]) {
-                            Ok(sum) => total[row] = sum,
+                        match total.get(row).checked_add(&values.get(row)) {
+                            Ok(sum) => total.set(row, sum)?,
                             Err(error) => overflow.record(row, error.into()),
                         }
                     }
-                    live = next.without(&overflow);
+                    live = next.without(&overflow)?;
                     errors.absorb(overflow);
                 }
                 Ok((ScalarColumn::Decimal(total), errors))
             }
-            ScalarExpr::Sub(left, right) => self.eval_binary(left, right, mask, checked_sub),
-            ScalarExpr::Mul(left, right) => self.eval_binary(left, right, mask, checked_mul),
+            ScalarExpr::Sub(left, right) => {
+                self.eval_binary(left, right, mask, Number::checked_sub)
+            }
+            ScalarExpr::Mul(left, right) => {
+                self.eval_binary(left, right, mask, Number::checked_mul)
+            }
             ScalarExpr::Div(left, right) => {
                 // The divisor is evaluated, and checked for zero, before the
                 // dividend: a row with a zero divisor never reads the dividend.
                 let mut errors = RowErrors::new();
-                let (divisors, live) = self.eval_decimal_operand(right, mask, &mut errors)?;
+                let (divisors, live) = self.eval_number_operand(right, mask, &mut errors)?;
                 let mut zero = RowErrors::new();
                 for row in live.rows() {
-                    if divisors[row].is_zero() {
+                    if divisors.get(row).is_zero() {
                         zero.record(row, EvalError::DivisionByZero);
                     }
                 }
-                let live = live.without(&zero);
+                let live = live.without(&zero)?;
                 errors.absorb(zero);
-                let (dividends, live) = self.eval_decimal_operand(left, &live, &mut errors)?;
-                let mut quotients = vec![Decimal::ZERO; len];
+                let (dividends, live) = self.eval_number_operand(left, &live, &mut errors)?;
+                let mut quotients = ExactColumn::filled(len, Decimal::ZERO)?;
                 for row in live.rows() {
-                    match checked_div(dividends[row], divisors[row]) {
-                        Ok(quotient) => quotients[row] = quotient,
+                    match dividends.get(row).checked_div(&divisors.get(row)) {
+                        Ok(quotient) => quotients.set(row, quotient)?,
                         Err(error) => errors.record(row, error.into()),
                     }
                 }
                 Ok((ScalarColumn::Decimal(quotients), errors))
             }
-            ScalarExpr::Max(items) => {
-                self.eval_extremum(items, mask, "max", |candidate, best| candidate > best)
+            ScalarExpr::Max(items) => self.eval_extremum(items, mask, "max", |order| order.is_gt()),
+            ScalarExpr::Min(items) => self.eval_extremum(items, mask, "min", |order| order.is_lt()),
+            ScalarExpr::Ceil(value) => self.eval_unary(value, mask, Number::ceil),
+            ScalarExpr::Floor(value) => self.eval_unary(value, mask, Number::floor),
+            ScalarExpr::CalendarYearsToMonths { .. } => {
+                Err(unsupported("calendar_years_to_months").into())
             }
-            ScalarExpr::Min(items) => {
-                self.eval_extremum(items, mask, "min", |candidate, best| candidate < best)
-            }
-            ScalarExpr::Ceil(value) => self.eval_unary(value, mask, |value| value.ceil()),
-            ScalarExpr::Floor(value) => self.eval_unary(value, mask, |value| value.floor()),
             ScalarExpr::PeriodStart | ScalarExpr::PeriodEnd => {
                 Err(unsupported("period_start / period_end").into())
             }
@@ -897,15 +971,17 @@ impl<'a> BulkEvaluator<'a> {
                 mask,
                 EvalError::OverPeriodsOutsideLifetime(kind.as_call_name()),
             )),
-            ScalarExpr::CountRelated { .. } | ScalarExpr::SumRelated { .. } => {
-                self.eval_per_entity(expr, mask)
-            }
+            ScalarExpr::OnlyRelated { .. }
+            | ScalarExpr::CountRelated { .. }
+            | ScalarExpr::SumRelated { .. }
+            | ScalarExpr::ExtremeRelated { .. }
+            | ScalarExpr::SingleRelated { .. } => self.eval_per_entity(expr, mask),
             // The fallback of a `match` without `_`: every row that reaches it
             // fails with explain's error, and any failure sends the request to
             // explain, which names the rule.
             ScalarExpr::NoMatch { subject, patterns } => {
                 let (values, mut errors) = self.eval_scalar_expr(subject, mask)?;
-                for row in mask.without(&errors).rows() {
+                for row in mask.without(&errors)?.rows() {
                     errors.record(
                         row,
                         crate::engine::no_matching_arm(subject, &values.value_at(row), patterns),
@@ -919,16 +995,16 @@ impl<'a> BulkEvaluator<'a> {
                 else_expr,
             } => {
                 let (condition, mut errors) = self.eval_judgment_expr(condition, mask)?;
-                let live = mask.without(&errors);
+                let live = mask.without(&errors)?;
                 // An undetermined condition takes the else branch.
-                let then_rows = live.filter(|row| condition[row].is_holds());
-                let else_rows = live.difference(&then_rows);
+                let then_rows = live.filter(|row| condition[row].is_holds())?;
+                let else_rows = live.difference(&then_rows)?;
                 let (then_values, then_errors) = self.eval_scalar_expr(then_expr, &then_rows)?;
                 let (else_values, else_errors) = self.eval_scalar_expr(else_expr, &else_rows)?;
                 errors.absorb(then_errors);
                 errors.absorb(else_errors);
                 Ok((
-                    ScalarColumn::select(&then_rows, then_values, &else_rows, else_values),
+                    ScalarColumn::select(&then_rows, then_values, &else_rows, else_values)?,
                     errors,
                 ))
             }
@@ -938,19 +1014,19 @@ impl<'a> BulkEvaluator<'a> {
     /// Evaluate `expr` for the rows in `mask` and read it as numbers. Returns
     /// the numbers and the rows still live afterwards; failures land in
     /// `errors`.
-    fn eval_decimal_operand(
+    fn eval_number_operand(
         &mut self,
         expr: &'a ScalarExpr,
         mask: &RowMask,
         errors: &mut RowErrors,
-    ) -> Flow<(Vec<Decimal>, RowMask)> {
+    ) -> Flow<(ExactColumn, RowMask)> {
         let (column, operand_errors) = self.eval_scalar_expr(expr, mask)?;
-        let mut live = mask.without(&operand_errors);
+        let mut live = mask.without(&operand_errors)?;
         errors.absorb(operand_errors);
         let mut conversion_errors = RowErrors::new();
-        let values = column.decimals(&live, &mut conversion_errors);
+        let values = column.numbers(&live, &mut conversion_errors)?;
         if !conversion_errors.is_empty() {
-            live = live.without(&conversion_errors);
+            live = live.without(&conversion_errors)?;
             errors.absorb(conversion_errors);
         }
         Ok((values, live))
@@ -961,15 +1037,15 @@ impl<'a> BulkEvaluator<'a> {
         left: &'a ScalarExpr,
         right: &'a ScalarExpr,
         mask: &RowMask,
-        operation: impl Fn(Decimal, Decimal) -> Result<Decimal, ArithmeticError>,
+        operation: impl Fn(&Number, &Number) -> Result<Number, ArithmeticError>,
     ) -> Flow<Scalars> {
         let mut errors = RowErrors::new();
-        let (left, live) = self.eval_decimal_operand(left, mask, &mut errors)?;
-        let (right, live) = self.eval_decimal_operand(right, &live, &mut errors)?;
-        let mut values = vec![Decimal::ZERO; self.len()];
+        let (left, live) = self.eval_number_operand(left, mask, &mut errors)?;
+        let (right, live) = self.eval_number_operand(right, &live, &mut errors)?;
+        let mut values = ExactColumn::filled(self.len(), Decimal::ZERO)?;
         for row in live.rows() {
-            match operation(left[row], right[row]) {
-                Ok(value) => values[row] = value,
+            match operation(&left.get(row), &right.get(row)) {
+                Ok(value) => values.set(row, value)?,
                 Err(error) => errors.record(row, error.into()),
             }
         }
@@ -980,13 +1056,13 @@ impl<'a> BulkEvaluator<'a> {
         &mut self,
         value: &'a ScalarExpr,
         mask: &RowMask,
-        operation: impl Fn(Decimal) -> Decimal,
+        operation: impl Fn(&Number) -> Number,
     ) -> Flow<Scalars> {
         let mut errors = RowErrors::new();
-        let (values, live) = self.eval_decimal_operand(value, mask, &mut errors)?;
-        let mut result = vec![Decimal::ZERO; self.len()];
+        let (values, live) = self.eval_number_operand(value, mask, &mut errors)?;
+        let mut result = ExactColumn::filled(self.len(), Decimal::ZERO)?;
         for row in live.rows() {
-            result[row] = operation(values[row]);
+            result.set(row, operation(&values.get(row)))?;
         }
         Ok((ScalarColumn::Decimal(result), errors))
     }
@@ -996,7 +1072,7 @@ impl<'a> BulkEvaluator<'a> {
         items: &'a [ScalarExpr],
         mask: &RowMask,
         function: &str,
-        replaces: impl Fn(Decimal, Decimal) -> bool,
+        replaces: impl Fn(std::cmp::Ordering) -> bool,
     ) -> Flow<Scalars> {
         let Some((first, rest)) = items.split_first() else {
             return Ok(self.fail_all(
@@ -1005,13 +1081,14 @@ impl<'a> BulkEvaluator<'a> {
             ));
         };
         let mut errors = RowErrors::new();
-        let (mut best, mut live) = self.eval_decimal_operand(first, mask, &mut errors)?;
+        let (mut best, mut live) = self.eval_number_operand(first, mask, &mut errors)?;
         for item in rest {
-            let (candidates, next) = self.eval_decimal_operand(item, &live, &mut errors)?;
+            let (candidates, next) = self.eval_number_operand(item, &live, &mut errors)?;
             live = next;
             for row in live.rows() {
-                if replaces(candidates[row], best[row]) {
-                    best[row] = candidates[row];
+                let candidate = candidates.get(row);
+                if replaces(candidate.rank(&best.get(row))) {
+                    best.set(row, candidate)?;
                 }
             }
         }
@@ -1049,7 +1126,7 @@ impl<'a> BulkEvaluator<'a> {
             }
             entries.push((row, value));
         }
-        Ok((ScalarColumn::from_entries(self.len(), entries), errors))
+        Ok((ScalarColumn::from_entries(self.len(), entries)?, errors))
     }
 
     fn eval_parameter_lookup(
@@ -1059,7 +1136,7 @@ impl<'a> BulkEvaluator<'a> {
         mask: &RowMask,
     ) -> Flow<Scalars> {
         let (keys, mut errors) = self.eval_scalar_expr(index, mask)?;
-        let live = mask.without(&errors);
+        let live = mask.without(&errors)?;
         let definition = self.program.parameters.get(parameter);
         let version = definition.and_then(|definition| {
             definition
@@ -1099,7 +1176,36 @@ impl<'a> BulkEvaluator<'a> {
             }
             entries.push((row, value.clone()));
         }
-        Ok((ScalarColumn::from_entries(self.len(), entries), errors))
+        Ok((ScalarColumn::from_entries(self.len(), entries)?, errors))
+    }
+
+    fn eval_interval_table(
+        &mut self,
+        name: &str,
+        op: &IntervalTableOp,
+        input: &'a ScalarExpr,
+        mask: &RowMask,
+    ) -> Flow<Scalars> {
+        let mut errors = RowErrors::new();
+        let (values, live) = self.eval_number_operand(input, mask, &mut errors)?;
+        let table = self
+            .program
+            .interval_tables
+            .get(name)
+            .ok_or_else(|| EvalError::UnknownIntervalTable(name.to_string()))
+            .and_then(|table| table.prepare::<Number>(op, self.period.start));
+        let mut entries = Vec::with_capacity(live.count());
+        for row in live.rows() {
+            let read = table.as_ref().map_err(EvalError::clone);
+            match read.and_then(|table| table.read(&values.get(row))) {
+                Ok((_, TableValue::Date(_))) => {
+                    return Err(unsupported("date values").into());
+                }
+                Ok((_, value)) => entries.push((row, value.into())),
+                Err(error) => errors.record(row, error),
+            }
+        }
+        Ok((ScalarColumn::from_entries(self.len(), entries)?, errors))
     }
 
     /// Relation aggregations visit each row's related entities, so they run
@@ -1121,7 +1227,7 @@ impl<'a> BulkEvaluator<'a> {
                 Err(error) => errors.record(row, error),
             }
         }
-        Ok((ScalarColumn::from_entries(self.len(), entries), errors))
+        Ok((ScalarColumn::from_entries(self.len(), entries)?, errors))
     }
 
     fn eval_judgment_expr(&mut self, expr: &'a JudgmentExpr, mask: &RowMask) -> Flow<Judgments> {
@@ -1140,17 +1246,22 @@ impl<'a> BulkEvaluator<'a> {
         match expr {
             JudgmentExpr::Comparison { left, op, right } => {
                 let (left, mut errors) = self.eval_scalar_expr(left, mask)?;
-                let live = mask.without(&errors);
+                let live = mask.without(&errors)?;
                 let (right, right_errors) = self.eval_scalar_expr(right, &live)?;
-                let live = live.without(&right_errors);
+                let live = live.without(&right_errors)?;
                 errors.absorb(right_errors);
-                let outcomes = compare_columns(&left, *op, &right, &live, &mut errors);
+                let outcomes = compare_columns(&left, *op, &right, &live, &mut errors)?;
                 Ok((outcomes, errors))
             }
             JudgmentExpr::Derived(name) => self.evaluate_judgment(name, mask),
-            JudgmentExpr::RelationMember { relation, .. } => {
-                let (_, errors) =
-                    self.fail_all(mask, relation_member_outside_derived_relation(relation));
+            // As for a qualified read in `scalar_node`, every row fails with
+            // explain's error.
+            JudgmentExpr::RelationMember { .. }
+            | JudgmentExpr::RoleDerived { .. }
+            | JudgmentExpr::RelationAtom { .. }
+            | JudgmentExpr::Exists { .. }
+            | JudgmentExpr::SameEntity { .. } => {
+                let (_, errors) = self.fail_all(mask, outside_derived_relation(expr));
                 Ok((vec![JudgmentOutcome::NotHolds; len], errors))
             }
             JudgmentExpr::And(items) => {
@@ -1197,7 +1308,7 @@ impl<'a> BulkEvaluator<'a> {
                 break;
             }
             let (values, item_errors) = self.eval_judgment_expr(item, &pending)?;
-            let live = pending.without(&item_errors);
+            let live = pending.without(&item_errors)?;
             errors.absorb(item_errors);
             pending = live.filter(|row| {
                 let value = values[row];
@@ -1210,7 +1321,7 @@ impl<'a> BulkEvaluator<'a> {
                     }
                     true
                 }
-            });
+            })?;
         }
         for row in pending.rows() {
             if undetermined[row] {
@@ -1230,7 +1341,7 @@ fn compare_columns(
     right: &ScalarColumn,
     live: &RowMask,
     errors: &mut RowErrors,
-) -> Vec<JudgmentOutcome> {
+) -> Result<Vec<JudgmentOutcome>, EvalError> {
     let mut outcomes = vec![JudgmentOutcome::NotHolds; left.len()];
     let outcome = |holds: bool| {
         if holds {
@@ -1239,19 +1350,18 @@ fn compare_columns(
             JudgmentOutcome::NotHolds
         }
     };
-    let numeric = |left: Decimal, right: Decimal| match op {
-        ComparisonOp::Lt => left < right,
-        ComparisonOp::Lte => left <= right,
-        ComparisonOp::Gt => left > right,
-        ComparisonOp::Gte => left >= right,
-        ComparisonOp::Eq => left == right,
-        ComparisonOp::Ne => left != right,
+    let numeric = |order: std::cmp::Ordering| match op {
+        ComparisonOp::Lt => order.is_lt(),
+        ComparisonOp::Lte => order.is_le(),
+        ComparisonOp::Gt => order.is_gt(),
+        ComparisonOp::Gte => order.is_ge(),
+        ComparisonOp::Eq => order.is_eq(),
+        ComparisonOp::Ne => order.is_ne(),
     };
     match (left, right) {
         (ScalarColumn::Integer(left), ScalarColumn::Integer(right)) => {
             for row in live.rows() {
-                outcomes[row] =
-                    outcome(numeric(Decimal::from(left[row]), Decimal::from(right[row])));
+                outcomes[row] = outcome(numeric(left[row].cmp(&right[row])));
             }
         }
         (
@@ -1259,10 +1369,10 @@ fn compare_columns(
             ScalarColumn::Integer(_) | ScalarColumn::Decimal(_),
         ) => {
             let mut ignored = RowErrors::new();
-            let left = left.decimals(live, &mut ignored);
-            let right = right.decimals(live, &mut ignored);
+            let left = left.numbers(live, &mut ignored)?;
+            let right = right.numbers(live, &mut ignored)?;
             for row in live.rows() {
-                outcomes[row] = outcome(numeric(left[row], right[row]));
+                outcomes[row] = outcome(numeric(left.get(row).cmp(&right.get(row))));
             }
         }
         _ => {
@@ -1274,5 +1384,5 @@ fn compare_columns(
             }
         }
     }
-    outcomes
+    Ok(outcomes)
 }

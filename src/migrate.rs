@@ -378,156 +378,145 @@ fn base_fact_name(base: &Value) -> Option<String> {
     }
 }
 
-/// Replace the formula of `rule`'s `versions[index]` in RuleSpec source text,
-/// preserving everything else byte-for-byte. Handles block (`|-`) and inline
-/// scalars. Returns None if the site cannot be located unambiguously.
+fn formula_slot<'a>(
+    document: &'a mut serde_yaml::Value,
+    rule: &str,
+    index: usize,
+) -> Option<&'a mut serde_yaml::Value> {
+    let mut rules = document
+        .get_mut("rules")?
+        .as_sequence_mut()?
+        .iter_mut()
+        .filter(|item| item["name"].as_str() == Some(rule));
+    let item = rules.next()?;
+    if rules.next().is_some() {
+        return None;
+    }
+    let has_versions = item
+        .get("versions")
+        .and_then(serde_yaml::Value::as_sequence)
+        .is_some_and(|versions| !versions.is_empty());
+    let version = if has_versions {
+        item.get_mut("versions")?.get_mut(index)?
+    } else if index == 0 {
+        // Without versions, the rule itself holds its only formula.
+        item
+    } else {
+        return None;
+    };
+    version.get_mut("formula")
+}
+
+/// Read the decoded scalar at the same parsed position used for replacement.
+pub fn extract_version_formula(source: &str, rule: &str, version_index: usize) -> Option<String> {
+    let mut document = serde_yaml::from_str(source).ok()?;
+    let slot = formula_slot(&mut document, rule, version_index)?;
+    Some(slot.as_str()?.to_owned())
+}
+
+/// [`edit_version_formula`] without the reason for a refusal.
 pub fn replace_version_formula(
     source: &str,
     rule: &str,
     version_index: usize,
     replacement: &str,
 ) -> Option<String> {
-    let lines: Vec<&str> = source.lines().collect();
-    let rule_marker = format!("- name: {rule}");
-    let rule_start = lines
-        .iter()
-        .position(|line| line.trim_start().trim_end() == rule_marker)?;
-    let rule_indent = indent_of(lines[rule_start]);
-    let rule_end = (rule_start + 1..lines.len())
-        .find(|&i| {
-            let line = lines[i];
-            !line.trim().is_empty()
-                && indent_of(line) <= rule_indent
-                && line.trim_start().starts_with("- ")
-        })
-        .unwrap_or(lines.len());
+    edit_version_formula(source, rule, version_index, replacement).ok()
+}
 
-    // The index-th `- effective_from` item inside this rule's versions list.
-    let mut seen = 0usize;
-    let mut version_start = None;
-    for i in rule_start + 1..rule_end {
-        if lines[i].trim_start().starts_with("- effective_from") {
-            if seen == version_index {
-                version_start = Some(i);
-                break;
+/// Replace one formula in the source text and keep all other text, comments
+/// included. The error is the reason to leave the site for hands.
+pub fn edit_version_formula(
+    source: &str,
+    rule: &str,
+    version_index: usize,
+    replacement: &str,
+) -> Result<String, &'static str> {
+    match find_formula_edit(source, rule, version_index, replacement) {
+        Some((edited, false)) => Ok(edited),
+        Some((_, true)) => Err("the text to replace holds a comment"),
+        None => Err(
+            "no edit of the text changes this formula alone; it may wrap over lines or hold an anchor still in use",
+        ),
+    }
+}
+
+/// serde_yaml gives us values without source spans. Try local scalar edits,
+/// accepting only the one that reproduces the entire intended YAML tree.
+/// In particular, edits to an anchor must never change another formula.
+/// The flag says whether the replaced text holds a comment, which the parsed
+/// trees can't show.
+fn find_formula_edit(
+    source: &str,
+    rule: &str,
+    version_index: usize,
+    replacement: &str,
+) -> Option<(String, bool)> {
+    let mut expected = serde_yaml::from_str(source).ok()?;
+    let slot = formula_slot(&mut expected, rule, version_index)?;
+    let old = std::mem::replace(slot, serde_yaml::Value::String(replacement.to_owned()));
+    let quoted = serde_json::to_string(replacement).ok()?;
+    for (offset, _) in source.match_indices("formula") {
+        let tail = source[offset + "formula".len()..].trim_start_matches(['\'', '"', ' ']);
+        let Some(value) = tail.strip_prefix(':') else {
+            continue;
+        };
+        let prefix = &source[..source.len() - value.len()];
+        let edit = |end: usize, scalar: &str| {
+            let candidate = format!("{prefix} {scalar}{}", &value[end..]);
+            let parsed: serde_yaml::Value = serde_yaml::from_str(&candidate).ok()?;
+            // The formula language has `#` comments and `"""` blocks too.
+            let comment = [&value[..end], old.as_str().unwrap_or_default()]
+                .iter()
+                .any(|text| text.contains('#') || text.contains("\"\"\""));
+            (parsed == expected).then_some((candidate, comment))
+        };
+
+        let mut lines = value.lines();
+        let first = lines.next().unwrap_or_default();
+        // Stop before a comment that follows the whole formula, to keep it.
+        let before_comment = first
+            .match_indices('#')
+            .map(|(i, _)| &first[..i])
+            .find(|text| {
+                serde_yaml::from_str::<serde_yaml::Value>(text).is_ok_and(|scalar| scalar == old)
+            });
+        let mut end = before_comment.map_or(first.len(), |text| text.trim_end().len());
+        let header = first.split('#').next()?.trim_end();
+        if header.ends_with(['|', '>', '-', '+']) {
+            let before = source[..offset].rsplit('\n').next()?;
+            let indent = before.trim_end_matches(['\'', '"']).len();
+            let mut pos = 0;
+            for line in lines {
+                pos += value[pos..].find('\n')? + 1;
+                if line.trim_matches(' ').is_empty() {
+                    continue;
+                }
+                if indent_of(line) <= indent {
+                    break;
+                }
+                end = pos + line.len();
             }
-            seen += 1;
+        }
+        if let Some(result) = edit(end, replacement) {
+            return Some(result);
+        }
+        // A comma in exactly_one requires quoting in a flow mapping.
+        let line = first.get(..end).unwrap_or(first);
+        for (i, _) in line.match_indices([',', '}']) {
+            if let Some(result) = edit(first[..i].trim_end().len(), &quoted) {
+                return Some(result);
+            }
+        }
+        if let Some(result) = edit(end, &quoted) {
+            return Some(result);
         }
     }
-    let version_start = version_start?;
-    let version_indent = indent_of(lines[version_start]);
-    let version_end = (version_start + 1..rule_end)
-        .find(|&i| {
-            let line = lines[i];
-            !line.trim().is_empty() && indent_of(line) <= version_indent
-        })
-        .unwrap_or(rule_end);
-
-    let formula_line =
-        (version_start..version_end).find(|&i| lines[i].trim_start().starts_with("formula:"))?;
-    let key_indent = indent_of(lines[formula_line]);
-    let is_block = lines[formula_line].trim_end().ends_with("|-")
-        || lines[formula_line].trim_end().ends_with('|');
-    let block_end = if is_block {
-        (formula_line + 1..version_end)
-            .find(|&i| {
-                let line = lines[i];
-                !line.trim().is_empty() && indent_of(line) <= key_indent
-            })
-            .unwrap_or(version_end)
-    } else {
-        formula_line + 1
-    };
-
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
-    out.extend(lines[..formula_line].iter().map(|s| s.to_string()));
-    out.push(format!("{}formula: {replacement}", " ".repeat(key_indent)));
-    out.extend(lines[block_end..].iter().map(|s| s.to_string()));
-    let mut joined = out.join("\n");
-    if source.ends_with('\n') {
-        joined.push('\n');
-    }
-    Some(joined)
+    None
 }
 
 fn indent_of(line: &str) -> usize {
     line.len() - line.trim_start().len()
-}
-
-/// Extract the formula source of `rule`'s `versions[index]` verbatim.
-pub fn extract_version_formula(source: &str, rule: &str, version_index: usize) -> Option<String> {
-    let lines: Vec<&str> = source.lines().collect();
-    let rule_marker = format!("- name: {rule}");
-    let rule_start = lines
-        .iter()
-        .position(|line| line.trim_start().trim_end() == rule_marker)?;
-    let rule_indent = indent_of(lines[rule_start]);
-    let rule_end = (rule_start + 1..lines.len())
-        .find(|&i| {
-            let line = lines[i];
-            !line.trim().is_empty()
-                && indent_of(line) <= rule_indent
-                && line.trim_start().starts_with("- ")
-        })
-        .unwrap_or(lines.len());
-    let mut seen = 0usize;
-    let mut version_start = None;
-    for i in rule_start + 1..rule_end {
-        if lines[i].trim_start().starts_with("- effective_from") {
-            if seen == version_index {
-                version_start = Some(i);
-                break;
-            }
-            seen += 1;
-        }
-    }
-    let version_start = version_start?;
-    let version_indent = indent_of(lines[version_start]);
-    let version_end = (version_start + 1..rule_end)
-        .find(|&i| {
-            let line = lines[i];
-            !line.trim().is_empty() && indent_of(line) <= version_indent
-        })
-        .unwrap_or(rule_end);
-    let formula_line =
-        (version_start..version_end).find(|&i| lines[i].trim_start().starts_with("formula:"))?;
-    let key_indent = indent_of(lines[formula_line]);
-    let trimmed = lines[formula_line].trim_start();
-    if trimmed.trim_end().ends_with("|-") || trimmed.trim_end().ends_with('|') {
-        let block_end = (formula_line + 1..version_end)
-            .find(|&i| {
-                let line = lines[i];
-                !line.trim().is_empty() && indent_of(line) <= key_indent
-            })
-            .unwrap_or(version_end);
-        let body: Vec<&str> = lines[formula_line + 1..block_end].iter().copied().collect();
-        let strip = body
-            .iter()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| indent_of(line))
-            .min()
-            .unwrap_or(0);
-        Some(
-            body.iter()
-                .map(|line| {
-                    if line.len() >= strip {
-                        &line[strip..]
-                    } else {
-                        line.trim_start()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
-    } else {
-        Some(
-            trimmed
-                .trim_start_matches("formula:")
-                .trim()
-                .trim_matches('"')
-                .to_string(),
-        )
-    }
 }
 
 /// Behavioral equivalence report for one rewrite.
@@ -1004,6 +993,7 @@ fn execution_evidence_contested(
     };
     let collector = EvidenceCollector {
         model,
+        derived_sources: derived_data_sources(model),
         filters: crate::relation_typing::filtered_entities(model),
         trusted,
         contest,
@@ -1057,21 +1047,8 @@ fn execution_evidence_contested(
 fn untrusted_filter_hints(model: &crate::model::Program) -> Vec<String> {
     let trusted = trusted_filter_kinds(model);
     let consistent = consistent_derivations(model);
-    let data_source = |relation: &str| {
-        let mut name = relation.to_string();
-        let mut visited = std::collections::BTreeSet::new();
-        while let Some(derivation) = model
-            .relations
-            .get(&name)
-            .and_then(|schema| schema.derivation.as_ref())
-        {
-            if !visited.insert(name.clone()) {
-                return None;
-            }
-            name = derivation.source_relation.clone();
-        }
-        Some(name)
-    };
+    let data_sources = chain_bottoms(model);
+    let data_source = |relation: &str| data_sources.get(relation).copied().flatten();
     let evaluated = model
         .derived
         .values()
@@ -1108,6 +1085,74 @@ fn untrusted_filter_hints(model: &crate::model::Program) -> Vec<String> {
         .collect()
 }
 
+/// The relation at the bottom of each relation's chain of sources (a data
+/// relation, or a name the program does not declare), or none for a chain
+/// that cycles or reaches a path. A path has no unique physical source.
+/// Each chain is followed once, however many relations share it.
+fn chain_bottoms(model: &crate::model::Program) -> std::collections::BTreeMap<&str, Option<&str>> {
+    use crate::relation_typing::ChainStep;
+    crate::relation_typing::follow_chains(
+        model.relations.keys().map(String::as_str),
+        None,
+        |name| match model
+            .relations
+            .get(name)
+            .and_then(|schema| schema.derivation.as_ref())
+        {
+            Some(derivation) => match derivation.source_relation.as_deref() {
+                Some(source) if derivation.source_path.is_none() => ChainStep::Next(source),
+                _ => ChainStep::End(None),
+            },
+            None => ChainStep::End(Some(name)),
+        },
+    )
+}
+
+type DerivedDataSources<'a> = std::collections::BTreeMap<&'a str, Option<(&'a str, usize, usize)>>;
+
+/// For each derived relation, the data relation an aggregate over it reads
+/// and the slots it reads it with: the relation's own derivation slots,
+/// carried down a chain whose every derived link traverses its source with
+/// those same slots. A link with other slots, a source the program does not
+/// declare, a path, or a cycle leaves it unresolved. Each chain is followed once.
+fn derived_data_sources(model: &crate::model::Program) -> DerivedDataSources<'_> {
+    use crate::relation_typing::ChainStep;
+    let derived = model
+        .relations
+        .iter()
+        .filter(|(_, schema)| schema.derivation.is_some())
+        .map(|(name, _)| name.as_str());
+    crate::relation_typing::follow_chains(derived, None, |name| {
+        let Some(derivation) = model
+            .relations
+            .get(name)
+            .and_then(|schema| schema.derivation.as_ref())
+        else {
+            return ChainStep::End(None);
+        };
+        // A path joins pairs, so no one physical data relation can supply
+        // migration evidence for an aggregate over its result.
+        let Some(source_relation) = derivation
+            .source_relation
+            .as_deref()
+            .filter(|_| derivation.source_path.is_none())
+        else {
+            return ChainStep::End(None);
+        };
+        let slots = (derivation.current_slot, derivation.related_slot);
+        match model.relations.get(source_relation) {
+            None => ChainStep::End(None),
+            Some(source) => match &source.derivation {
+                None => ChainStep::End(Some((source_relation, slots.0, slots.1))),
+                Some(next) if (next.current_slot, next.related_slot) == slots => {
+                    ChainStep::Next(source_relation)
+                }
+                Some(_) => ChainStep::End(None),
+            },
+        }
+    })
+}
+
 /// Filtered entity -> the physical kind of the ids it is queried with, for
 /// names every defining derivation agrees on through consistent source
 /// chains. A filter of a filter resolves to the innermost kind.
@@ -1115,6 +1160,7 @@ fn trusted_filter_kinds(
     model: &crate::model::Program,
 ) -> std::collections::BTreeMap<String, String> {
     let consistent = consistent_derivations(model);
+    let slot_kinds = crate::relation_typing::EffectiveSlotEntities::new(model);
     let mut direct = std::collections::BTreeMap::<String, Option<String>>::new();
     for (name, schema) in &model.relations {
         let Some(derivation) = &schema.derivation else {
@@ -1126,7 +1172,8 @@ fn trusted_filter_kinds(
         let kind = consistent
             .contains(name)
             .then(|| {
-                crate::relation_typing::effective_slot_entities(model, name)
+                slot_kinds
+                    .get(name)
                     .and_then(|kinds| kinds.get(derivation.current_slot).cloned())
             })
             .flatten();
@@ -1139,34 +1186,16 @@ fn trusted_filter_kinds(
             })
             .or_insert(kind);
     }
-    direct
-        .keys()
-        .filter_map(|entity| {
-            let mut kind = entity.clone();
-            let mut visited = std::collections::BTreeSet::new();
-            loop {
-                let Some(entry) = direct.get(&kind) else {
-                    return Some((entity.clone(), kind));
-                };
-                let next = entry.clone()?;
-                if next == kind {
-                    return Some((entity.clone(), kind));
-                }
-                if !visited.insert(kind.clone()) {
-                    return None;
-                }
-                kind = next;
-            }
-        })
-        .collect()
+    crate::relation_typing::innermost_kinds(&direct)
 }
 
-/// Derived relations whose declared kinds agree with their source's, and
-/// whose slots match a derived source's, all the way down their source chain:
-/// a filter that declares nothing still inherits whatever an ancestor
-/// declares, so one contradicting ancestor poisons every derived relation
-/// above it. A cyclic chain is never consistent.
+/// Derived relations whose source edges agree on kinds and direction all the
+/// way through their source graph. Single-source filters inherit kinds and
+/// preserve their source's direction; paths check each junction and their
+/// declared endpoints. One inconsistent source or a cycle makes every
+/// derivation reaching it inconsistent.
 fn consistent_derivations(model: &crate::model::Program) -> std::collections::BTreeSet<String> {
+    let slot_kinds = crate::relation_typing::EffectiveSlotEntities::new(model);
     let locally_consistent = |name: &str| {
         let Some(schema) = model.relations.get(name) else {
             return false;
@@ -1174,43 +1203,118 @@ fn consistent_derivations(model: &crate::model::Program) -> std::collections::BT
         let Some(derivation) = schema.derivation.as_ref() else {
             return true;
         };
+        if let Some(path) = &derivation.source_path {
+            // Path declarations cannot define a filtered entity. Their own
+            // kinds and each junction still have to agree before any source
+            // chain that reaches them can be trusted.
+            if schema.arity != 2
+                || derivation.slot_entities.len() != 2
+                || derivation.current_slot >= 2
+                || derivation.related_slot >= 2
+                || derivation.current_slot == derivation.related_slot
+                || path.is_empty()
+                || derivation.entity.is_some()
+                || derivation.member_relation.is_some()
+                || (!schema.slot_entities.is_empty()
+                    && schema.slot_entities != derivation.slot_entities)
+            {
+                return false;
+            }
+            let mut previous = derivation.slot_entities.get(derivation.current_slot);
+            for step in path {
+                let Some(source) = model.relations.get(&step.relation) else {
+                    return false;
+                };
+                if source.arity != 2
+                    || step.from_slot >= 2
+                    || step.to_slot >= 2
+                    || step.from_slot == step.to_slot
+                    || source.derivation.as_ref().is_some_and(|source| {
+                        (step.from_slot, step.to_slot) != (source.current_slot, source.related_slot)
+                    })
+                {
+                    return false;
+                }
+                let Some(kinds) = slot_kinds.get(&step.relation) else {
+                    return false;
+                };
+                if previous != kinds.get(step.from_slot) {
+                    return false;
+                }
+                previous = kinds.get(step.to_slot);
+            }
+            return previous == derivation.slot_entities.get(derivation.related_slot);
+        }
+        let Some(source_relation) = derivation.source_relation.as_deref() else {
+            return false;
+        };
         if let Some(source) = model
             .relations
-            .get(&derivation.source_relation)
+            .get(source_relation)
             .and_then(|source| source.derivation.as_ref())
             && (source.current_slot, source.related_slot)
                 != (derivation.current_slot, derivation.related_slot)
         {
             return false;
         }
-        let source =
-            crate::relation_typing::effective_slot_entities(model, &derivation.source_relation);
+        let source = slot_kinds.get(source_relation);
         let agrees = |declared: &Vec<String>| {
-            declared.is_empty() || source.as_ref().is_some_and(|source| source == declared)
+            declared.is_empty() || source.is_some_and(|source| source == declared.as_slice())
         };
         agrees(&derivation.slot_entities) && agrees(&schema.slot_entities)
+    };
+    let has_paths = model.relations.values().any(|schema| {
+        schema
+            .derivation
+            .as_ref()
+            .is_some_and(|derivation| derivation.source_path.is_some())
+    });
+    let consistent = if has_paths {
+        crate::relation_typing::all_source_edges(
+            model.relations.keys().map(String::as_str),
+            |name| {
+                if !locally_consistent(name) {
+                    return None;
+                }
+                Some(
+                    model
+                        .relations
+                        .get(name)
+                        .and_then(|schema| schema.derivation.as_ref())
+                        .map(|derivation| derivation.source_relations().collect())
+                        .unwrap_or_default(),
+                )
+            },
+        )
+    } else {
+        // Keep the original single-successor walk for legacy programs. Its
+        // shared path buffer avoids one successor allocation per relation.
+        use crate::relation_typing::ChainStep;
+        crate::relation_typing::follow_chains(
+            model.relations.keys().map(String::as_str),
+            false,
+            |name| {
+                if !locally_consistent(name) {
+                    return ChainStep::End(false);
+                }
+                match model
+                    .relations
+                    .get(name)
+                    .and_then(|schema| schema.derivation.as_ref())
+                {
+                    Some(derivation) => match derivation.source_relation.as_deref() {
+                        Some(source) => ChainStep::Next(source),
+                        None => ChainStep::End(false),
+                    },
+                    None => ChainStep::End(true),
+                }
+            },
+        )
     };
     model
         .relations
         .iter()
-        .filter(|(_, schema)| schema.derivation.is_some())
-        .filter(|(name, _)| {
-            let mut current = name.to_string();
-            let mut visited = std::collections::BTreeSet::new();
-            loop {
-                if !visited.insert(current.clone()) || !locally_consistent(&current) {
-                    return false;
-                }
-                match model
-                    .relations
-                    .get(&current)
-                    .and_then(|schema| schema.derivation.as_ref())
-                {
-                    Some(derivation) => current = derivation.source_relation.clone(),
-                    None => return true,
-                }
-            }
-        })
+        .filter(|(name, schema)| schema.derivation.is_some() && consistent[name.as_str()])
         .map(|(name, _)| name.clone())
         .collect()
 }
@@ -1222,6 +1326,8 @@ const CONTESTED: &str = "\u{1}contested";
 
 struct EvidenceCollector<'a> {
     model: &'a crate::model::Program,
+    /// [`derived_data_sources`] of the model, resolved once.
+    derived_sources: DerivedDataSources<'a>,
     filters: std::collections::BTreeSet<String>,
     trusted: std::collections::BTreeMap<String, String>,
     contest: std::collections::BTreeSet<String>,
@@ -1252,24 +1358,14 @@ impl EvidenceCollector<'_> {
         current_slot: usize,
         related_slot: usize,
     ) -> Option<(String, usize, usize)> {
-        let mut name = relation.to_string();
-        let mut slots = (current_slot, related_slot);
-        let mut visited = std::collections::BTreeSet::new();
-        loop {
-            if !visited.insert(name.clone()) {
-                return None;
-            }
-            let schema = self.model.relations.get(&name)?;
-            let Some(derivation) = &schema.derivation else {
-                return Some((name, slots.0, slots.1));
-            };
-            let derivation_slots = (derivation.current_slot, derivation.related_slot);
-            if name != relation && derivation_slots != slots {
-                return None;
-            }
-            slots = derivation_slots;
-            name = derivation.source_relation.clone();
+        let schema = self.model.relations.get(relation)?;
+        if schema.derivation.is_none() {
+            return Some((relation.to_string(), current_slot, related_slot));
         }
+        // A derived relation is read with its derivation's slots whatever
+        // slots the aggregate names, so its data source is the relation's own.
+        let (source, current, related) = self.derived_sources.get(relation).copied().flatten()?;
+        Some((source.to_string(), current, related))
     }
 
     /// The kind of the related ids: the agreed physical entity of every rule
@@ -1341,6 +1437,20 @@ impl EvidenceCollector<'_> {
     fn scalar(&self, expr: &crate::model::ScalarExpr, entity: Option<&str>, slots: &mut Evidence) {
         use crate::model::ScalarExpr;
         match expr {
+            ScalarExpr::OnlyRelated {
+                relation,
+                current_slot,
+                related_slot,
+                value,
+            } => self.aggregate(
+                relation,
+                *current_slot,
+                *related_slot,
+                Some(value),
+                None,
+                entity,
+                slots,
+            ),
             ScalarExpr::CountRelated {
                 relation,
                 current_slot,
@@ -1361,6 +1471,21 @@ impl EvidenceCollector<'_> {
                 related_slot,
                 value,
                 where_clause,
+            }
+            | ScalarExpr::ExtremeRelated {
+                relation,
+                current_slot,
+                related_slot,
+                value,
+                where_clause,
+                ..
+            }
+            | ScalarExpr::SingleRelated {
+                relation,
+                current_slot,
+                related_slot,
+                value,
+                where_clause,
             } => self.aggregate(
                 relation,
                 *current_slot,
@@ -1371,8 +1496,12 @@ impl EvidenceCollector<'_> {
                 slots,
             ),
             ScalarExpr::ParameterLookup { index, .. }
+            | ScalarExpr::IntervalTable { input: index, .. }
             | ScalarExpr::Ceil(index)
-            | ScalarExpr::Floor(index) => self.scalar(index, entity, slots),
+            | ScalarExpr::Floor(index)
+            | ScalarExpr::CalendarYearsToMonths { years: index } => {
+                self.scalar(index, entity, slots)
+            }
             ScalarExpr::Add(items) | ScalarExpr::Max(items) | ScalarExpr::Min(items) => {
                 for item in items {
                     self.scalar(item, entity, slots);
@@ -1421,10 +1550,16 @@ impl EvidenceCollector<'_> {
                     self.scalar(n, entity, slots);
                 }
             }
+            // Qualified reads belong to derived-relation predicates, which
+            // give no evidence; one in a rule body is refused at compile
+            // (`relation_role_outside_scope`).
             ScalarExpr::Literal(_)
+            | ScalarExpr::InputForYear { .. }
             | ScalarExpr::Input(_)
             | ScalarExpr::InputOrElse { .. }
             | ScalarExpr::Derived(_)
+            | ScalarExpr::RoleInput { .. }
+            | ScalarExpr::RoleDerived { .. }
             | ScalarExpr::PeriodStart
             | ScalarExpr::PeriodEnd => {}
         }
@@ -1447,8 +1582,404 @@ impl EvidenceCollector<'_> {
                     self.judgment(item, entity, slots);
                 }
             }
-            JudgmentExpr::Not(item) => self.judgment(item, entity, slots),
-            JudgmentExpr::Derived(_) | JudgmentExpr::RelationMember { .. } => {}
+            JudgmentExpr::Not(item) | JudgmentExpr::Exists { body: item, .. } => self.judgment(item, entity, slots),
+            JudgmentExpr::Derived(_)
+            | JudgmentExpr::RoleDerived { .. }
+            | JudgmentExpr::RelationMember { .. }
+            // Atom slots are explicit and typed at compile/load time. They
+            // supply no direction inference to the legacy migration.
+            | JudgmentExpr::RelationAtom { .. }
+            | JudgmentExpr::SameEntity { .. } => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod chain_tests {
+    //! Migration's chain walks against the per-relation walks they replaced.
+    use super::{
+        EvidenceCollector, chain_bottoms, consistent_derivations, derived_data_sources,
+        trusted_filter_kinds,
+    };
+    use crate::model::Program;
+    use crate::relation_typing::chain_test_programs::{program, reference_effective_slot_entities};
+    use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestRng, TestRunner};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn reference_consistent_derivations(model: &Program) -> BTreeSet<String> {
+        let locally_consistent = |name: &str| {
+            let Some(schema) = model.relations.get(name) else {
+                return false;
+            };
+            let Some(derivation) = schema.derivation.as_ref() else {
+                return true;
+            };
+            if let Some(source) = model
+                .relations
+                .get(
+                    derivation
+                        .source_relation
+                        .as_deref()
+                        .expect("legacy source"),
+                )
+                .and_then(|source| source.derivation.as_ref())
+                && (source.current_slot, source.related_slot)
+                    != (derivation.current_slot, derivation.related_slot)
+            {
+                return false;
+            }
+            let source = reference_effective_slot_entities(
+                model,
+                derivation
+                    .source_relation
+                    .as_deref()
+                    .expect("legacy source"),
+            );
+            let agrees = |declared: &Vec<String>| {
+                declared.is_empty() || source.as_ref().is_some_and(|source| source == declared)
+            };
+            agrees(&derivation.slot_entities) && agrees(&schema.slot_entities)
+        };
+        model
+            .relations
+            .iter()
+            .filter(|(_, schema)| schema.derivation.is_some())
+            .filter(|(name, _)| {
+                let mut current = name.to_string();
+                let mut visited = BTreeSet::new();
+                loop {
+                    if !visited.insert(current.clone()) || !locally_consistent(&current) {
+                        return false;
+                    }
+                    match model
+                        .relations
+                        .get(&current)
+                        .and_then(|schema| schema.derivation.as_ref())
+                    {
+                        Some(derivation) => {
+                            current = derivation.source_relation.clone().expect("legacy source")
+                        }
+                        None => return true,
+                    }
+                }
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    fn reference_trusted_filter_kinds(model: &Program) -> BTreeMap<String, String> {
+        let consistent = reference_consistent_derivations(model);
+        let mut direct = BTreeMap::<String, Option<String>>::new();
+        for (name, schema) in &model.relations {
+            let Some(derivation) = &schema.derivation else {
+                continue;
+            };
+            let Some(entity) = &derivation.entity else {
+                continue;
+            };
+            let kind = consistent
+                .contains(name)
+                .then(|| {
+                    reference_effective_slot_entities(model, name)
+                        .and_then(|kinds| kinds.get(derivation.current_slot).cloned())
+                })
+                .flatten();
+            direct
+                .entry(entity.clone())
+                .and_modify(|known| {
+                    if *known != kind {
+                        *known = None;
+                    }
+                })
+                .or_insert(kind);
+        }
+        direct
+            .keys()
+            .filter_map(|entity| {
+                let mut kind = entity.clone();
+                let mut visited = BTreeSet::new();
+                loop {
+                    let Some(entry) = direct.get(&kind) else {
+                        return Some((entity.clone(), kind));
+                    };
+                    let next = entry.clone()?;
+                    if next == kind {
+                        return Some((entity.clone(), kind));
+                    }
+                    if !visited.insert(kind.clone()) {
+                        return None;
+                    }
+                    kind = next;
+                }
+            })
+            .collect()
+    }
+
+    fn reference_chain_bottom(model: &Program, relation: &str) -> Option<String> {
+        let mut name = relation.to_string();
+        let mut visited = BTreeSet::new();
+        while let Some(derivation) = model
+            .relations
+            .get(&name)
+            .and_then(|schema| schema.derivation.as_ref())
+        {
+            if !visited.insert(name.clone()) {
+                return None;
+            }
+            name = derivation.source_relation.clone()?;
+        }
+        Some(name)
+    }
+
+    /// The per-aggregation walk `EvidenceCollector::data_source` ran.
+    fn reference_data_source(
+        model: &Program,
+        relation: &str,
+        current_slot: usize,
+        related_slot: usize,
+    ) -> Option<(String, usize, usize)> {
+        let mut name = relation.to_string();
+        let mut slots = (current_slot, related_slot);
+        let mut visited = BTreeSet::new();
+        loop {
+            if !visited.insert(name.clone()) {
+                return None;
+            }
+            let schema = model.relations.get(&name)?;
+            let Some(derivation) = &schema.derivation else {
+                return Some((name, slots.0, slots.1));
+            };
+            let derivation_slots = (derivation.current_slot, derivation.related_slot);
+            if name != relation && derivation_slots != slots {
+                return None;
+            }
+            slots = derivation_slots;
+            name = derivation.source_relation.clone()?;
+        }
+    }
+
+    #[test]
+    fn migration_chain_walks_match_the_per_relation_walks() {
+        let mut runner = TestRunner::new_with_rng(
+            Config {
+                cases: 4000,
+                failure_persistence: None,
+                ..Config::default()
+            },
+            TestRng::from_seed(RngAlgorithm::ChaCha, &[13; 32]),
+        );
+        let consistent_seen = std::cell::Cell::new(0_usize);
+        let sourced = std::cell::Cell::new(0_usize);
+        runner
+            .run(&program(), |model| {
+                let expected = reference_consistent_derivations(&model);
+                consistent_seen.set(consistent_seen.get() + expected.len());
+                let actual = consistent_derivations(&model);
+                if actual != expected {
+                    return Err(TestCaseError::fail(format!(
+                        "consistent {actual:?} != {expected:?}\n{model:#?}"
+                    )));
+                }
+                let (actual, expected) = (
+                    trusted_filter_kinds(&model),
+                    reference_trusted_filter_kinds(&model),
+                );
+                if actual != expected {
+                    return Err(TestCaseError::fail(format!(
+                        "trusted {actual:?} != {expected:?}\n{model:#?}"
+                    )));
+                }
+                let collector = EvidenceCollector {
+                    model: &model,
+                    derived_sources: derived_data_sources(&model),
+                    filters: BTreeSet::new(),
+                    trusted: BTreeMap::new(),
+                    contest: BTreeSet::new(),
+                };
+                let names = model.relations.keys().cloned().chain(["ghost".to_string()]);
+                for name in names {
+                    for (current, related) in [(0, 1), (1, 0), (0, 0), (2, 1)] {
+                        let actual = collector.data_source(&name, current, related);
+                        let expected = reference_data_source(&model, &name, current, related);
+                        if actual.is_some()
+                            && model
+                                .relations
+                                .get(&name)
+                                .is_some_and(|schema| schema.derivation.is_some())
+                        {
+                            sourced.set(sourced.get() + 1);
+                        }
+                        if actual != expected {
+                            return Err(TestCaseError::fail(format!(
+                                "data source of {name} ({current}, {related}): {actual:?} != {expected:?}\n{model:#?}"
+                            )));
+                        }
+                    }
+                }
+                let bottoms = chain_bottoms(&model);
+                for name in model.relations.keys() {
+                    let actual = bottoms.get(name.as_str()).copied().flatten();
+                    let expected = reference_chain_bottom(&model, name);
+                    if actual != expected.as_deref() {
+                        return Err(TestCaseError::fail(format!(
+                            "bottom of {name}: {actual:?} != {expected:?}\n{model:#?}"
+                        )));
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        let consistent_seen = consistent_seen.get();
+        assert!(
+            consistent_seen > 500,
+            "only {consistent_seen} consistent derivations"
+        );
+        let sourced = sourced.get();
+        assert!(sourced > 2000, "only {sourced} derived data sources");
+    }
+
+    #[test]
+    fn path_sources_preserve_kinds_without_inventing_a_physical_source() {
+        use crate::model::{JudgmentExpr, RelationDerivation, RelationPathStep, RelationSchema};
+        let kinds = vec!["Person".to_string(), "Person".to_string()];
+        let mut model = Program::default();
+        model.relations.insert(
+            "base".to_string(),
+            RelationSchema {
+                name: "base".to_string(),
+                arity: 2,
+                slot_entities: kinds.clone(),
+                derivation: None,
+            },
+        );
+        model.relations.insert(
+            "path".to_string(),
+            RelationSchema {
+                name: "path".to_string(),
+                arity: 2,
+                slot_entities: kinds.clone(),
+                derivation: Some(RelationDerivation {
+                    source_relation: None,
+                    source_path: Some(
+                        ["base", "base", "base"]
+                            .map(|relation| RelationPathStep {
+                                relation: relation.to_string(),
+                                from_slot: 0,
+                                to_slot: 1,
+                            })
+                            .to_vec(),
+                    ),
+                    current_slot: 0,
+                    related_slot: 1,
+                    entity: None,
+                    member_relation: None,
+                    slot_entities: kinds.clone(),
+                    predicate: JudgmentExpr::And(Vec::new()),
+                }),
+            },
+        );
+        model.relations.insert(
+            "filter".to_string(),
+            RelationSchema {
+                name: "filter".to_string(),
+                arity: 2,
+                slot_entities: Vec::new(),
+                derivation: Some(RelationDerivation {
+                    source_relation: Some("path".to_string()),
+                    source_path: None,
+                    current_slot: 0,
+                    related_slot: 1,
+                    entity: Some("Unit".to_string()),
+                    member_relation: None,
+                    slot_entities: Vec::new(),
+                    predicate: JudgmentExpr::And(Vec::new()),
+                }),
+            },
+        );
+        assert_eq!(
+            consistent_derivations(&model),
+            BTreeSet::from(["filter".to_string(), "path".to_string()])
+        );
+        assert_eq!(
+            trusted_filter_kinds(&model).get("Unit").map(String::as_str),
+            Some("Person")
+        );
+        assert_eq!(chain_bottoms(&model)["filter"], None);
+        assert_eq!(derived_data_sources(&model)["filter"], None);
+        // The second step is an edge even though no slot-kind inheritance
+        // follows it. A cycle there poisons every filter above the path.
+        model
+            .relations
+            .get_mut("path")
+            .unwrap()
+            .derivation
+            .as_mut()
+            .unwrap()
+            .source_path
+            .as_mut()
+            .unwrap()[1]
+            .relation = "path".to_string();
+        assert!(consistent_derivations(&model).is_empty());
+        assert!(trusted_filter_kinds(&model).is_empty());
+    }
+
+    #[test]
+    fn migration_chain_walks_are_linear_in_a_long_chain() {
+        // Every relation walked its chain to the bottom, and checked each
+        // link's source kinds by walking again: cubic in the chain length.
+        let links = 50_000;
+        let mut model = Program::default();
+        let base = crate::model::RelationSchema {
+            name: "base".to_string(),
+            arity: 2,
+            slot_entities: vec!["Household".to_string(), "Person".to_string()],
+            derivation: None,
+        };
+        model.relations.insert(base.name.clone(), base);
+        for link in 0..links {
+            let source_relation = if link + 1 < links {
+                format!("rel{:07}", link + 1)
+            } else {
+                "base".to_string()
+            };
+            let name = format!("rel{link:07}");
+            model.relations.insert(
+                name.clone(),
+                crate::model::RelationSchema {
+                    name,
+                    arity: 2,
+                    slot_entities: Vec::new(),
+                    derivation: Some(crate::model::RelationDerivation {
+                        source_relation: Some(source_relation),
+                        source_path: None,
+                        current_slot: 0,
+                        related_slot: 1,
+                        entity: Some(format!("U{link}")),
+                        member_relation: None,
+                        slot_entities: Vec::new(),
+                        predicate: crate::model::JudgmentExpr::Derived("p".to_string()),
+                    }),
+                },
+            );
+        }
+        let started = std::time::Instant::now();
+        assert_eq!(consistent_derivations(&model).len(), links);
+        let trusted = trusted_filter_kinds(&model);
+        assert_eq!(trusted.len(), links);
+        assert!(trusted.values().all(|kind| kind == "Household"));
+        assert!(
+            chain_bottoms(&model)
+                .values()
+                .all(|bottom| *bottom == Some("base"))
+        );
+        let sources = derived_data_sources(&model);
+        assert_eq!(sources.len(), links);
+        assert!(
+            sources
+                .values()
+                .all(|source| *source == Some(("base", 0, 1)))
+        );
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs() < 10, "{elapsed:?}");
     }
 }

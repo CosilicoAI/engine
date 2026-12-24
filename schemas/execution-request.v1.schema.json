@@ -269,6 +269,7 @@
           "type": "string"
         },
         "outputs": {
+          "description": "Rules and parameters to answer at `entity_id`. A member output is a\nrule whose entity differs from the one kind the input records give\n`entity_id` (a `Person` rule asked at a `Household` id with household\nrecords). It is evaluated at every id the dataset gives the rule's\nkind, in explain mode, and its values are in `instance_trace`, not in\n`outputs`. A member missing an input is left out, and any other error\nfails the request. When no member answers, the output keeps its\nordinary meaning and is evaluated at `entity_id`.",
           "items": {
             "type": "string"
           },
@@ -284,6 +285,14 @@
         "outputs"
       ],
       "type": "object"
+    },
+    "ExtremeSpec": {
+      "description": "Which end an [`ScalarExprSpec::ExtremeRelated`] takes, mirroring\n[`crate::model::Extreme`].",
+      "enum": [
+        "min",
+        "max"
+      ],
+      "type": "string"
     },
     "IndexedParameterSpec": {
       "properties": {
@@ -343,6 +352,43 @@
       ],
       "type": "object"
     },
+    "InputDeclarationSpec": {
+      "additionalProperties": false,
+      "description": "A module's declaration about one input it reads.",
+      "properties": {
+        "election": {
+          "$ref": "#/$defs/InputElection"
+        },
+        "input": {
+          "description": "The declaring module's request name for the input:\n`<module>#input.<slot>`, or the bare slot for an originless\ncomposition root.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "input",
+        "election"
+      ],
+      "type": "object"
+    },
+    "InputElection": {
+      "additionalProperties": false,
+      "description": "A choice the law gives a named actor: the input records which way the\nactor chose. The engine evaluates the value it is given and never\ndefaults one; choosing among values belongs to the simulation layer. An\ninput without an election is a fact.",
+      "properties": {
+        "actor": {
+          "description": "The entity kind that makes the choice, an UpperCamelCase label. The\nprogram need not evaluate on it.",
+          "type": "string"
+        },
+        "provision": {
+          "description": "The corpus citation path of the provision that gives the choice.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "actor",
+        "provision"
+      ],
+      "type": "object"
+    },
     "InputRecordSpec": {
       "properties": {
         "entity": {
@@ -371,6 +417,108 @@
       ],
       "type": "object"
     },
+    "IntervalColumnSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "dtype": {
+          "enum": [
+            "bool",
+            "Bool",
+            "Boolean",
+            "boolean",
+            "integer",
+            "Integer",
+            "decimal",
+            "Decimal",
+            "Money",
+            "money",
+            "Rate",
+            "rate",
+            "text",
+            "Text",
+            "date",
+            "Date"
+          ],
+          "type": "string"
+        },
+        "unit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "dtype"
+      ],
+      "type": "object"
+    },
+    "IntervalRowDefaults": {
+      "additionalProperties": false,
+      "description": "A table's default for the ends of its rows. Half-open unless it says\notherwise: a row includes its lower end and excludes its upper end.",
+      "properties": {
+        "lower_inclusive": {
+          "default": true,
+          "type": "boolean"
+        },
+        "upper_inclusive": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "IntervalRowSpec": {
+      "additionalProperties": false,
+      "description": "Both bounds are always written, `null` for an open end, so a forgotten one\nis an error here as it is in a module.",
+      "properties": {
+        "key": {
+          "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "lower": {
+          "description": "The decimal text of the row's lower bound. `null` leaves it open.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lower_inclusive": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "upper": {
+          "description": "The decimal text of the row's upper bound. `null` leaves it open.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "upper_inclusive": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "values": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ScalarValueSpec"
+          },
+          "default": {},
+          "type": "object"
+        }
+      },
+      "required": [
+        "key",
+        "lower",
+        "upper"
+      ],
+      "type": "object"
+    },
     "IntervalSpec": {
       "properties": {
         "end": {
@@ -385,6 +533,234 @@
       "required": [
         "start",
         "end"
+      ],
+      "type": "object"
+    },
+    "IntervalTableOp": {
+      "description": "What a formula asks of a table for one value.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "`t.band(x)`: the key of the row that covers `x`.",
+          "properties": {
+            "kind": {
+              "const": "band",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`t.value(x, \"column\")`: that row's cell.",
+          "properties": {
+            "column": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "value",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "column"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`t.interpolate(x, \"start\", \"end\")`: the point between that row's two\ncells at `x`'s distance along the row.",
+          "properties": {
+            "end": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "interpolate",
+              "type": "string"
+            },
+            "start": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "start",
+            "end"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`t.lower(x)`: that row's lower bound.",
+          "properties": {
+            "kind": {
+              "const": "lower",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`t.upper(x)`: that row's upper bound.",
+          "properties": {
+            "kind": {
+              "const": "upper",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`t.marginal(x, \"rate\")`: the sum over rows up to `x` of the row's rate\ntimes the part of `x` that falls in the row.",
+          "properties": {
+            "column": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "marginal",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "column"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "IntervalTableSpec": {
+      "additionalProperties": false,
+      "description": "One interval table in a compiled program (`program.interval_tables`).",
+      "properties": {
+        "allow_gaps": {
+          "description": "The law leaves values between rows uncovered. Looking one up is still\nan error.",
+          "type": "boolean"
+        },
+        "boundary_dtype": {
+          "description": "`integer` or `decimal`.",
+          "enum": [
+            "integer",
+            "Integer",
+            "decimal",
+            "Decimal",
+            "Money",
+            "money",
+            "Rate",
+            "rate"
+          ],
+          "type": "string"
+        },
+        "columns": {
+          "additionalProperties": {
+            "$ref": "#/$defs/IntervalColumnSpec"
+          },
+          "default": {},
+          "propertyNames": {
+            "not": {
+              "enum": [
+                "corpus_citation_path",
+                "corpus_citation_paths",
+                "source_sha256",
+                "source_verification"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "corpus_citation_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input": {
+          "description": "What the bounds measure, such as `taxable_income`. A label for\nreaders, like a parameter's `indexed_by`: a formula always writes the\nvalue it looks up.",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "rows": {
+          "$ref": "#/$defs/IntervalRowDefaults",
+          "default": {
+            "lower_inclusive": true,
+            "upper_inclusive": false
+          },
+          "description": "Which ends a row includes when it does not say so itself."
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "versions": {
+          "items": {
+            "$ref": "#/$defs/IntervalTableVersionSpec"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "input",
+        "boundary_dtype",
+        "versions"
+      ],
+      "type": "object"
+    },
+    "IntervalTableVersionSpec": {
+      "additionalProperties": false,
+      "description": "The whole table in force over one date range.",
+      "properties": {
+        "effective_from": {
+          "format": "date",
+          "type": "string"
+        },
+        "effective_to": {
+          "format": "date",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "values": {
+          "items": {
+            "$ref": "#/$defs/IntervalRowSpec"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "effective_from",
+        "values"
       ],
       "type": "object"
     },
@@ -455,6 +831,88 @@
             "relation",
             "current_slot",
             "related_slot"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Test a declared relation's tuple in its slot order, inside a predicate.",
+          "properties": {
+            "kind": {
+              "const": "relation_atom",
+              "type": "string"
+            },
+            "relation": {
+              "type": "string"
+            },
+            "terms": {
+              "items": {
+                "$ref": "#/$defs/TermSpec"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "relation",
+            "terms"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/JudgmentExprSpec"
+            },
+            "kind": {
+              "const": "exists",
+              "type": "string"
+            },
+            "relation": {
+              "type": "string"
+            },
+            "terms": {
+              "items": {
+                "$ref": "#/$defs/TermSpec"
+              },
+              "type": "array"
+            },
+            "variable_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "relation",
+            "terms",
+            "variable_slot",
+            "body"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Compare term ids; both terms must have the same entity kind.",
+          "properties": {
+            "kind": {
+              "const": "same_entity",
+              "type": "string"
+            },
+            "left": {
+              "$ref": "#/$defs/TermSpec"
+            },
+            "negated": {
+              "type": "boolean"
+            },
+            "right": {
+              "$ref": "#/$defs/TermSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "left",
+            "right",
+            "negated"
           ],
           "type": "object"
         },
@@ -531,6 +989,27 @@
             "items"
           ],
           "type": "object"
+        },
+        {
+          "description": "`t.name` for a judgment derived rule in a derived relation's\npredicate: the rule evaluated at the term's id.",
+          "properties": {
+            "kind": {
+              "const": "role_derived",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "term": {
+              "$ref": "#/$defs/TermSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "term",
+            "name"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -546,6 +1025,209 @@
               "type": "null"
             }
           ]
+        },
+        "interpretations": {
+          "description": "Descriptive readings adopted where source text is ambiguous, conflicting, or read other than literally. Never affects execution. Interpretation IDs must be unique within the module, alternative IDs must be unique within each interpretation, and affects must name rules defined in the same document. These identity and reference constraints require engine load-time validation. Corpus excerpt verification is the encoder's responsibility.",
+          "items": {
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "ruling"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "confirmation"
+                      ]
+                    }
+                  ]
+                },
+                "properties": {
+                  "status": {
+                    "const": "open"
+                  }
+                }
+              },
+              {
+                "not": {
+                  "required": [
+                    "confirmation"
+                  ]
+                },
+                "properties": {
+                  "status": {
+                    "const": "ruled"
+                  }
+                },
+                "required": [
+                  "ruling"
+                ]
+              },
+              {
+                "properties": {
+                  "status": {
+                    "enum": [
+                      "confirmed",
+                      "contradicted"
+                    ]
+                  }
+                },
+                "required": [
+                  "ruling",
+                  "confirmation"
+                ]
+              }
+            ],
+            "properties": {
+              "affects": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "alternatives": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "effect": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                      "type": "string"
+                    },
+                    "reading": {
+                      "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "reading"
+                  ],
+                  "type": "object"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "basis": {
+                "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                "type": "string"
+              },
+              "confirmation": {
+                "additionalProperties": false,
+                "properties": {
+                  "by": {
+                    "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                    "type": "string"
+                  },
+                  "date": {
+                    "format": "date",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                    "type": "string"
+                  },
+                  "excerpt": {
+                    "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                    "type": "string"
+                  },
+                  "record": {
+                    "pattern": "^https://",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "by",
+                  "date",
+                  "excerpt"
+                ],
+                "type": "object"
+              },
+              "id": {
+                "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                "type": "string"
+              },
+              "question": {
+                "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                "type": "string"
+              },
+              "reading": {
+                "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                "type": "string"
+              },
+              "ruling": {
+                "additionalProperties": false,
+                "properties": {
+                  "by": {
+                    "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                    "type": "string"
+                  },
+                  "date": {
+                    "format": "date",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                    "type": "string"
+                  },
+                  "record": {
+                    "pattern": "^https://",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "by",
+                  "date",
+                  "record"
+                ],
+                "type": "object"
+              },
+              "status": {
+                "enum": [
+                  "open",
+                  "ruled",
+                  "confirmed",
+                  "contradicted"
+                ],
+                "type": "string"
+              },
+              "texts": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "corpus_citation_path": {
+                      "pattern": "^[a-z]{2,3}(?:-[a-z0-9]+)*/[a-z][a-z0-9-]*(?:/[A-Za-z0-9](?:[A-Za-z0-9 .:\\-–]*[A-Za-z0-9.:\\-–])?)+$",
+                      "type": "string"
+                    },
+                    "excerpt": {
+                      "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "corpus_citation_path",
+                    "excerpt"
+                  ],
+                  "type": "object"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "question",
+              "texts",
+              "reading",
+              "alternatives",
+              "basis",
+              "status",
+              "affects"
+            ],
+            "type": "object"
+          },
+          "type": "array"
         },
         "kind": {
           "type": [
@@ -709,6 +1391,20 @@
           },
           "type": "array"
         },
+        "input_declarations": {
+          "description": "What the program's modules declare about their inputs, sorted by\n`input`: today, which inputs are elections. Carried for the artifact\ninterface (`docs/artifact-format.md`); execution never reads it.",
+          "items": {
+            "$ref": "#/$defs/InputDeclarationSpec"
+          },
+          "type": "array"
+        },
+        "interval_tables": {
+          "description": "Law whose rows are keyed by ranges of a number\n([`crate::interval_table`]).",
+          "items": {
+            "$ref": "#/$defs/IntervalTableSpec"
+          },
+          "type": "array"
+        },
         "module": {
           "anyOf": [
             {
@@ -718,7 +1414,7 @@
               "type": "null"
             }
           ],
-          "description": "Module-level metadata (source pinning, encoding provenance,\nvalidation status) carried through RuleSpec lowering for tooling and\nartifact pass-through. Load/compile boundaries validate it; execution\nsemantics do not depend on it."
+          "description": "Module-level metadata (source pinning, encoding provenance,\nvalidation status, interpretations) carried through RuleSpec lowering for tooling and\nartifact pass-through. Load/compile boundaries validate it; execution\nsemantics do not depend on it."
         },
         "parameters": {
           "default": [],
@@ -731,6 +1427,12 @@
           "default": [],
           "items": {
             "$ref": "#/$defs/RelationSpec"
+          },
+          "type": "array"
+        },
+        "selected_year_inputs": {
+          "items": {
+            "$ref": "#/$defs/SelectedYearInput"
           },
           "type": "array"
         },
@@ -829,15 +1531,50 @@
           },
           "type": "array"
         },
+        "source_path": {
+          "items": {
+            "$ref": "#/$defs/RelationPathStepSpec"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "source_relation": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
-        "source_relation",
         "current_slot",
         "related_slot",
         "predicate"
+      ],
+      "type": "object"
+    },
+    "RelationPathStepSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "from_slot": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "relation": {
+          "type": "string"
+        },
+        "to_slot": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "relation",
+        "from_slot",
+        "to_slot"
       ],
       "type": "object"
     },
@@ -942,6 +1679,27 @@
         },
         {
           "properties": {
+            "input": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "input_for_year",
+              "type": "string"
+            },
+            "year": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "input",
+            "year"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "default": {
               "$ref": "#/$defs/ScalarValueSpec"
             },
@@ -993,6 +1751,31 @@
             "kind",
             "parameter",
             "index"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An operation on the row of an interval table that covers `input`.",
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            },
+            "kind": {
+              "const": "interval_table",
+              "type": "string"
+            },
+            "op": {
+              "$ref": "#/$defs/IntervalTableOp"
+            },
+            "table": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "table",
+            "op",
+            "input"
           ],
           "type": "object"
         },
@@ -1148,6 +1931,23 @@
           "type": "object"
         },
         {
+          "description": "Exact whole Gregorian calendar-year units to month units.",
+          "properties": {
+            "kind": {
+              "const": "calendar_years_to_months",
+              "type": "string"
+            },
+            "years": {
+              "$ref": "#/$defs/ScalarExprSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "years"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "kind": {
               "const": "period_start",
@@ -1259,6 +2059,38 @@
               "type": "integer"
             },
             "kind": {
+              "const": "only_related",
+              "type": "string"
+            },
+            "related_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "relation": {
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/RelatedValueRefSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "relation",
+            "current_slot",
+            "related_slot",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "current_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
               "const": "count_related",
               "type": "string"
             },
@@ -1299,6 +2131,98 @@
             },
             "kind": {
               "const": "sum_related",
+              "type": "string"
+            },
+            "related_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "relation": {
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/RelatedValueRefSpec"
+            },
+            "where": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/JudgmentExprSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "kind",
+            "relation",
+            "current_slot",
+            "related_slot",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`min`/`max` (and `min_where`/`max_where`) over related entities. A\nnew variant: an engine without it refuses the artifact on load, and a\nprogram that does not use it serializes exactly as before.",
+          "properties": {
+            "current_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "extreme": {
+              "$ref": "#/$defs/ExtremeSpec"
+            },
+            "kind": {
+              "const": "extreme_related",
+              "type": "string"
+            },
+            "related_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "relation": {
+              "type": "string"
+            },
+            "value": {
+              "$ref": "#/$defs/RelatedValueRefSpec"
+            },
+            "where": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/JudgmentExprSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "kind",
+            "extreme",
+            "relation",
+            "current_slot",
+            "related_slot",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`only(relation.field)`: the value of the single related entity. Zero\nor several members fail the evaluation.",
+          "properties": {
+            "current_slot": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "single_related",
               "type": "string"
             },
             "related_slot": {
@@ -1411,6 +2335,48 @@
             "value"
           ],
           "type": "object"
+        },
+        {
+          "description": "`t.name` for an input in a derived relation's predicate: the input\nread at the term's id. An engine without relation roles refuses the\nunknown `kind` on load.",
+          "properties": {
+            "kind": {
+              "const": "role_input",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "term": {
+              "$ref": "#/$defs/TermSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "term",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`t.name` for a scalar derived rule in a derived relation's predicate:\nthe rule evaluated at the term's id.",
+          "properties": {
+            "kind": {
+              "const": "role_derived",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "term": {
+              "$ref": "#/$defs/TermSpec"
+            }
+          },
+          "required": [
+            "kind",
+            "term",
+            "name"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -1504,6 +2470,40 @@
         }
       ]
     },
+    "SelectedYearInput": {
+      "additionalProperties": false,
+      "properties": {
+        "dtype": {
+          "type": "string"
+        },
+        "entity": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "period": {
+          "type": "string"
+        },
+        "slot": {
+          "type": "string"
+        },
+        "unit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "slot",
+        "entity",
+        "dtype",
+        "period"
+      ],
+      "type": "object"
+    },
     "SourceVerification": {
       "additionalProperties": false,
       "description": "Grounding of a module in legal source text. `corpus_citation_path`\naddresses the provision in the Axiom corpus; `source_sha256` pins the\nSHA-256 hex digest of the exact provision text the module was encoded\nfrom, so tooling can detect mechanically when the published source has\nchanged out from under the encoding. `upstream_source_check` records the\nhigher-authority sources checked before using guidance or another\nimplementation source. The mapping is exact: the singular citation path\nis required and unknown/plural fields are rejected.",
@@ -1532,6 +2532,36 @@
         "corpus_citation_path"
       ],
       "type": "object"
+    },
+    "TermSpec": {
+      "description": "An entity id in a derived relation's predicate, mirroring\n[`crate::model::Term`].",
+      "oneOf": [
+        {
+          "const": "anchor",
+          "description": "The id the relation is read from: its current slot.",
+          "type": "string"
+        },
+        {
+          "const": "candidate",
+          "description": "The id being tested: its related slot.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Index counted from the innermost enclosing `exists`.",
+          "properties": {
+            "var": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "var"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "UnitSpec": {
       "oneOf": [

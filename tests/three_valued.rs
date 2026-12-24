@@ -31,6 +31,7 @@
 //! base seed (default fixed, so CI is deterministic).
 
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::str::FromStr;
@@ -44,6 +45,8 @@ use axiom_rules_engine::model::{
     RelationDerivation, RelationSchema, ScalarExpr, ScalarValue,
 };
 use chrono::NaiveDate;
+use num_bigint::BigInt;
+use num_integer::Integer;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestError, TestRng, TestRunner};
@@ -1022,7 +1025,8 @@ fn program_checks_refuse_defects_behind_a_decisive_item() {
             arity: 2,
             slot_entities: Vec::new(),
             derivation: Some(RelationDerivation {
-                source_relation: "members".to_string(),
+                source_relation: Some("members".to_string()),
+                source_path: None,
                 current_slot: 1,
                 related_slot: 0,
                 entity: None,
@@ -1350,7 +1354,8 @@ fn program_checks_walk_where_clauses_summed_values_and_else_branches() {
             arity: 2,
             slot_entities: Vec::new(),
             derivation: Some(RelationDerivation {
-                source_relation: "members".to_string(),
+                source_relation: Some("members".to_string()),
+                source_path: None,
                 current_slot: 1,
                 related_slot: 0,
                 entity: None,
@@ -1747,7 +1752,8 @@ fn unlifted_constructs_are_refused_by_name() {
                 arity: 2,
                 slot_entities: Vec::new(),
                 derivation: Some(RelationDerivation {
-                    source_relation: "members".to_string(),
+                    source_relation: Some("members".to_string()),
+                    source_path: None,
                     current_slot: 1,
                     related_slot: 0,
                     entity: None,
@@ -2066,6 +2072,7 @@ fn conflicting_records_are_ambiguous_never_a_need() {
         name: "x".to_string(),
         entity_id: "c1".to_string(),
         effective_from: date(2026, 1, 1),
+        other_name: None,
     });
     for (first, second) in [(1, 2), (2, 1)] {
         let data = inputs(&[
@@ -2558,7 +2565,7 @@ fn case_strategy() -> impl Strategy<Value = GCase> {
 enum V {
     Bool(bool),
     Int(i64),
-    Dec(Decimal),
+    Dec(Num),
 }
 
 #[derive(Clone, Debug)]
@@ -2813,7 +2820,7 @@ fn engine_value(value: &V) -> ScalarValue {
     match value {
         V::Bool(value) => ScalarValue::Bool(*value),
         V::Int(value) => ScalarValue::Integer(*value),
-        V::Dec(value) => ScalarValue::Decimal(*value),
+        V::Dec(value) => ScalarValue::Decimal(value.written()),
     }
 }
 
@@ -3024,6 +3031,184 @@ fn union(mut left: BTreeSet<Cell>, right: BTreeSet<Cell>) -> BTreeSet<Cell> {
     left
 }
 
+/// An exact ratio in lowest terms, with a positive denominator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BigRatio {
+    numerator: BigInt,
+    denominator: BigInt,
+}
+
+impl BigRatio {
+    fn new(numerator: BigInt, denominator: BigInt) -> Self {
+        let divisor = numerator.gcd(&denominator);
+        let divisor = if denominator < BigInt::from(0) {
+            -divisor
+        } else {
+            divisor
+        };
+        Self {
+            numerator: numerator / &divisor,
+            denominator: denominator / divisor,
+        }
+    }
+
+    fn of(value: Decimal) -> Self {
+        Self::new(value.mantissa().into(), power_of_ten(value.scale()))
+    }
+
+    fn is_zero(&self) -> bool {
+        self.numerator == BigInt::from(0)
+    }
+
+    fn is_beyond_decimal(&self) -> bool {
+        self.numerator.magnitude() > (&self.denominator * Decimal::MAX.mantissa()).magnitude()
+    }
+
+    /// The decimal equal to the ratio, at its shortest, when there is one.
+    fn held(&self) -> Option<Decimal> {
+        let scale =
+            (0..=28).find(|scale| power_of_ten(*scale).is_multiple_of(&self.denominator))?;
+        decimal_of(
+            &self.numerator * (power_of_ten(scale) / &self.denominator),
+            scale,
+        )
+    }
+
+    /// The ratio rounded half to even to as many places as a decimal holds.
+    fn nearest(&self) -> Decimal {
+        (0..=28)
+            .rev()
+            .find_map(|scale| {
+                let scaled = &self.numerator * power_of_ten(scale);
+                let (whole, rest) = scaled.div_mod_floor(&self.denominator);
+                let up = match (rest * BigInt::from(2)).cmp(&self.denominator) {
+                    Ordering::Less => false,
+                    Ordering::Equal => whole.is_odd(),
+                    Ordering::Greater => true,
+                };
+                decimal_of(whole + i32::from(up), scale)
+            })
+            .expect("a ratio within the decimal range")
+    }
+}
+
+impl PartialOrd for BigRatio {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        (&self.numerator * &other.denominator).partial_cmp(&(&other.numerator * &self.denominator))
+    }
+}
+
+fn magnitude(value: &BigInt) -> BigInt {
+    value.magnitude().clone().into()
+}
+
+fn power_of_ten(scale: u32) -> BigInt {
+    BigInt::from(10).pow(scale)
+}
+
+fn decimal_of(mantissa: BigInt, scale: u32) -> Option<Decimal> {
+    Decimal::try_from_i128_with_scale(i128::try_from(mantissa).ok()?, scale).ok()
+}
+
+/// A computed number under "Exact fractions" of `docs/execution-semantics.md`,
+/// written here from that text: the exact value, which decides everything, and
+/// the digits the same operations give when each quotient is rounded to a
+/// decimal, which are only written.
+#[derive(Clone, Debug, PartialEq)]
+struct Num {
+    exact: BigRatio,
+    digits: Decimal,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl Op {
+    fn on_decimals(self, a: Decimal, b: Decimal) -> Option<Decimal> {
+        match self {
+            Op::Add => a.checked_add(b),
+            Op::Sub => a.checked_sub(b),
+            Op::Mul => a.checked_mul(b),
+            Op::Div => a.checked_div(b),
+        }
+    }
+
+    fn on_ratios(self, a: &BigRatio, b: &BigRatio) -> BigRatio {
+        let (an, ad) = (&a.numerator, &a.denominator);
+        let (bn, bd) = (&b.numerator, &b.denominator);
+        match self {
+            Op::Add => BigRatio::new(an * bd + bn * ad, ad * bd),
+            Op::Sub => BigRatio::new(an * bd - bn * ad, ad * bd),
+            Op::Mul => BigRatio::new(an * bn, ad * bd),
+            Op::Div => BigRatio::new(an * bd, ad * bn),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Op::Add => "addition",
+            Op::Sub => "subtraction",
+            Op::Mul => "multiplication",
+            Op::Div => "division",
+        }
+    }
+}
+
+impl Num {
+    fn plain(value: Decimal) -> Self {
+        Self {
+            exact: BigRatio::of(value),
+            digits: value,
+        }
+    }
+
+    /// `self` and `other` under `op`; the caller has refused a zero divisor.
+    /// The 4,096-bit bound on a denominator is out of the generator's reach.
+    fn combine(&self, other: &Self, op: Op) -> Result<Self, String> {
+        // Only division makes a fraction: two values decimals hold add,
+        // subtract and multiply as those decimals.
+        let exact = match (op, self.exact.held(), other.exact.held()) {
+            (Op::Add | Op::Sub | Op::Mul, Some(a), Some(b)) => {
+                BigRatio::of(op.on_decimals(a, b).ok_or_else(|| overflow(op.name()))?)
+            }
+            _ => op.on_ratios(&self.exact, &other.exact),
+        };
+        if exact.is_beyond_decimal() {
+            return Err(overflow(op.name()));
+        }
+        let digits = op
+            .on_decimals(self.digits, other.digits)
+            .unwrap_or_else(|| exact.nearest());
+        Ok(Self { exact, digits })
+    }
+
+    /// The decimal a result shows for the number.
+    fn written(&self) -> Decimal {
+        let digits = BigRatio::of(self.digits);
+        if digits == self.exact {
+            return self.digits;
+        }
+        if let Some(held) = self.exact.held() {
+            return held;
+        }
+        // More than one part in 10^18 away, or 10^-18 for a value below one.
+        let mut drift = Op::Sub.on_ratios(&digits, &self.exact);
+        drift.numerator = magnitude(&drift.numerator) * power_of_ten(18);
+        let mut limit = self.exact.clone();
+        limit.numerator = magnitude(&limit.numerator).max(limit.denominator.clone());
+        if drift > limit {
+            self.exact.nearest()
+        } else {
+            self.digits
+        }
+    }
+}
+
 impl Oracle<'_> {
     fn input(&mut self, slot: usize, default: Option<i64>) -> Result<Out<V>, Cell> {
         let cell = (slot, self.entity, self.period);
@@ -3056,7 +3241,7 @@ impl Oracle<'_> {
             S::Add(items) => {
                 // Arithmetic stops at the first unknown operand; the operands
                 // after it are still evaluated and converted.
-                let mut total = Some(Decimal::ZERO);
+                let mut total = Some(Num::plain(Decimal::ZERO));
                 let mut unknown = BTreeSet::new();
                 for item in items {
                     match self.decimal(item)? {
@@ -3066,10 +3251,10 @@ impl Oracle<'_> {
                             total = None;
                         }
                         Out::Val(value) => {
-                            if let Some(sum) = total {
-                                match sum.checked_add(value) {
-                                    Some(sum) => total = Some(sum),
-                                    None => return Ok(Out::Fail(overflow("addition"))),
+                            if let Some(sum) = &total {
+                                match sum.combine(&value, Op::Add) {
+                                    Ok(sum) => total = Some(sum),
+                                    Err(message) => return Ok(Out::Fail(message)),
                                 }
                             }
                         }
@@ -3080,17 +3265,13 @@ impl Oracle<'_> {
                     None => Out::Unknown(unknown),
                 }
             }
-            S::Sub(left, right) => self.binary(left, right, |a, b| {
-                a.checked_sub(b).ok_or_else(|| overflow("subtraction"))
-            })?,
-            S::Mul(left, right) => self.binary(left, right, |a, b| {
-                a.checked_mul(b).ok_or_else(|| overflow("multiplication"))
-            })?,
+            S::Sub(left, right) => self.binary(left, right, Op::Sub)?,
+            S::Mul(left, right) => self.binary(left, right, Op::Mul)?,
             S::Div(left, right) => {
                 // The divisor first; a known zero fails before the dividend.
                 let divisor = match self.decimal(right)? {
                     Out::Fail(message) => return Ok(Out::Fail(message)),
-                    Out::Val(value) if value.is_zero() => {
+                    Out::Val(value) if value.exact.is_zero() => {
                         return Ok(Out::Fail("division by zero".to_string()));
                     }
                     other => other,
@@ -3100,9 +3281,9 @@ impl Oracle<'_> {
                     other => other,
                 };
                 match (dividend, divisor) {
-                    (Out::Val(a), Out::Val(b)) => match a.checked_div(b) {
-                        Some(quotient) => Out::Val(V::Dec(quotient)),
-                        None => Out::Fail(overflow("division")),
+                    (Out::Val(a), Out::Val(b)) => match a.combine(&b, Op::Div) {
+                        Ok(quotient) => Out::Val(V::Dec(quotient)),
+                        Err(message) => Out::Fail(message),
                     },
                     (a, b) => Out::Unknown(union(cells_of(a), cells_of(b))),
                 }
@@ -3110,12 +3291,7 @@ impl Oracle<'_> {
         })
     }
 
-    fn binary(
-        &mut self,
-        left: &S,
-        right: &S,
-        operation: impl Fn(Decimal, Decimal) -> Result<Decimal, String>,
-    ) -> Result<Out<V>, Cell> {
+    fn binary(&mut self, left: &S, right: &S, operation: Op) -> Result<Out<V>, Cell> {
         let left = match self.decimal(left)? {
             Out::Fail(message) => return Ok(Out::Fail(message)),
             other => other,
@@ -3125,7 +3301,7 @@ impl Oracle<'_> {
             other => other,
         };
         Ok(match (left, right) {
-            (Out::Val(a), Out::Val(b)) => match operation(a, b) {
+            (Out::Val(a), Out::Val(b)) => match a.combine(&b, operation) {
                 Ok(value) => Out::Val(V::Dec(value)),
                 Err(message) => Out::Fail(message),
             },
@@ -3133,9 +3309,9 @@ impl Oracle<'_> {
         })
     }
 
-    fn decimal(&mut self, expr: &S) -> Result<Out<Decimal>, Cell> {
+    fn decimal(&mut self, expr: &S) -> Result<Out<Num>, Cell> {
         Ok(match self.scalar(expr)? {
-            Out::Val(V::Int(value)) => Out::Val(Decimal::from(value)),
+            Out::Val(V::Int(value)) => Out::Val(Num::plain(Decimal::from(value))),
             Out::Val(V::Dec(value)) => Out::Val(value),
             Out::Val(V::Bool(_)) => Out::Fail(type_mismatch("expected numeric scalar")),
             Out::Unknown(cells) => Out::Unknown(cells),
@@ -3215,10 +3391,10 @@ fn cells_of<T>(out: Out<T>) -> BTreeSet<Cell> {
     }
 }
 
-fn numeric(value: &V) -> Option<Decimal> {
+fn numeric(value: &V) -> Option<BigRatio> {
     match value {
-        V::Int(value) => Some(Decimal::from(*value)),
-        V::Dec(value) => Some(*value),
+        V::Int(value) => Some(BigRatio::of(Decimal::from(*value))),
+        V::Dec(value) => Some(value.exact.clone()),
         V::Bool(_) => None,
     }
 }
@@ -3268,7 +3444,7 @@ fn render_value(value: &V) -> String {
     match value {
         V::Bool(value) => format!("bool {value}"),
         V::Int(value) => format!("integer {value}"),
-        V::Dec(value) => format!("decimal {value}"),
+        V::Dec(value) => format!("decimal {}", value.written()),
     }
 }
 
@@ -3446,7 +3622,7 @@ fn render_scalar(expr: &S) -> String {
     match expr {
         S::Lit(V::Bool(value)) => value.to_string(),
         S::Lit(V::Int(value)) => value.to_string(),
-        S::Lit(V::Dec(value)) => value.to_string(),
+        S::Lit(V::Dec(value)) => value.written().to_string(),
         S::Input(slot) => slot_name(*slot),
         S::InputOr(slot, default) => format!("input_or_else({}, {default})", slot_name(*slot)),
         S::Rule(index) => rule_name(*index),

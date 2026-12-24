@@ -168,7 +168,8 @@ fn derived_relation_gate_program() -> crate::model::Program {
             arity: 2,
             slot_entities: vec!["snap_household".to_string(), "person".to_string()],
             derivation: Some(RelationDerivation {
-                source_relation: constituent.to_string(),
+                source_relation: Some(constituent.to_string()),
+                source_path: None,
                 current_slot: 0,
                 related_slot: 1,
                 entity: Some("person".to_string()),
@@ -3016,8 +3017,12 @@ fn compiled_artifact_digest_tampering_and_plan_semantic_mutations_are_detected()
             ),
         ),
         (
-            "/phase_two_artifact/engine_version",
-            serde_json::json!("tampered-engine"),
+            "/phase_two_artifact/program/relations/0/slot_entities",
+            serde_json::json!(["Household", "Person"]),
+        ),
+        (
+            "/phase_two_artifact/metadata/evaluation_order",
+            serde_json::json!(["tampered"]),
         ),
         (
             "/source_artifact_digest",
@@ -3039,6 +3044,26 @@ fn compiled_artifact_digest_tampering_and_plan_semantic_mutations_are_detected()
                 .is_err(),
             "registry accepted artifact mutation at `{pointer}`"
         );
+    }
+
+    // The phase-two check compares executable content: the stored
+    // artifact's identity is its own, so another engine's stamp loads.
+    for (pointer, replacement) in [
+        (
+            "/phase_two_artifact/engine_version",
+            serde_json::json!("0.0.1"),
+        ),
+        (
+            "/phase_two_artifact/engine_build",
+            serde_json::json!({"commit": "0123456789abcdef0123456789abcdef01234567", "dirty": true}),
+        ),
+    ] {
+        let mut rebuilt = pristine.clone();
+        *rebuilt.pointer_mut(pointer).unwrap() = replacement;
+        let mut registry = UnitDerivationDocumentRegistry::default();
+        registry
+            .register_aggregation_json(&serde_json::to_string(&rebuilt).unwrap())
+            .unwrap_or_else(|error| panic!("`{pointer}` from another build must load: {error}"));
     }
 
     let mut registry = UnitDerivationDocumentRegistry::default();
@@ -3636,6 +3661,159 @@ fn synthetic_snap_pilot_shape_fixtures_match_7_cfr_projection_shapes() {
             expected_participating,
             "fixture {} participation projection",
             case.id
+        );
+    }
+}
+
+#[test]
+fn phase_two_programs_declare_only_base_relations() {
+    // Stage 3 binds request tuples straight into a dataset for the phase-two
+    // program, with no request binding. That is sound only while every
+    // phase-two relation is a base relation, so a tuple can never be supplied
+    // for a relation the program derives.
+    let artifact = compile_aggregation_plan(
+        include_str!("../../tests/fixtures/unit_derivation/renamed_child_gross_plan.yaml"),
+        &nz_source_artifact(),
+    )
+    .unwrap();
+    let spec = &artifact.phase_two_artifact.program;
+    assert!(!spec.relations.is_empty());
+    assert!(
+        spec.relations
+            .iter()
+            .all(|relation| relation.derivation.is_none())
+    );
+    let program = spec.to_program().unwrap();
+    assert!(!program.uses_relation_roles());
+    assert!(!program.uses_relation_atoms());
+}
+
+/// A stage-3 artifact embeds its source artifact, so it nests deeper than
+/// that artifact. It is read with the loader's JSON budget, as an artifact
+/// is: a source formula at the formula bound (a flat sum of 128 terms, which
+/// serializes two levels of JSON per term) reloads. With serde_json's
+/// default 128 levels it failed with `recursion limit exceeded` from 62
+/// terms.
+///
+/// A debug build needs more than a test thread's default stack to compile a
+/// formula at the bound, so this runs on 16 MiB, as `tests/formula_depth.rs`
+/// does.
+#[test]
+fn a_stage_3_artifact_whose_source_formula_is_at_the_bound_reloads() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(stage_3_artifact_at_the_bound_reloads)
+        .expect("spawn test thread")
+        .join()
+        .expect("test thread");
+}
+
+fn stage_3_artifact_at_the_bound_reloads() {
+    let terms = crate::rulespec::MAX_FORMULA_DEPTH;
+    let source = format!(
+        "{}\n  - name: deep_sum\n    kind: derived\n    entity: Child\n    dtype: Integer\n    period: Year\n    versions:\n      - effective_from: '2026-04-01'\n        formula: {}\n",
+        include_str!("../../tests/fixtures/unit_derivation/nz_best_start_gross.rulespec.yaml")
+            .trim_end(),
+        vec!["1"; terms].join(" + ")
+    );
+    let source_artifact = compile_nz_source_artifact(&source);
+    let mut registry = UnitDerivationDocumentRegistry::default();
+    let artifact = registry
+        .register_aggregation_source(
+            include_str!("../../tests/fixtures/unit_derivation/nz_income_explorer_family.yaml"),
+            &source_artifact,
+        )
+        .expect("the stage-3 artifact compiles");
+    let written = artifact.to_json_pretty().expect("the artifact serializes");
+    assert!(
+        crate::json::from_str::<serde_json::Value>(&written).is_ok()
+            && serde_json::from_str::<serde_json::Value>(&written).is_err(),
+        "the artifact nests past serde_json's default 128 levels"
+    );
+    let reloaded =
+        CompiledAggregationArtifact::from_json_str(&written).expect("the stage-3 artifact reloads");
+    assert_eq!(
+        reloaded.to_json_pretty().expect("the artifact serializes"),
+        written
+    );
+
+    let limit = crate::compile::MAX_JSON_DEPTH;
+    let too_deep = written.replacen(
+        '{',
+        &format!(r#"{{"extra":{}{},"#, "[".repeat(limit), "]".repeat(limit)),
+        1,
+    );
+    let error = CompiledAggregationArtifact::from_json_str(&too_deep)
+        .expect_err("the outer object plus the arrays exceed the JSON limit")
+        .to_string();
+    assert!(
+        error.contains(&format!("JSON nests more than {limit} levels deep")),
+        "{error}"
+    );
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config {
+        cases: 8,
+        failure_persistence: None,
+        ..proptest::test_runner::Config::default()
+    })]
+
+    // Mix nodes costing one or two JSON levels. Every chain is exactly one
+    // expression level too deep and fits within the outer JSON budget.
+    #[test]
+    fn stage_3_checks_both_embedded_expressions_before_binding_the_plan(
+        links in proptest::collection::vec(proptest::prelude::any::<bool>(), crate::spec::MAX_EXPRESSION_DEPTH),
+    ) {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || check_embedded_expressions(links))
+            .expect("spawn test thread")
+            .join()
+            .expect("test thread");
+    }
+}
+
+fn check_embedded_expressions(links: Vec<bool>) {
+    use crate::spec::{
+        DerivedSemanticsSpec, MAX_EXPRESSION_DEPTH, ScalarExprSpec, ScalarValueSpec,
+    };
+
+    let artifact = nz_artifact();
+    let mut rule = artifact.source_artifact.program.derived[0].clone();
+    let mut expr = ScalarExprSpec::Literal {
+        value: ScalarValueSpec::Integer { value: 0 },
+    };
+    for add in links {
+        expr = if add {
+            ScalarExprSpec::Add { items: vec![expr] }
+        } else {
+            ScalarExprSpec::Ceil {
+                value: Box::new(expr),
+            }
+        };
+    }
+    rule.semantics = DerivedSemanticsSpec::Scalar { expr };
+    for role in ["source", "phase-two"] {
+        let mut modified = artifact.clone();
+        let embedded = if role == "source" {
+            &mut modified.source_artifact
+        } else {
+            // A bad source digest must not mask a deep phase-two program.
+            modified.source_artifact_digest.clear();
+            &mut modified.phase_two_artifact
+        };
+        embedded.program.derived.push(rule.clone());
+        let written = serde_json::to_string(&modified).expect("artifact serializes");
+        let error = CompiledAggregationArtifact::from_json_str(&written)
+            .expect_err("an embedded expression is too deep")
+            .to_string();
+        assert!(
+            error.contains(&format!("embedded {role} artifact:"))
+                && error.contains(&format!(
+                    "nests more than {MAX_EXPRESSION_DEPTH} levels deep"
+                )),
+            "{error}"
         );
     }
 }

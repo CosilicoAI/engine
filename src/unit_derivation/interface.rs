@@ -95,6 +95,10 @@ pub struct PhaseTwoEngine<'a> {
 struct ReductionReasonTraversal {
     derived: BTreeSet<String>,
     relations: BTreeSet<String>,
+    #[cfg(test)]
+    path_steps: [usize; 2],
+    #[cfg(test)]
+    derived_path_positions: [usize; 3],
 }
 
 impl<'a> PhaseTwoEngine<'a> {
@@ -107,7 +111,7 @@ impl<'a> PhaseTwoEngine<'a> {
         let mut reasons = BTreeSet::new();
         self.collect_derived_reduction_reasons(
             derived_name,
-            entity_id,
+            Some(entity_id),
             period,
             &mut ReductionReasonTraversal::default(),
             &mut reasons,
@@ -120,10 +124,16 @@ impl<'a> PhaseTwoEngine<'a> {
             .map(CompleteReduction::Determined)
     }
 
+    /// `entity_id` names the entity an expression evaluates at. `None` marks
+    /// a read this structural walk cannot place: at a fold's related entities
+    /// or in a relation predicate, the only home of term reads, atoms and
+    /// `exists`. A relation read there counts every unresolved tuple, so an
+    /// unknown at any entity keeps the answer indeterminate, even when it
+    /// would not change it.
     fn collect_derived_reduction_reasons(
         &self,
         name: &str,
-        entity_id: &str,
+        entity_id: Option<&str>,
         period: &crate::model::Period,
         visiting: &mut ReductionReasonTraversal,
         reasons: &mut BTreeSet<String>,
@@ -147,19 +157,23 @@ impl<'a> PhaseTwoEngine<'a> {
     fn collect_scalar_reduction_reasons(
         &self,
         expr: &crate::model::ScalarExpr,
-        entity_id: &str,
+        entity_id: Option<&str>,
         period: &crate::model::Period,
         visiting: &mut ReductionReasonTraversal,
         reasons: &mut BTreeSet<String>,
     ) {
         use crate::model::ScalarExpr;
         match expr {
-            ScalarExpr::Derived(name) => {
+            // A rule read through a term contributes the rule's reasons as an
+            // unqualified read does; neither routes the walk by entity.
+            ScalarExpr::Derived(name) | ScalarExpr::RoleDerived { name, .. } => {
                 self.collect_derived_reduction_reasons(name, entity_id, period, visiting, reasons)
             }
             ScalarExpr::ParameterLookup { index, .. }
+            | ScalarExpr::IntervalTable { input: index, .. }
             | ScalarExpr::Ceil(index)
-            | ScalarExpr::Floor(index) => {
+            | ScalarExpr::Floor(index)
+            | ScalarExpr::CalendarYearsToMonths { years: index } => {
                 self.collect_scalar_reduction_reasons(index, entity_id, period, visiting, reasons)
             }
             ScalarExpr::Add(items) | ScalarExpr::Max(items) | ScalarExpr::Min(items) => {
@@ -191,6 +205,19 @@ impl<'a> PhaseTwoEngine<'a> {
                 self.collect_scalar_reduction_reasons(left, entity_id, period, visiting, reasons);
                 self.collect_scalar_reduction_reasons(right, entity_id, period, visiting, reasons);
             }
+            ScalarExpr::OnlyRelated {
+                relation,
+                current_slot,
+                ..
+            } => {
+                self.collect_relation_reasons(
+                    relation,
+                    entity_id.map(|id| (*current_slot, id)),
+                    period,
+                    visiting,
+                    reasons,
+                );
+            }
             ScalarExpr::CountRelated {
                 relation,
                 current_slot,
@@ -202,19 +229,36 @@ impl<'a> PhaseTwoEngine<'a> {
                 current_slot,
                 where_clause,
                 ..
+            }
+            | ScalarExpr::ExtremeRelated {
+                relation,
+                current_slot,
+                where_clause,
+                ..
+            }
+            | ScalarExpr::SingleRelated {
+                relation,
+                current_slot,
+                where_clause,
+                ..
             } => {
                 self.collect_relation_reasons(
                     relation,
-                    *current_slot,
-                    entity_id,
+                    entity_id.map(|id| (*current_slot, id)),
                     period,
                     visiting,
                     reasons,
                 );
                 if let Some(predicate) = where_clause {
                     self.collect_judgment_reduction_reasons(
-                        predicate, entity_id, period, visiting, reasons,
+                        predicate, None, period, visiting, reasons,
                     );
+                }
+                if let ScalarExpr::SumRelated { value, .. }
+                | ScalarExpr::ExtremeRelated { value, .. }
+                | ScalarExpr::SingleRelated { value, .. } = expr
+                {
+                    self.collect_related_value_reasons(value, period, visiting, reasons);
                 }
             }
             ScalarExpr::If {
@@ -249,17 +293,32 @@ impl<'a> PhaseTwoEngine<'a> {
                 }
             }
             ScalarExpr::Literal(_)
+            | ScalarExpr::InputForYear { .. }
             | ScalarExpr::Input(_)
             | ScalarExpr::InputOrElse { .. }
+            | ScalarExpr::RoleInput { .. }
             | ScalarExpr::PeriodStart
             | ScalarExpr::PeriodEnd => {}
+        }
+    }
+
+    /// A fold reads `value` at each related entity.
+    fn collect_related_value_reasons(
+        &self,
+        value: &crate::model::RelatedValueRef,
+        period: &crate::model::Period,
+        visiting: &mut ReductionReasonTraversal,
+        reasons: &mut BTreeSet<String>,
+    ) {
+        if let crate::model::RelatedValueRef::Derived(name) = value {
+            self.collect_derived_reduction_reasons(name, None, period, visiting, reasons);
         }
     }
 
     fn collect_judgment_reduction_reasons(
         &self,
         expr: &crate::model::JudgmentExpr,
-        entity_id: &str,
+        entity_id: Option<&str>,
         period: &crate::model::Period,
         visiting: &mut ReductionReasonTraversal,
         reasons: &mut BTreeSet<String>,
@@ -270,7 +329,7 @@ impl<'a> PhaseTwoEngine<'a> {
                 self.collect_scalar_reduction_reasons(left, entity_id, period, visiting, reasons);
                 self.collect_scalar_reduction_reasons(right, entity_id, period, visiting, reasons);
             }
-            JudgmentExpr::Derived(name) => {
+            JudgmentExpr::Derived(name) | JudgmentExpr::RoleDerived { name, .. } => {
                 self.collect_derived_reduction_reasons(name, entity_id, period, visiting, reasons)
             }
             JudgmentExpr::And(items) | JudgmentExpr::Or(items) => {
@@ -289,20 +348,31 @@ impl<'a> PhaseTwoEngine<'a> {
                 ..
             } => self.collect_relation_reasons(
                 relation,
-                *current_slot,
-                entity_id,
+                entity_id.map(|id| (*current_slot, id)),
                 period,
                 visiting,
                 reasons,
             ),
+            // This structural preflight has no predicate bindings, so it cannot
+            // place an atom's arguments or anything an `exists` binds.
+            JudgmentExpr::RelationAtom { relation, .. } | JudgmentExpr::Exists { relation, .. } => {
+                if let JudgmentExpr::Exists { body, .. } = expr {
+                    self.collect_judgment_reduction_reasons(
+                        body, entity_id, period, visiting, reasons,
+                    );
+                }
+                self.collect_relation_reasons(relation, None, period, visiting, reasons);
+            }
+            JudgmentExpr::SameEntity { .. } => {}
         }
     }
 
+    /// `read_at` is the argument a read fixes and its entity, when the walk
+    /// can place the read.
     fn collect_relation_reasons(
         &self,
         relation: &str,
-        current_slot: usize,
-        entity_id: &str,
+        read_at: Option<(usize, &str)>,
         period: &crate::model::Period,
         visiting: &mut ReductionReasonTraversal,
         reasons: &mut BTreeSet<String>,
@@ -313,10 +383,9 @@ impl<'a> PhaseTwoEngine<'a> {
         for record in self.relation_knowledge.iter().filter(|record| {
             record.name == relation
                 && record.interval.contains_period(period)
-                && record
-                    .tuple
-                    .get(current_slot)
-                    .is_some_and(|id| id == entity_id)
+                && read_at.is_none_or(|(slot, entity_id)| {
+                    record.tuple.get(slot).is_some_and(|id| id == entity_id)
+                })
         }) {
             match &record.truth {
                 LiftedTruth::Unknown {
@@ -334,17 +403,44 @@ impl<'a> PhaseTwoEngine<'a> {
             .get(relation)
             .and_then(|schema| schema.derivation.as_ref())
         {
-            self.collect_relation_reasons(
-                &derivation.source_relation,
-                derivation.current_slot,
-                entity_id,
-                period,
-                visiting,
-                reasons,
-            );
+            if let Some(path) = &derivation.source_path {
+                for (index, step) in path.iter().enumerate() {
+                    // Only the first step reads at the requested id. Every
+                    // later step uses an intermediate id this static walk
+                    // cannot place, so it must include all unknowns there.
+                    let step_read_at = if index == 0 {
+                        read_at.map(|(_, entity_id)| (step.from_slot, entity_id))
+                    } else {
+                        None
+                    };
+                    self.collect_relation_reasons(
+                        &step.relation,
+                        step_read_at,
+                        period,
+                        visiting,
+                        reasons,
+                    );
+                    #[cfg(test)]
+                    {
+                        visiting.path_steps[usize::from(index > 0)] += 1;
+                        if index < 3 && self.program.relations[&step.relation].derivation.is_some()
+                        {
+                            visiting.derived_path_positions[index] += 1;
+                        }
+                    }
+                }
+            } else if let Some(source) = &derivation.source_relation {
+                self.collect_relation_reasons(
+                    source,
+                    read_at.map(|(_, entity_id)| (derivation.current_slot, entity_id)),
+                    period,
+                    visiting,
+                    reasons,
+                );
+            }
             self.collect_judgment_reduction_reasons(
                 &derivation.predicate,
-                entity_id,
+                None,
                 period,
                 visiting,
                 reasons,
@@ -1041,5 +1137,150 @@ fn provenance_json(provenance: &Provenance) -> serde_json::Value {
             "constitution": constitution,
             "trace_root": trace_root,
         }),
+    }
+}
+
+#[cfg(test)]
+mod path_reason_tests {
+    use super::*;
+    use crate::engine::Engine;
+    use crate::model::{DataSet, Interval, Period};
+    use crate::spec::ProgramSpec;
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, RngSeed, TestRunner};
+    use serde_json::json;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_repeated_step_drops_the_first_steps_entity_placement() {
+        let spec: ProgramSpec = serde_json::from_value(json!({"relations":[
+            {"name":"edge","arity":2,"slot_entities":["Person","Person"]},
+            {"name":"selected","arity":2,"slot_entities":["Person","Person"],"derivation":{
+                "source_path":[
+                    {"relation":"edge","from_slot":0,"to_slot":1},
+                    {"relation":"edge","from_slot":1,"to_slot":0}],
+                "current_slot":0,"related_slot":1,"slot_entities":["Person","Person"],
+                "predicate":{"kind":"same_entity","left":"anchor","right":"anchor","negated":false}}}
+        ],"derived":[]})).unwrap();
+        let program = spec.to_program().unwrap();
+        let data = DataSet::default();
+        let period = Period::month(2026, 1);
+        let knowledge = [RelationKnowledgeRecord {
+            name: "edge".into(),
+            tuple: vec!["other".into(), "intermediate".into()],
+            interval: Interval::covering(&period),
+            truth: LiftedTruth::Unknown {
+                reasons: BTreeSet::from(["later-step-unknown".into()]),
+            },
+        }];
+        let engine = PhaseTwoEngine {
+            ordinary: Engine::new(&program, &data),
+            program: &program,
+            relation_knowledge: &knowledge,
+        };
+        let mut traversal = ReductionReasonTraversal::default();
+        let mut reasons = BTreeSet::new();
+        engine.collect_relation_reasons(
+            "selected",
+            Some((0, "requested")),
+            &period,
+            &mut traversal,
+            &mut reasons,
+        );
+        assert_eq!(reasons, BTreeSet::from(["later-step-unknown".into()]));
+        assert_eq!(traversal.path_steps, [1, 1]);
+    }
+
+    #[test]
+    fn phase_two_path_reads_place_only_the_first_step() {
+        let mut runner = TestRunner::new(Config {
+            cases: 128,
+            failure_persistence: None,
+            rng_seed: RngSeed::Fixed(0x214_4_2),
+            ..Config::default()
+        });
+        let first_steps = Cell::new(0);
+        let later_steps = Cell::new(0);
+        let long_paths = Cell::new(0);
+        let derived_positions = [Cell::new(0), Cell::new(0), Cell::new(0)];
+        runner.run(&(prop::collection::vec((0_usize..2, any::<bool>()), 1..6), any::<bool>()), |(steps, first_matches)| {
+            let period = Period::month(2026, 1);
+            let mut relations = Vec::new();
+            let mut path = Vec::new();
+            let mut knowledge = Vec::new();
+            let mut expected = BTreeSet::new();
+            for (index, &(from, derived)) in steps.iter().enumerate() {
+                let name = format!("step{index}");
+                let data_name = if derived { format!("base{index}") } else { name.clone() };
+                relations.push(json!({"name":data_name,"arity":2,"slot_entities":["Person","Person"]}));
+                if derived {
+                    relations.push(json!({"name":name,"arity":2,"slot_entities":["Person","Person"],"derivation":{
+                        "source_relation":data_name,"current_slot":from,"related_slot":1-from,
+                        "slot_entities":["Person","Person"],"predicate":{
+                            "kind":"same_entity","left":"anchor","right":"anchor","negated":false}}}));
+                }
+                path.push(json!({"relation":name,"from_slot":from,"to_slot":1-from}));
+                let mut tuple = vec!["candidate".to_owned(); 2];
+                tuple[from] = if index == 0 && first_matches { "requested" } else { "other" }.to_owned();
+                let reason = format!("unknown:{index}");
+                knowledge.push(RelationKnowledgeRecord {
+                    name: data_name,
+                    tuple,
+                    interval: Interval::covering(&period),
+                    truth: LiftedTruth::Unknown { reasons: BTreeSet::from([reason.clone()]) },
+                });
+                if index > 0 || first_matches { expected.insert(reason); }
+            }
+            relations.push(json!({"name":"selected","arity":2,"slot_entities":["Person","Person"],"derivation":{
+                "source_path":path,"current_slot":0,"related_slot":1,"slot_entities":["Person","Person"],
+                "predicate":{"kind":"comparison","op":"eq",
+                    "left":{"kind":"literal","value":{"kind":"integer","value":1}},
+                    "right":{"kind":"literal","value":{"kind":"integer","value":1}}}}}));
+            let spec: ProgramSpec = serde_json::from_value(json!({"relations":relations,"derived":[]})).unwrap();
+            let program = spec.to_program().unwrap();
+            let data = DataSet::default();
+            let engine = PhaseTwoEngine { ordinary: Engine::new(&program, &data), program: &program, relation_knowledge: &knowledge };
+            let mut traversal = ReductionReasonTraversal::default();
+            let mut reasons = BTreeSet::new();
+            engine.collect_relation_reasons("selected", Some((0,"requested")), &period, &mut traversal, &mut reasons);
+            prop_assert_eq!(reasons, expected);
+            // Count completed recursive reads, after the actual walk returns.
+            first_steps.set(first_steps.get() + traversal.path_steps[0]);
+            later_steps.set(later_steps.get() + traversal.path_steps[1]);
+            long_paths.set(long_paths.get() + usize::from(traversal.path_steps[1] >= 2));
+            for (position, count) in traversal.derived_path_positions.into_iter().enumerate() {
+                derived_positions[position].set(derived_positions[position].get() + count);
+            }
+            Ok(())
+        }).unwrap();
+        assert!(
+            first_steps.get() >= 128,
+            "first path reads went dark: {}",
+            first_steps.get()
+        );
+        assert!(
+            later_steps.get() >= 200,
+            "later path reads went dark: {}",
+            later_steps.get()
+        );
+        assert!(
+            long_paths.get() >= 50,
+            "long path reads went dark: {}",
+            long_paths.get()
+        );
+        for (position, cases) in derived_positions.iter().enumerate() {
+            assert!(
+                cases.get() >= 20,
+                "derived phase-two position {position} went dark: {}",
+                cases.get()
+            );
+        }
+        eprintln!(
+            "phase-two path reads: first={} (floor 128), later={} (floor 200), long={} (floor 50), derived positions={:?} (floor 20 each)",
+            first_steps.get(),
+            later_steps.get(),
+            long_paths.get(),
+            derived_positions.map(|count| count.get())
+        );
     }
 }

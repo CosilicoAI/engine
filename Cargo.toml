@@ -1,6 +1,6 @@
 [package]
 name = "axiom-rules-engine"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "Temporal-relational runtime for compiling and executing Axiom RuleSpec (experimental API)."
@@ -8,13 +8,19 @@ repository = "https://github.com/TheAxiomFoundation/axiom-rules-engine"
 keywords = ["rules-engine", "rules-as-code", "legal", "policy", "rulespec"]
 # The published crate carries the library, CLI, and format docs only. Tests,
 # fixtures, and the Python wrapper stay repo-only. Generated schemas also stay
-# out (they regenerate via `emit-schemas`) with one exception: the `schema`
-# feature's src/schema.rs include_str!s compiled-artifact.v1.schema.json, so
-# that file must ship or all-features builds (docs.rs included) cannot compile.
+# out (they regenerate via `emit-schemas`) with two exceptions: the `schema`
+# feature's src/schema.rs include_str!s the archived
+# compiled-artifact.v1.schema.json and compiled-artifact.v2.schema.json, so
+# those files must ship or all-features builds (docs.rs included) cannot
+# compile.
+# build.rs stamps the artifact's `engine_build`; without it a published crate
+# would not build.
 include = [
+    "build.rs",
     "src/**",
     "docs/**",
     "schemas/compiled-artifact.v1.schema.json",
+    "schemas/compiled-artifact.v2.schema.json",
     "README.md",
     "LICENSE",
 ]
@@ -43,11 +49,12 @@ fs = []
 schema = ["dep:schemars"]
 # Stage-2 prototype for the ratified unit-derivation semantics. The runtime
 # configuration inside the module is independently disabled by default. This
-# feature does not extend artifact v2 or any publication/launch surface. CI
+# feature does not extend the compiled artifact format or any
+# publication/launch surface. CI
 # also runs `cargo test --features "schema unit-derivation"`, which covers the
 # module's unit tests, the stage-3 CLI fixture, and the four experimental
 # stage-3 schemas.
-unit-derivation = ["dep:num-bigint"]
+unit-derivation = []
 
 [[bin]]
 name = "axiom-rules-engine"
@@ -58,12 +65,16 @@ required-features = ["fs"]
 # Default features off: the `clock` feature (wall-clock reads) stays out of
 # the core, which never reads the current time and must not on wasm hosts.
 chrono = { version = "0.4.42", default-features = false, features = ["serde", "std"] }
-num-bigint = { version = "0.4.6", optional = true }
+num-bigint = "0.4.6"
+num-integer = "0.1.46"
 rust_decimal = { version = "1.39.0", features = ["maths", "serde"] }
 rust_decimal_macros = "1.39.0"
 schemars = { version = "1", features = ["chrono04", "rust_decimal1"], optional = true }
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.145"
+# `unbounded_depth` only exposes `Deserializer::disable_recursion_limit`; every
+# `serde_json::from_str` keeps its 128-level limit. `src/json.rs` turns the
+# limit off for one bounded reader, after measuring the document's nesting.
+serde_json = { version = "1.0.145", features = ["unbounded_depth"] }
 serde_yaml = "0.9.34"
 thiserror = "2.0.17"
 

@@ -4,6 +4,762 @@ Short decision log for architecture choices. Publicly and internally, this is
 the Axiom Rules Engine; the Rust crate and executable are `axiom-rules-engine`. One
 entry per decision, most recent first.
 
+## 2026-12-22 — RuleSpec reports the keys it does not know
+
+**Decision.** An unknown key in a rule or a version gives an
+`unknown_rulespec_key` diagnostic, which strict loading makes an error. An
+interval table refuses one in either mode, and the keys only it takes are
+unknown on any other kind. When a rule fails to lower because it lacks something
+it must declare, the error also lists that rule's unknown keys. A YAML merge key
+(`<<`) is an error. So are a rule-level date or formula beside a non-empty
+`versions` list, and a version of a table rule that has a formula or no values.
+
+**Why.** An encoder candidate wrote the end date of a version as
+`effective_until`. The loader dropped the key, and the version never ended
+(#317). The loader ignored the refused shapes too, so a module could state
+something the engine never applied. An unknown key stays a warning by default
+because existing modules have some: two in `rulespec-us` have `visibility`.
+
+**Consequences.**
+
+- This breaks Rust callers. `RuleSpecError` gains
+  `InvalidKey { path, message }` and `WithUnknownKeys { error, keys }`, and
+  `RuleSpecDiagnosticCode` gains `UnknownKey`. Neither enum is
+  `#[non_exhaustive]`, so an exhaustive match needs an arm for each.
+- `WithUnknownKeys` holds the original error in `error`, and its `source()`
+  returns that error, as a `Box<RuleSpecError>` to a caller that downcasts it.
+  It wraps only the errors that say what a rule must declare: `MissingRuleKind`,
+  `MissingFormula`, `MissingEffectiveFrom`, `MissingIndexedBy`,
+  `MissingDataRelationArity`, `InvalidDerivedRelationFormulaVersions`,
+  `RelationPathRequiresBinaryDeclaration`, and the variants whose names start
+  with `MissingDerivedRelation`, `MissingSourceRelation` or `MissingAmendment`. A
+  caller that matches one of these must also look inside the wrapper. Every other
+  error, such as `Formula` or `UnsupportedRuleKind`, comes back as it was.
+- `RuleDefinition` gains the field `metadata`, so a struct literal that names
+  every field must add it.
+- An unknown key in a block inside a rule, such as `derived_relation`, is still
+  dropped without a diagnostic.
+
+## 2026-12-21 — A quotient that is not a decimal stays exact
+
+**Decision.** When a rule states no rounding, the engine keeps the exact value.
+A division whose quotient a `Decimal` cannot hold gives a fraction, and explain,
+fast and decimal dense compute with it exactly until a rule rounds it or it is
+written. Comparisons get no tolerance. `f64` dense stays inexact.
+
+**Why.** `2 / 3` rounded to 28 digits is a little above two thirds, so
+`200 >= (2 / 3) * 300` was false and a rule decided against the household at its
+own threshold (#318). A tolerance would trade that error for another one nobody
+wrote into the law, and rewriting each rule to multiply first fails where the
+fraction is a rule of its own.
+
+**Consequences.**
+
+- A comparison, `min`, `max`, `floor`, `ceil`, declared rounding, zero-divisor
+  check, table key or choice of an interval table row downstream of an inexact
+  quotient can change, and only where the 28 digits fell on the wrong side of the
+  exact value.
+- A written value keeps the digits it had, with three exceptions. One that a
+  decimal holds is written as itself: `(2 / 3) * 300` now writes `200`, not
+  `200.00000000000000000000000001`. And where those digits have drifted from the
+  exact value by more than one part in 10^18 (or 10^-18, for a value below
+  one), the decimal nearest the exact value is written. And where a comparison,
+  branch, `min`, `max`, ranking, `floor`, `ceil`, declared rounding, table key,
+  choice of an interval table row or count gives another result on the exact value
+  than on the rounded quotients, the digits that follow from the new result are
+  written.
+- Each number carries the decimal it used to be beside its exact value, because
+  those digits are what recorded expectations hold. Writing the decimal nearest
+  the exact value instead would change the last digit of some of them.
+- A fraction's denominator is bounded at 4,096 bits, in every evaluator. One with
+  a longer denominator is rounded to the nearest decimal, and evaluation
+  continues from that. The numerator needs no bound: the decimal range keeps it
+  within 96 bits of the denominator.
+- Nothing decided depends on the order of related entities once the value of one
+  of them is a fraction. Their sum is exact, only the total can overflow, and the
+  bound applies to the least common multiple of their denominators, past which
+  each value is rounded before they are added. Testing each step of the sum
+  instead gave explain, which goes by id, and dense, which goes by batch order,
+  different answers. The digits that adding rounded quotients gives, whose last
+  places can still depend on the order, are only ever written.
+- Whether two values add, subtract and multiply as decimals depends on their
+  exact values and not on how they were computed, for the same reason.
+- Declared rounding gives a fraction the declared places or fails with
+  `ArithmeticOverflow`. Rounding to as many places as fit would have turned
+  10^27 + 1/30, rounded up to the cent, into 10^27 + 0.1.
+- Decimal products and sums still round in the 28th digit, and a sum of decimals
+  over related entities still adds them in the evaluator's order. Making them
+  exact too would change what programs that never divide compute.
+- `num-bigint`, until now a dependency of the `unit-derivation` feature alone, is
+  a dependency of the core, with `num-integer`, which it already used.
+- `ScalarValue` and `DenseColumn` each gain a variant for values inside an
+  evaluation. No request, response, artifact or public method returns one, but
+  an exhaustive `match` in Rust needs an arm. `apply_output_rounding` returns a
+  `Result`, since rounding can now fail. The artifact format is unchanged:
+  compiling and loading do not evaluate.
+- [Exact fractions](docs/execution-semantics.md#exact-fractions) is the contract.
+
+## 2026-11-05 — Lifetime requests compile only what their outputs reach
+
+**Decision.** Both lifetime wire versions bind each requested output's durable
+ID first, then compile those outputs and the rules and parameters they reach,
+and no other rule. For Rust callers, `CalculationLifetimePlan::from_artifact`,
+`DenseCompiledProgram::from_program` and `from_artifact` still compile every
+rule of the entity.
+
+**Why.** The API compiled every rule of the request's entity before it read
+`outputs`, so a rule no output reaches could refuse the request by reading
+another entity's rule directly or by reading a relation (#298). #292 gave dense
+a requested compile, and lifetime requests now use it with v2's calculation-date
+version selection.
+
+**Consequences.**
+
+- Dense keeps the refusal and message for a request with a single defect, an
+  unsupported construct a requested output reaches. When a request has several
+  defects, the API may report an earlier validation error or a different reached
+  refusal first. A request the API accepted before returns the same outputs
+  (`tests/lifetime_requested_closure_properties.rs`).
+- A request may name any `Scalar` rule as an output. The whole-root compile
+  listed only the `Scalar` rules a root rule reaches, so the API used to answer
+  "unknown public output" for any other.
+- After it re-admits the artifact and runs the common request-shape and
+  observation-period checks, the API checks that the entity exists, validates
+  outputs in request order, then validates v2's calculation-period name and
+  period and compiles. So it reports an unknown entity before any
+  calculation-period error, and invalid or duplicate outputs before
+  calculation-name errors and compile refusals. It compiles in output order,
+  following each output's dependencies, where the former whole-root preparation
+  walked a `HashMap`, so a request that reaches several refusals can get a
+  different one first. The API still checks batch rows and cells after it
+  compiles, so a reached compile refusal comes first. A refusal in a rule no
+  requested output reaches no longer fires, so a request it used to refuse can
+  now fail those later checks instead. For v2, the API still checks that
+  `output_period` equals `calculation_period` before the common path.
+- The API refuses an entity no rule belongs to with `UnknownEntity` itself, since
+  a closure of `Scalar` rules would otherwise run for an entity the program never
+  mentions.
+- A supplied public input must resolve through the artifact's input catalog.
+  The API admits its slot when the closure needs it or the checked interface
+  lists it for the request's scope: the entity's underlying ID kind for a
+  filtered entity, and `Scalar` itself for a `Scalar` request. The interface
+  derives input scopes from read sites across formula versions, rule references
+  and relation predicates, whether or not the requested closure reaches them.
+  The API still accepts every column the whole-root check accepted for a
+  requested root kind, `Scalar` included. It validates and counts every admitted
+  column against request limits, then gives the plan only the columns the
+  closure reads.
+- v2's `selected_versions` lists only the rules and parameters the outputs reach.
+
+## 2026-11-03 — Formula and input errors name what the user wrote
+
+**Decision.** Three errors now report what the user wrote, not what the
+loader or binder made of it.
+
+- `RuleSpecError::Formula` becomes a struct variant,
+  `Formula { rule, effective_from, error }`. A parse error in a rule's formula,
+  or a lowering error in a derived relation's predicate, names the rule, and
+  the version's `effective_from` when the rule has several. Its position
+  counts from the formula as written, whitespace around it included. An error
+  from the module the loader generates from every rule still names no rule.
+- The new `RuleSpecError::EffectiveDateOutOfRange { path, name, field, date }`
+  refuses any `effective_from` or `effective_to` outside 0000-01-01 to
+  9999-12-31, for every rule kind and every place a date can sit.
+- `EvalError::AmbiguousInput` gains `other_name: Option<String>`. `name` and
+  `other_name` are the conflicting records' names as the request spelled
+  them. `other_name` is set only when the two spellings differ.
+
+**Why.** The loader writes version dates into generated formula source
+unquoted, and chrono spells a year outside four digits with a sign, so
+`+10000-01-01` failed as a parse error at a position in source the user never
+sees. Parse positions counted from the trimmed formula, and nothing said which
+of a module's formulas failed. The ambiguous-input error named the bound
+slot, which a qualified program's binder refuses, and named neither
+conflicting input.
+
+**Consequences.**
+
+- This breaks Rust callers in three ways. A pattern `Formula(_)` must become
+  `Formula { .. }`. `RuleSpecError` is not `#[non_exhaustive]`, so an
+  exhaustive match needs an arm for `EffectiveDateOutOfRange`. A pattern or
+  struct literal of `AmbiguousInput` without `..` must name `other_name`.
+  "Dense batches justify every row count they claim" (2026-10-14) already
+  makes the next release a breaking one, 0.3.0; these changes ship in it.
+- The display text of all three changes. Anyone who matches on it needs to
+  update. The generated-module case keeps `failed to parse RuleSpec formula:`.
+- The date check refuses some input that the loader accepted before, when no
+  writer emitted the date: a table's `effective_to` and later versions, the
+  dates of derived and data relations, and a rule-level `effective_from`
+  beside a `versions:` list. None of these can be written into the formula
+  source, and accepting them would leave one date rule for some kinds and none
+  for others. No tracked fixture uses such a date.
+- Direct `Engine` callers bind slots themselves, so their ambiguity error
+  names the slot and leaves `other_name` unset.
+
+## 2026-11-02 — Dense can compile only the outputs a caller requests; a direct cross-entity read stays refused
+
+**Decision.** `DenseCompiledProgram::from_program_for_outputs` and
+`from_artifact_for_outputs` compile the requested outputs and the rules they
+reach, and no other rule. The Python loaders `CompiledDenseProgram.from_file`,
+`from_composed_file` and `from_artifact_file` take the same request as
+`outputs=`. Without a request, `from_program`, `from_artifact` and the Python
+loaders still compile every rule of the root entity. Dense keeps refusing a
+direct read of another entity's rule, with no relation, by a rule it
+evaluates on root rows; the refusal now says that this is deliberate and
+names the data relations the program declares between the two entities.
+
+**Why.** A module names every rule its import closure reaches, so a whole-root
+compile judges rules that no wanted output reaches. 26 USC 32 for `TaxUnit`
+and 42 USC 1382 for `Person` both failed that way in `rulespec-us`, on an
+unrelated rule that reads a rule of another entity (#266). A compile of the
+requested closure judges only the program the caller asked for, and its
+contents follow from the request alone.
+
+The direct read stays refused. Explain evaluates it on the reading rule's own
+entity id, so with well-kinded data, where a person's facts are keyed by
+person ids, a `TaxUnit` rule's direct read of a `Person` rule finds none. A
+dense batch holds the rows of one entity and reaches another entity's rows
+only through a relation batch, and the artifact interface relies on dense
+never reading a slot it does not list. A one-to-one or broadcast read would
+need a contract of its own.
+
+**Consequences.**
+
+- New public Rust API: the two constructors above, and `DenseCompileError`
+  variants `NoRequestedOutputs`, `UnknownOutput { output, rule }`,
+  `OutputOfOtherEntity { output, entity, root_entity }` and
+  `OutputsSpanEntities(Vec<String>)`. `CrossEntityDependency` gains
+  `reader_entity` and `relations`, and its message keeps its first clause and
+  adds the advice. A `match` on `DenseCompileError` without a wildcard, or a
+  `CrossEntityDependency` pattern that lists its fields without `..`, needs
+  updating.
+- New Python API: `outputs=` on the three loaders and on the native
+  extension's. A single string raises `TypeError`. A closure program's
+  `output_names`, `root_inputs` and `relations` list only what its rules
+  read; `derived_metadata` still lists every rule of the module.
+- Requested outputs are rule names, as `execute` takes them. Each must be a
+  rule of the root entity or a `Scalar` rule. With no entity named, the
+  outputs name it; `Scalar` outputs alone take the program's one non-scalar
+  entity, as the whole root does, since a `Scalar` rule (any rule written
+  without `entity:`) can read that entity's rules. An empty request, an
+  unknown name (with a hint when it is a rule's legal id), another entity's
+  rule, and outputs of several entities each fail with their own error.
+- The refusal of a direct read depends on the read alone, not on the path a
+  compile reaches it by: the reading rows are root rows. A filtered root
+  (such as `SnapUnit`) is matched to relations by the kind of its ids, and
+  only data relations are named.
+- For every output both compile, the closure and whole-root programs give the
+  same values and errors on any batch the whole-root program binds. A closure
+  batch needs only the columns and relations the closure reads, so a batch
+  that omits a relation only another rule reads binds for the closure alone.
+- Only the dense compile is limited to the closure. Relation entity typing
+  still covers the whole program, as artifact compilation does, and the
+  Python loaders still compile the whole RuleSpec import closure into an
+  artifact first, so a rule no output reaches can still fail those checks.
+- The Python extension infers a batch's row count from the program's own
+  root inputs and relations, so a closure batch can need an explicit
+  `row_count` where the whole root's did not.
+- Tests: synthetic fixtures with the 26 USC 32 and 42 USC 1382 shapes; the
+  parity suite compares the closure with the whole root and explain over its
+  three dense profiles, and again with an unreached crossing added; a property
+  over the artifact-interface generator compares each rule's closure with the
+  whole root.
+
+## 2026-11-02 — Lifetime execution can fix law at a calculation period
+
+**Decision.** Add a `run-lifetime` CLI command and its JSON wire, with
+schemas `lifetime-request`/`lifetime-response` v1 and v2. v1 runs the
+existing Decimal lifetime executor on aligned period batches. v2 adds
+`calculation_period`: every rule and parameter table the program reaches uses
+the version in force at that period's start, while each observation keeps
+its own dates for inputs and `period_start`/`period_end`. The Rust surface
+is `dense::CalculationLifetimePlan` and `dense::SelectedVersion`; the response
+reports each selected version's original index and bounds. Add the formula
+builtin `calendar_years_to_months(years)`. A `sum_top_n_over_periods` count
+may itself reduce over periods (`count_over_periods(...)`), evaluated once
+per row in lifetime context.
+
+**Why.** A benefit computed in one year often applies that year's formula
+and tables to a completed earnings history. Selecting law at each
+observation's date answers a different question, and v1's reference date,
+the last observation's start, is not the calculation year when the history
+ends earlier.
+The count of years to keep is itself often a count over the history, which
+the top-N count could not express.
+
+**Consequences.**
+
+- v2 refuses relations a requested output reaches, Float input columns, inputs
+  outside the requested closure and the interface's admission scope, and
+  observations that do not end before the calculation starts. A missing formula
+  or table version at the calculation
+  start is refused by name, with no fallback to an older version.
+- Commencement in a calculation plan is checked at the calculation start;
+  v1 keeps main's per-rule check (#270).
+- In a nested count, values inside its reductions keep each period.
+  Outside them, a value must agree across periods, or that row fails:
+  - a bare input with `LifetimePeriodVaryingInput`, as any bare lifetime
+    input does;
+  - a parameter with `OverPeriodsTopNPeriodVarying`, except in a plan, which
+    fixes the parameter's version.
+
+  The same varying input used as a flat count fails with
+  `OverPeriodsTopNPeriodVarying` instead
+  (`tests/lifetime_law_properties.rs`,
+  `period_varying_values_in_a_count_fail_with_their_own_errors`).
+- `calendar_years_to_months` takes Integer or exactly integral Decimal years
+  and refuses Float, fractions and i64 overflow. Fast mode declines it, and
+  the artifact node extends format 3 (see `docs/artifact-format.md`).
+- `capabilities` lists a new `lifetime_calculation` capability: the engine
+  reads `calendar_years_to_months`, nests reductions in a top-N count and
+  runs `run-lifetime` (wire v1 and v2).
+- `docs/lifetime-cli.md`, `docs/calendar-unit-conversion.md` and
+  `docs/execution-semantics.md` give the contracts. The tests are
+  `tests/lifetime_cli.rs`, `tests/lifetime_calculation.rs`,
+  `tests/lifetime_law_properties.rs` and the cross-path differential
+  `tests/lifetime_differential.rs`.
+
+## 2026-11-02 — Dense text columns share their values
+
+**Decision.** `DenseColumn::Text` holds `Vec<Arc<str>>` instead of
+`Vec<String>`. Rows that hold the same text share one allocation. Dense fills
+a text column by cloning the `Arc`, never the text: a broadcast literal, a
+projection to each related row, a parameter lookup, each read of an input or
+cached rule, and each row an `if` or a cached stretch merges. Text literals and
+parameter tables become `Arc<str>` once, at dense compile time, and
+`assign_rows` moves each value instead of cloning it.
+
+An error that quotes a column's value is not formatted when a row fails.
+Three errors do this:
+
+- `NoMatchingArm`: a `match` with no arm for its subject
+- `LifetimePeriodVaryingInput`: a lifetime input that varies across periods
+- `OverPeriodsTopNPeriodVarying`: a `sum_top_n` whose `n` varies across
+  periods. A text `n` compiles, so its values can be texts.
+
+The row records a quoted error that shares the text, and the compile-time
+labels of the `match`. Consecutive rows failing on the same value
+share one. Its message is built only for the error a call reports, with
+strings reserved fallibly. If the allocator refuses one, the call fails with
+the refusal of a buffer of the rows the error was raised on. Every other
+`RowErrors` entry is unchanged.
+
+**Why.** After "Dense execution reserves every row-count buffer fallibly"
+(2026-10-14), every row buffer was reserved fallibly, but a text column
+copied its value's heap data once per row with ordinary allocation. A stated
+related count of N over a root text of L bytes asked for
+about N × L bytes in small allocations. On wasm32 or under an address-space
+limit the first refused one aborted the process; on a host that overcommits
+memory the rest could exhaust it. An error naming the text copied it once per
+failing row in the same way.
+
+**Consequences.**
+
+- `DenseColumn::Text` is a public type, so this breaks callers that build or
+  match text columns outside the crate. `DenseColumn::Text(vec!["a".into()])`
+  builds one, and `&*value` or `value.to_string()` reads one. The Python
+  extension converts at its boundary, so Python callers see no change.
+- A quoted error is built lazily, not eagerly. Building it when recorded
+  would allocate the text's rendering for errors no call reports, such as a
+  later row's failure when an earlier row fails first. The plan for this
+  change named `Rc<EvalError>` entries; those would still build each message
+  when recorded.
+- Ready errors (everything but the three above) are stored and cloned as
+  before. None of them quotes a text from a column.
+  `OverPeriodsTopNOutOfRange` quotes `n`, but only after `n` converted to a
+  number, so its label is a number; a text `n` fails that conversion first.
+- Text comparison compares contents, as before. Sharing changes no result:
+  `tests/dense_text_explain.rs` checks dense against explain on generated
+  text programs, in both numeric modes.
+- `tests/dense_text_alloc.rs` runs under the shared guard allocator
+  (`tests/support/guarded_alloc.rs`), with texts four times a 16 KiB cap. A
+  run whose result names no long text makes no allocation as large as the
+  cap. Refusing any one large allocation of a run that does changes its
+  result only to the refusal naming one of the batch's counts.
+
+## 2026-10-31 — Relation roles express guarded household membership
+
+**Decision.** Add terms and qualified reads, parameters in predicates,
+relation atoms, term comparisons, bounded `exists` and path sources to
+derived relations. Advertise the completed series as `relation_roles`.
+Keep recursion (#231, #253) and the three-valued option (#215, #251) outside
+this series.
+
+**Why.** A household predicate needs facts about both ends of a pair,
+required combinations between people in scope, and co-residents reached
+through a residence roster. The synthetic 7 CFR 273.1 fixture demonstrates
+those operations without inventing a bounded substitute for a transitive
+household closure:
+
+- It computes the exact household when no residence exception applies and
+  the applicant's two-tie set is closed under ties.
+- Otherwise it reads supplied household ids. With every supplied fact true,
+  one full-period residence record for each co-resident, complete pair facts
+  and correct ids wherever read, it never silently returns a wrong household.
+
+**Consequences.** Explain and fast evaluate the constructs; dense refuses a
+reachable qualified read, atom, term comparison, `exists` or path source by
+name and names #218. Dense also compiles parameter reads in predicates.
+The series extends artifact format 3 and its checked interface block (#250).
+Programs using qualified reads, atoms, term comparisons, `exists` or path
+sources refuse tuples supplied under any derived relation's name; programs
+using none keep their existing union of supplied and derived tuples.
+An atom, `exists` or path source also refuses lenient request binding.
+
+The fixture declares every input with no default. Missing household ids
+fail evaluation naming `snap_household_unit` when a guard selects the
+supplied case. The tests cover eleven hand-worked households, compare an
+independent union-find oracle over generated residences, and check symmetry,
+partitioning, participation, order, modes and deferral. The pilot module in
+rulespec-us#1428 comes from the encoder; this fixture is an engine test input.
+
+## 2026-10-14 — Python callers can state a dense batch's row count, and the extension never defaults it
+
+**Decision.** The Python dense surface takes an optional stated row count.
+`CompiledDenseProgram.execute` and `execute_f64` take a keyword `row_count`
+(keyword-only in the extension), and an `execute_lifetime_f64` batch can take
+the form `(inputs, relations, row_count)`. A stated count becomes
+`DenseBatchSpec::row_count`, so the engine checks it as it checks a Rust
+caller's: every supplied root column and every relation's offsets must agree
+with it, and the engine refuses a count above `MAX_DENSE_ROWS`. With no stated
+count, the extension takes the count as before: from the first supplied root
+input column, in the program's order, else from the first relation's offsets.
+When neither gives one, it raises `ValueError` naming the program's root
+inputs and any supplied inputs outside them, and saying how to state the
+count. It never defaults to zero rows.
+
+**Why.** Rust callers set `row_count` directly; Python callers could not. An
+input-free program (a constant or a parameter lookup) could never run from
+Python. A call that left out the program's root input, or misspelt its key,
+got the false error "dense compilation produced neither root inputs nor
+relations". Since #201 the engine treats an absent input as missing on the
+rows that read it, so with a stated count it reports that. Defaulting to zero
+rows would instead turn a misspelt key into an empty result with no error,
+because no row would read the input.
+
+**Consequences.**
+
+- The extension accepts any non-negative Python or numpy integer that fits
+  `usize` as a stated count, and refuses a bool. Every such count reaches the
+  engine, so `MAX_DENSE_ROWS` alone decides which counts the engine refuses as
+  too large.
+- One Python integer now reaches the executor's per-row buffers, as a Rust
+  caller's `row_count` already could. The executor reserves those buffers
+  fallibly (the entry below), so it refuses a count under the bound that the
+  allocator can't serve: `row_count=2**50` on a constant program raises
+  `RuntimeError` naming the count.
+- The extension reads `related_row_count` the same way: it refuses a bool, and
+  a count above `i64::MAX` reaches the engine instead of raising
+  `OverflowError`.
+- A call to a program that reads a relation, with no root column, no stated
+  count and no relations, now gets "missing dense relation batch `<key>`",
+  naming the key, instead of "dense execution requires relation data".
+- The extension still ignores supplied inputs outside the root inputs when it
+  finds a row count, and names them only in the error for a batch with no row
+  count.
+
+## 2026-10-14 — Dense execution reserves every row-count buffer fallibly
+
+**Decision.** Every buffer the dense executor sizes by a row count, the
+batch's `row_count` or a relation's related count, is reserved with
+`Vec::try_reserve_exact`, through `row_buffer`, `filled_rows` and
+`copied_rows` in `src/lazy.rs`. When the allocator refuses one, the call
+fails with `EvalError::TypeMismatch` naming the count ("evaluation needs a
+buffer of N rows, more than this process can allocate"), propagated through
+`Flow` like any whole-call error. A batch whose buffers fit gets exactly the
+results it got before.
+
+**Why.** Binding (the entry below) bounds each count by `MAX_DENSE_ROWS` and
+reserves a relation's owners fallibly, but trusts a count up to that bound.
+Execution then filled broadcast literals, operator results, row masks,
+projections and cached rule columns with `vec!`. Two kinds of batch could
+therefore still abort the process, the Python interpreter included:
+
+- a stated related count whose 8-byte owners fit but whose 16-byte decimal or
+  24-byte text buffers did not
+- a huge `row_count` for a rule with no input and no relation, such as
+  `formula: 5` over 2^50 rows
+
+**Consequences.**
+
+- The covered buffers are:
+  - every operator's output column, broadcast literals and period dates
+  - placeholders for missing inputs and failed rows
+  - copies of input columns and of cached rule columns
+  - numeric conversions and comparison outcomes
+  - root and related row masks, and root-to-related projections
+  - related counts and sums, parameter lookups, and the lifetime executor's
+    reductions
+
+  `RowMask`'s set operations now return `Result`, so the bulk evaluator
+  propagates a refusal too; there it sends the request to explain, as any bulk
+  error does.
+- Some buffers are gone rather than made fallible:
+  - a mask with no active row holds no bits
+  - masks and relation offsets share their `Vec` instead of copying it into
+    an `Rc` slice
+  - `not` negates in place
+  - a period-invariant input moves its column out instead of copying it
+  - `RowErrors` renames its entries in place and restricts them by inserting
+    them one at a time; collecting into a
+    new map gathered every entry in one buffer first
+- A rule before its commencement date types its formula, which allocates the
+  formula's column, before it records an error on every row. A batch too large
+  to evaluate is refused before a pass over its rows.
+- Still infallible:
+  - allocations sized by something other than a row count (one per rule,
+    period, output or relation key)
+  - the heap data of each text value, cloned per row with ordinary allocation
+    (dense text columns now share their values; see the 2026-11-02 entry)
+  - the entries `RowErrors` records, one per failing row; dense records them
+    only after a buffer for the same rows was granted
+- A reservation fails only when the allocator refuses it. On a host that
+  overcommits memory, a large but possible count can pass its reservation and
+  still exhaust memory as the buffer is filled. A request no host can grant is
+  an error everywhere. On wasm32 the allocator returns null when linear memory
+  cannot grow, so there a request that does not fit in 4 GiB is an error too.
+- `tests/dense_executor_alloc.rs` runs in its own binary, so a regression aborts
+  only that binary. Its allocator refuses three things: any single allocation
+  above a cap that a test sets, the nth allocation of at least 2 KiB that a
+  test chooses, and anything past 1 GiB live. A regression therefore aborts
+  promptly. The cap tests a count whose narrow buffers fit and whose wide ones
+  do not, with small, real batches. Refusing each large allocation in turn
+  reaches the buffers no wider than one already granted, such as masks and
+  copies, which no cap can single out.
+
+## 2026-10-14 — Dense batches justify every row count they claim
+
+**Decision.** Dense binding refuses a batch whose row counts nothing confirms,
+before it makes any allocation sized by them. (Diagnostics and schema metadata
+still allocate; no buffer sized by an unconfirmed count does.) `row_count` is
+the caller's stated root row count: every supplied root column must have that
+length, and it is at most `MAX_DENSE_ROWS` (`isize::MAX` divided by the widest
+per-row buffer element). A relation's related row count is its last offset. A
+nonzero one must be confirmed by a supplied related column of that length or
+by an explicit `DenseRelationBatchSpec::related_row_count`; a stated count
+must equal the last offset, and so must every supplied related column, whether
+or not the program reads it. Counts above `MAX_DENSE_ROWS` are refused, and
+the owners buffer is reserved with `try_reserve_exact`, so a reservation the
+allocator reports as failed is an error rather than an abort. A reservation
+that succeeds guarantees nothing about later allocations. Violations are
+`EvalError::TypeMismatch`.
+
+**Why.** Binding allocates one owner per related row, and the offsets were the
+only statement of how many there are. A relation with no related column (a
+`len`, or a filter that reads only the current entity) sized that buffer from
+the last offset alone: offsets `[0, usize::MAX]` panicked with "capacity
+overflow", and `[0, 2^50]` aborted the process, the Python interpreter
+included. `row_count = usize::MAX` overflowed `row_count + 1`. Requiring
+confirmation turns a malformed offsets vector into an error, as `row_count`
+already did for root columns.
+
+**Consequences.**
+
+- A caller that passes offsets with related rows but no related column must
+  state the count: `related_row_count` in Rust, or
+  `DenseRelationBatch(related_row_count=...)` (the `"related_row_count"`
+  relation-dict key) in Python. It is the caller's assertion, so it should be
+  counted independently of the offsets: one per root and member pair, so a
+  related entity two roots share counts twice. Fixtures in this repository
+  that built such relations now state the counts they built.
+- Missing input columns keep their lazy meaning: an absent root or related
+  column fails only the rows that read it. A relation whose only related column
+  is omitted that way still needs its count confirmed, by a stated count.
+- Binding first walks the schemas in order, checking each key's offsets when
+  its first schema reaches it and each schema's read columns, so the first
+  error a per-schema binding reports is unchanged. Confirmation, the bound and
+  the columns no schema reads are checked after that walk, key by key. The
+  Python extension does not convert unread columns; it passes their lengths
+  in `DenseRelationBatchSpec::input_lengths` (columns supplied by length
+  alone, checked like `inputs` but never readable), so the engine orders
+  the length and confirmation errors, and the extension makes no allocation
+  sized by a claimed length. Unread entries get none of the checks converted
+  columns get: their `len()` is taken as is, with no rank or dtype check.
+  The `DenseRelationBatch` wrapper passes each entry through `np.asarray`,
+  so there a `(3, 2)` array has length 3; the native extension called
+  directly takes any sized object. An unread length that matches is
+  trusted like a stated count, so it can authorize an owners reservation up
+  to the bound. The extension
+  raises its own errors before the engine checks anything, including a
+  root column's length: an unread entry with no `len()` (`ValueError`), a
+  non-string key (`TypeError`), and every error converting a read column.
+- The extension's conversion of read columns checks rank and keeps the dtype
+  of an empty array only for the cases it names: a numpy array that is not
+  one-dimensional is refused, and an empty integer, float or string array
+  keeps that dtype. Other empty arrays (complex, object, datetime, among
+  others) still fall through to the list fallbacks and read as bool. A
+  negative `related_row_count` raises `ValueError`. (The entry on Python
+  callers stating a row count changes how the extension reads a count: one
+  that fits `usize` now reaches the engine.)
+- A stated count is trusted up to the bound. Binding's owners reservation fails
+  cleanly only when the allocator reports the failure. Execution then reserves
+  each per-row buffer fallibly too (the entry above), so a count that fits the
+  owners buffer but not a later, wider buffer is refused there, when the
+  allocator reports that failure.
+- `DenseRelationBatchSpec` gained two public fields (`related_row_count`,
+  `input_lengths`), which breaks struct literals outside this crate; it now
+  derives `Default`, so literals can end with `..Default::default()`. With the new refusal, that makes the next release a
+  breaking one for 0.2.x users: cut it as 0.3.0.
+- Root columns, and the columns no schema reads within a key, are reported
+  smallest name first; read columns keep schema order. So a malformed batch
+  reports the same error on every run.
+
+## 2026-10-10 — Format 3 carries the program interface and separate producer identities
+
+**Decision.** `ARTIFACT_FORMAT_VERSION` is 3. Compiled artifacts carry
+`program.interface`: an entity roster, input slots and relation
+descriptors derived from the embedded program. The loader re-derives the
+block and requires equality. Four identities have separate fields:
+`artifact_format_version`, `engine_version`, `engine_build` (commit and dirty
+flag), and `source_closure` (the hashes of every RuleSpec module text read,
+with an aggregate digest). Only the format identity gates loading; the
+other identities record the producer and source. An IR compile omits
+`source_closure`.
+
+The default loader accepts format 3 only. Format 2 requires the named
+`from_legacy_format_2_*` loader or the corresponding CLI, Python or wasm
+opt-in, and remains format 2 in memory with no interface. Its normalizations
+and retired fast-path metadata tolerance are preserved. `migrate artifact`
+continues to read and write format 2. The v2 schema is archived; the current
+schema describes format 3.
+
+RuleSpec's `inputs:` block declares an election with strict
+`election: {actor, provision}` metadata. Lowering stores sorted
+`ProgramSpec.input_declarations`, omitted when empty, so the interface is
+derived from the program alone. `interface.inputs[].election` is null for a
+fact. An election must name an input read by its declaring module; actor
+and provision must be well formed; declarations sharing a slot must agree.
+An unused parameter `indexed_by` label in the catalog is insufficient evidence
+of a read.
+Malformed, unsorted, duplicate or unknown IR declarations are refused. The
+engine never defaults an election: any `input_or_else` read of its slot
+is a compile error. Evaluation uses the supplied value; the simulation
+layer chooses whether to branch over an election and must not optimize a fact.
+
+**Why.** Hosts need a dependable description of the inputs and entities
+required to execute a program, and separate identities for wire compatibility,
+producer provenance and RuleSpec source. Format 2 does not require that
+description or those identities. It also tolerates missing fields and older
+emission shapes that format 3 deliberately closes. An old engine could ignore
+the new fields while a host relied on them, so a capability string alone
+cannot establish this contract.
+
+The 2026-10-04 decision kept format 2 because advisory `fast_path` metadata
+could remain valid under a retired analysis. The 2026-09-25 decision kept it
+because existing safely typed artifacts already met the tightened relation
+contract. Here every artifact gains required content and a loader-checked
+interface; neither reason preserves the new contract at format 2. The
+explicit compatibility loader retains safe existing artifacts without
+claiming they carry the format-3 interface.
+
+**Consequences.**
+
+- For source without elections, `program` with the interface removed and
+  `metadata` retain format 2's executable content. Elections add inert
+  declarations. No evaluator reads the interface or election declarations.
+- The derivation is frozen for every program a format-3 engine can already
+  load. Changing one of those programs' interfaces requires a format bump
+  and a compatibility derivation. A construct older engines refuse to
+  deserialize can extend the derivation and `RelationProvenance` for programs
+  using it without changing published artifacts; a derived relation without
+  `source_relation` (#214) is one such planned extension.
+- Stage-3 aggregation validates each embedded artifact through its own
+  loader and compares regenerated phase-two `program` and `metadata`.
+  Producer builds, versions and formats may differ. The source digest still
+  hashes the loaded source artifact's serialization, preserving legacy
+  digests across an engine rebuild.
+- `engine_build` uses a dependency-free build script that tolerates missing
+  git information. Artifacts are byte deterministic for a fixed build,
+  source and compile options. The identities and consistency checks do not
+  certify source authenticity; that remains in the signed release and
+  supervisor chain.
+
+**Alternatives.** Keeping format 2 or adding a 2-to-3 restamping command
+would assert identities that only recompilation can establish. Comparing
+whole phase-two artifacts would tie stage-3 loading to the running build;
+comparing executable content preserves its validity across rebuilds. An
+unfrozen derivation would let a later engine refuse previously published
+artifacts when its inferred interface changed.
+
+The independent review narrowed the interface's claims. Every potential
+read site contributes, including sites without type evidence; dtype claims
+are one way, integer includes whole decimals, and a null default means no
+uniform fallback. Entity flow retains direct `Scalar` queries alongside
+cross-entity references. An unresolved filtered alias has a null target,
+and filtering a kind to itself leaves supplied instances. Lookup slots
+record traversal direction without asserting cardinality; derived relations
+still accept supplied tuples. Slot kinds stay positional, nullable keys
+remain required, and id templates preserve kind spelling. Legacy byte
+preservation distinguishes canonical round trips from normalized dialects.
+
+The interface lives beside `ProgramSpec` in memory and is appended through
+an artifact wire struct, avoiding serde flattening's integer-key buffering.
+The later election requirement adds the one necessary program field:
+`input_declarations`, because the loader must derive elections from program
+content. Programs without elections still serialize that IR as before.
+General input dtype, default and domain declarations remain deferred;
+`only_related` and `input_for_year` retain their existing declaration checks.
+
+## 2026-10-13 — An empty `min`/`max` and a non-singleton `only` over related entities fail rather than default
+
+**Decision.** `min(r.f)` and `max(r.f)` (and `min_where` / `max_where`) over
+related entities fail with `EmptyRelatedAggregate` when no member is
+selected. `only(r.f)` fails with `MissingRelation` when none is and with
+`AmbiguousRelation`, which reports the count, when several are: the errors
+`only_related` (#261) raises for the same cases. Each error names the
+relation, the entity and the period. None of them returns 0, a
+sentinel, or the first member. A rule whose law gives the empty case a value
+writes it as a guard, `if len(r) > 0: min(r.f) else: <value>`; conditionals
+are lazy, so the guarded form never fails. The aggregates are new expression
+kinds (`extreme_related`, `single_related`); `ARTIFACT_FORMAT_VERSION` stays 2
+(#232, step 1).
+
+`only(r.f)` is a kind of its own, `single_related`, not an extension of
+`only_related`, which projects a Boolean input only. `ScalarExprSpec` does not
+deny unknown fields, so an engine that knows only `only_related` would load an
+`only_related` carrying a `where` clause, ignore the clause and answer over
+every member, with no error for the dropped clause. It refuses the other
+extensions: a derived value or any slot pair other than 0 and 1 at load, and a
+non-Boolean input at evaluation.
+Under a new kind that engine refuses the artifact instead. Where both
+apply (a Boolean input, no `where` clause) they are the same function in every
+mode, which `tests/single_related_vs_only_related.rs` checks on generated
+data; `only_related` alone refuses a non-Boolean value.
+
+**Why.**
+
+- A default would invent a value the law does not give. A family with no
+  children has no youngest child, and 0 would read as the age of a newborn. A
+  child in no family has no family income, and 0 would read as a family that
+  earns nothing. Where the law does say what the empty case is, the guard
+  states it in the rule, next to the citation, instead of the engine choosing.
+- Taking one member of an ambiguous `only` would make the answer depend on
+  dataset or id order, and would hide a data error (a person recorded in two
+  families) that the caller needs to see.
+- A failure names its cause at the rule that needs the value. A default would
+  flow silently into every rule that depends on it.
+
+**Consequences.**
+
+- Old to new: every artifact still loads, and a program that uses none of the
+  new aggregates compiles to the same bytes (checked against `origin/main` on
+  the repository's fixtures and on rulespec-nz and rulespec-us modules, PR #254).
+- New to old: an engine without the variants refuses an artifact that uses
+  them when it loads it, as for any new expression variant (#186).
+  `capabilities` lists `related_min_max_only` on engines that load them.
+- `min`/`max` compare numbers numerically and yield a decimal, as `sum`
+  does, and compare dates chronologically. Equal decimals of different scale
+  keep the larger scale, then the non-negative zero, so dense's batch order
+  and explain's id order give the same value.
+- Dense rows carry no entity ids. `EmptyRelatedAggregate` names the root
+  entity kind where explain names the id, as a missing root input does;
+  `MissingRelation` and `AmbiguousRelation` name the row index, as
+  `only_related` does, so each error means one thing in dense whichever
+  expression raised it. Every one of them names the relation as the formula
+  does. A derived relation's dense schema is keyed to the base relation of its
+  chain, and `only_related`'s dense errors had named that base relation where
+  explain names the derived one; they now name the derived one too.
+
 ## 2026-10-04 — Artifact `fast_path` metadata may be stale; loading accepts retired rule sets
 
 **Decision.** A fresh compile no longer lists "fast mode does not yet support
