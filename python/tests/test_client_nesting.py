@@ -163,8 +163,10 @@ def test_a_deep_request_that_json_cannot_hold_is_refused() -> None:
     circular = _deep_request(3)
     expr = circular.program.derived[0]["expr"]
     expr["items"].append(expr)
-    with pytest.raises(ValueError, match="nests too deep"):
+    with pytest.raises(ValueError, match="Circular reference"):
         _request_json(circular)
+    with pytest.raises(ValueError, match="nests too deep"):
+        _request_json(_deep_request(5_000))
 
 
 @pytest.mark.parametrize(
@@ -212,6 +214,21 @@ class _OtherRequest(ExecutionRequest):
 def test_a_value_the_two_writers_differ_on_is_refused(value: object) -> None:
     with pytest.raises(ValueError, match="only plain JSON values"):
         _request_json(_deep_request(BOUND, note=[value]))
+
+
+def test_a_shallow_request_keeps_pydantics_own_error() -> None:
+    with pytest.raises(ValueError, match="Unable to serialize unknown type"):
+        _request_json(_deep_request(3, note=object()))
+
+
+def test_a_deep_request_that_shares_its_parts_is_refused_promptly() -> None:
+    request = _deep_request(3)
+    expr = {"kind": "input", "name": "wages"}
+    for _ in range(BOUND - 1):
+        expr = {"kind": "max", "items": [expr, expr]}
+    request.program.derived[0]["expr"] = expr
+    with pytest.raises(ValueError, match="more than 50,000,000 values"):
+        _request_json(request)
 
 
 def test_a_program_key_the_client_does_not_model_is_checked_too() -> None:
@@ -264,6 +281,9 @@ def test_reading_an_artifact_reports_what_is_wrong_with_it() -> None:
     for text in ["[" * 300, "[" * 200_000, "[" * 300 + "9" * 5_000 + "]" * 300]:
         with pytest.raises(ValidationError, match="recursion limit exceeded"):
             _read_compiled(text)
+    # Deep, and holding a surrogate the engine refuses.
+    with pytest.raises(ValidationError, match="recursion limit exceeded"):
+        _read_compiled('{"x": ' + "[" * 300 + "]" * 300 + ', "y": "\\ud800"}')
     # Invalid, not deep: the standard library would accept it.
     with pytest.raises(ValidationError, match="Invalid JSON"):
         _read_compiled('{"x": "\\ud800"}')

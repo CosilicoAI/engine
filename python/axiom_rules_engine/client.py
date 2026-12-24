@@ -51,10 +51,15 @@ def _request_json(request: BaseModel) -> str:
     """
     try:
         return request.model_dump_json(exclude_none=True)
-    except PydanticSerializationError:
-        pass
+    except PydanticSerializationError as error:
+        if "depth exceeded" not in str(error):
+            raise
     try:
-        _check_plain(request)
+        if _plain_size(request, {}) > _MAX_DEEP_VALUES:
+            raise ValueError(
+                f"the request holds more than {_MAX_DEEP_VALUES:,} values, too "
+                "many to write when it nests this deep"
+            )
         text = json.dumps(
             request.model_dump(exclude_none=True),
             default=date.isoformat,
@@ -69,13 +74,22 @@ def _request_json(request: BaseModel) -> str:
     return text
 
 
-def _check_plain(value: object) -> None:
-    """Refuse a value that pydantic's JSON and the standard library's could
-    write differently. Exact types only: a subclass or another model may have a
-    serializer of its own, and pydantic has by now used up any iterator."""
+# A program that shares its parts, each twice at every level, would never finish
+# writing. This is far more than the engine takes in one formula (100,000).
+_MAX_DEEP_VALUES = 50_000_000
+
+
+def _plain_size(value: object, sizes: dict[int, int]) -> int:
+    """Count the values ``value`` writes, and refuse one that pydantic's JSON
+    and the standard library's could write differently. Exact types only: a
+    subclass or another model may have a serializer of its own, and pydantic has
+    by now used up any iterator. ``sizes`` keeps each container's count by its
+    id, so a shared one is walked once."""
     kind = type(value)
     if kind in (str, int, float, bool, type(None), date):
-        return
+        return 1
+    if id(value) in sizes:
+        return sizes[id(value)]
     if kind in (list, tuple):
         children = value
     elif kind is dict and all(type(key) in (str, int) for key in value):
@@ -87,8 +101,11 @@ def _check_plain(value: object) -> None:
             "a request nested this deep can hold only plain JSON values and "
             f"dates, with text or integer keys, not {kind.__name__}"
         )
+    size = 1
     for child in children:
-        _check_plain(child)
+        size += _plain_size(child, sizes)
+    sizes[id(value)] = size
+    return size
 
 
 def _read_compiled(text: str) -> CompiledProgram:
@@ -101,6 +118,8 @@ def _read_compiled(text: str) -> CompiledProgram:
             raise
         try:
             artifact = json.loads(text)
+            # Refuses an escaped surrogate, which pydantic and the engine refuse.
+            json.dumps(artifact, ensure_ascii=False).encode()
         except (ValueError, RecursionError):
             raise error from None
         return CompiledProgram.model_validate(artifact)
