@@ -869,7 +869,7 @@ pub struct Engine<'a> {
     relation_records: HashMap<String, Vec<&'a crate::model::RelationRecord>>,
     /// The relations some record names. Empty under lenient relation binding,
     /// which turns [`Engine::check_name`] off.
-    pub(crate) supplied_relations: BTreeSet<&'a str>,
+    supplied_relations: BTreeSet<&'a str>,
     scalar_cache: HashMap<CacheKey, ScalarValue>,
     /// Pre-rounding value of a currency rule whose declared rounding changed it,
     /// keyed like `scalar_cache`. Only populated when rounding actually moved
@@ -1187,6 +1187,16 @@ impl<'a> Engine<'a> {
     /// by construction.
     pub(crate) fn new_untraced(program: &'a Program, data: &'a DataSet) -> Self {
         Self::with_tracing(program, data, false)
+    }
+
+    /// Under lenient binding, a relation that no record names reads as empty.
+    /// [`Engine::new`] binds strictly: it refuses a read that finds nothing while
+    /// records stand under a namesake (#118).
+    pub fn with_relation_binding(mut self, binding: crate::api::RelationBinding) -> Self {
+        if binding == crate::api::RelationBinding::Lenient {
+            self.supplied_relations.clear();
+        }
+        self
     }
 
     fn with_tracing(program: &'a Program, data: &'a DataSet, tracing: bool) -> Self {
@@ -5262,7 +5272,7 @@ mod relation_resolution_tests {
                 end: Period::month(2026, 1).end,
             },
         };
-        match crate::bulk::try_execute(program, data, &[query])
+        match crate::bulk::try_execute(program, data, &[query], Default::default())
             .map_err(|error| error.to_string())?
         {
             crate::bulk::FastPathResult::Executed(response) => {

@@ -477,7 +477,10 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
                         "output `{output}` is a member rule, evaluated at each member instance, which only explain mode does"
                     ),
                 },
-                None => crate::bulk::try_execute(&program, fast_dataset, &request.queries)?,
+                None => {
+                    let queries = &request.queries;
+                    crate::bulk::try_execute(&program, fast_dataset, queries, relation_binding)?
+                }
             };
             match fast {
                 crate::bulk::FastPathResult::Executed(response) => {
@@ -530,15 +533,12 @@ fn unread_relations(
     let rules = outputs.filter_map(|output| program.resolve_derived_name(output));
     let read = crate::compile::relations_reached(spec, rules.collect());
     let records = dataset.relations.iter().map(|record| &record.name);
-    let unread = records.filter(|name| {
+    let mut names = records.collect::<BTreeSet<_>>();
+    names.retain(|name| {
         let relation = program.resolve_relation_name(name);
         relation.is_some_and(|relation| !read.contains(&relation))
     });
-    unread
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+    names.into_iter().cloned().collect()
 }
 
 /// Name a missing input the way a dataset must spell it (#120). Evaluators
@@ -917,12 +917,8 @@ fn execute_explain(
     members: &MemberOutputs,
     metadata: ExecutionMetadata,
 ) -> Result<ExecutionResponse, ApiError> {
-    let mut engine = Engine::new(&program, &dataset);
-    // Fast mode stops where the check would fail and leaves the request to
-    // explain, so only this engine needs the policy.
-    if metadata.relation_binding == Some(RelationBinding::Lenient) {
-        engine.supplied_relations.clear();
-    }
+    let binding = metadata.relation_binding.unwrap_or_default();
+    let mut engine = Engine::new(&program, &dataset).with_relation_binding(binding);
     let mut results = Vec::with_capacity(queries.len());
 
     for (position, query) in queries.into_iter().enumerate() {

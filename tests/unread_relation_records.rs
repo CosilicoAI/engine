@@ -58,6 +58,7 @@ fn run(program: &Value, records: &[Value], binding: &str) -> Result<(Value, Valu
         let response = execute_request(serde_json::from_value(request).expect("a request"))
             .map_err(|error| error.to_string())?;
         let response = serde_json::to_value(response).expect("a response");
+        assert_eq!(response["metadata"]["actual_mode"], mode);
         let value = response["results"][0]["outputs"]["answer"]["value"]["value"].clone();
         Ok((value, response["metadata"]["unread_relations"].clone()))
     });
