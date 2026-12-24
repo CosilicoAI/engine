@@ -1338,9 +1338,8 @@ fn deep_program(kind: Kind, depth: usize) -> Value {
             );
             ("judgment", "judgment", expr)
         }
-        // Use one `exactly_one` around a deep operand. Chaining binary
-        // gates would double the inner expression at each step and reach
-        // the size limit before exercising the depth limit.
+        // One `exactly_one` around a deep operand reaches the depth limit.
+        // `expression_size.rs` chains the gate itself.
         Kind::ExactlyOne => {
             let never =
                 json!({"kind": "comparison", "left": int_lit(0), "op": "eq", "right": int_lit(1)});

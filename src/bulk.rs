@@ -29,7 +29,7 @@ use crate::engine::{
 use crate::interval_table::{IntervalTableOp, TableValue};
 use crate::lazy::{RowErrors, RowMask};
 use crate::model::{
-    ComparisonOp, DataSet, DerivedSemantics, JudgmentExpr, JudgmentOutcome, Period, Program,
+    ComparisonOp, DataSet, DerivedSemantics, Gate, JudgmentExpr, JudgmentOutcome, Period, Program,
     ScalarExpr, ScalarValue,
 };
 use crate::number::{ExactColumn, Number};
@@ -1264,10 +1264,9 @@ impl<'a> BulkEvaluator<'a> {
                 let (_, errors) = self.fail_all(mask, outside_derived_relation(expr));
                 Ok((vec![JudgmentOutcome::NotHolds; len], errors))
             }
-            JudgmentExpr::And(items) => {
-                self.eval_short_circuit(items, mask, JudgmentOutcome::NotHolds)
-            }
-            JudgmentExpr::Or(items) => self.eval_short_circuit(items, mask, JudgmentOutcome::Holds),
+            JudgmentExpr::And(items) => self.eval_gate(Gate::And, items, mask),
+            JudgmentExpr::Or(items) => self.eval_gate(Gate::Or, items, mask),
+            JudgmentExpr::ExactlyOne(items) => self.eval_gate(Gate::ExactlyOne, items, mask),
             JudgmentExpr::Not(item) => {
                 let (values, errors) = self.eval_judgment_expr(item, mask)?;
                 Ok((
@@ -1285,21 +1284,15 @@ impl<'a> BulkEvaluator<'a> {
         }
     }
 
-    /// `and` (`decisive` = not_holds) or `or` (`decisive` = holds): each item
-    /// is evaluated only for the rows no earlier item decided. A row with an
-    /// undetermined item and no decisive one is undetermined.
-    fn eval_short_circuit(
+    /// Each item is evaluated only for the rows no earlier item settled.
+    fn eval_gate(
         &mut self,
+        gate: Gate,
         items: &'a [JudgmentExpr],
         mask: &RowMask,
-        decisive: JudgmentOutcome,
     ) -> Flow<Judgments> {
-        let exhausted = match decisive {
-            JudgmentOutcome::NotHolds => JudgmentOutcome::Holds,
-            _ => JudgmentOutcome::NotHolds,
-        };
         let len = self.len();
-        let mut outcomes = vec![exhausted; len];
+        let mut outcomes = vec![JudgmentOutcome::from(gate.start()); len];
         let mut undetermined = vec![false; len];
         let mut errors = RowErrors::new();
         let mut pending = mask.clone();
@@ -1311,16 +1304,14 @@ impl<'a> BulkEvaluator<'a> {
             let live = pending.without(&item_errors)?;
             errors.absorb(item_errors);
             pending = live.filter(|row| {
-                let value = values[row];
-                if value == decisive {
-                    outcomes[row] = decisive;
-                    false
-                } else {
-                    if value == JudgmentOutcome::Undetermined {
-                        undetermined[row] = true;
-                    }
-                    true
+                if values[row] == JudgmentOutcome::Undetermined {
+                    undetermined[row] = true;
+                    return true;
                 }
+                let mut holds = outcomes[row].is_holds();
+                let admits = gate.admits(&mut holds, values[row].is_holds());
+                outcomes[row] = holds.into();
+                admits
             })?;
         }
         for row in pending.rows() {

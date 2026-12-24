@@ -2311,7 +2311,7 @@
           "type": "object"
         },
         {
-          "description": "Holds when exactly one item holds. First-class in the serialized\nsurface so artifacts and graph consumers see one n-input gate;\n`to_model` lowers it to the flat Or-of-And-of-Nots expansion the\nformula sugar produced before this variant existed, so evaluation,\nshort-circuit reads, missing-input faults, and trace text are\nunchanged. Outcomes and faults also match hand-written expansions\non every input; trace TEXT does not match those byte-for-byte,\nbecause hand-chained and/or nest as binary pairs while this\nlowering is flat n-ary. Expression-level, additive to the\nserialized surface — no artifact-format-version bump.",
+          "description": "Holds when exactly one item holds. One node here and at run time. It\nreads its items in order, once each, and stops at the second that\nholds, so outcomes, reads and missing-input faults are those of the\nor-of-ands an author would write instead, except that dense can refuse\na mixed-type `if` in an item (`docs/rulespec.md`). Trace text says\n`exactly_one(...)`.",
           "properties": {
             "items": {
               "items": {

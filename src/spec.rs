@@ -277,8 +277,8 @@ pub const MAX_EXPRESSION_DEPTH: usize = crate::formula::MAX_FORMULA_DEPTH + 3;
 
 /// Maximum runtime nodes per rule, dated version or relation predicate.
 /// Lowering copies a `match` subject into each comparison and, without a
-/// wildcard, into the fallback. Conversion copies each `exactly_one` operand
-/// once per argument. Nesting either can multiply size within the depth limit.
+/// wildcard, into the fallback. Nesting matches in subjects can multiply size
+/// within the depth limit.
 pub const MAX_EXPRESSION_SIZE: u64 = 100_000;
 
 /// Bound the names that resolution can substitute after a formula was measured.
@@ -2236,17 +2236,6 @@ impl ExpressionSize {
             bytes: u64::try_from(arity).unwrap_or(u64::MAX).saturating_mul(16),
         }
     }
-
-    /// One `or`, n `and`s and n(n-1) `not`s, plus n copies of each operand.
-    pub(crate) fn exactly_one(self, count: usize) -> Self {
-        let n = u64::try_from(count).unwrap_or(u64::MAX);
-        Self {
-            nodes: 1u64
-                .saturating_add(n.saturating_mul(n))
-                .saturating_add(n.saturating_mul(self.nodes)),
-            bytes: n.saturating_mul(self.bytes),
-        }
-    }
 }
 
 impl std::ops::Add for ExpressionSize {
@@ -2669,16 +2658,12 @@ pub enum JudgmentExprSpec {
     Not {
         item: Box<JudgmentExprSpec>,
     },
-    /// Holds when exactly one item holds. First-class in the serialized
-    /// surface so artifacts and graph consumers see one n-input gate;
-    /// `to_model` lowers it to the flat Or-of-And-of-Nots expansion the
-    /// formula sugar produced before this variant existed, so evaluation,
-    /// short-circuit reads, missing-input faults, and trace text are
-    /// unchanged. Outcomes and faults also match hand-written expansions
-    /// on every input; trace TEXT does not match those byte-for-byte,
-    /// because hand-chained and/or nest as binary pairs while this
-    /// lowering is flat n-ary. Expression-level, additive to the
-    /// serialized surface — no artifact-format-version bump.
+    /// Holds when exactly one item holds. One node here and at run time. It
+    /// reads its items in order, once each, and stops at the second that
+    /// holds, so outcomes, reads and missing-input faults are those of the
+    /// or-of-ands an author would write instead, except that dense can refuse
+    /// a mixed-type `if` in an item (`docs/rulespec.md`). Trace text says
+    /// `exactly_one(...)`.
     ExactlyOne {
         items: Vec<JudgmentExprSpec>,
     },
@@ -2691,7 +2676,7 @@ pub enum JudgmentExprSpec {
 }
 
 impl JudgmentExprSpec {
-    /// Size after conversion, including the full `exactly_one` expansion.
+    /// Size after conversion to the runtime program.
     #[cfg(test)]
     pub(crate) fn runtime_size(&self) -> ExpressionSize {
         self.measure(&mut Names::default())
@@ -2719,9 +2704,10 @@ impl JudgmentExprSpec {
             Self::Comparison { left, right, .. } => {
                 one + left.measure(names) + right.measure(names)
             }
-            Self::And { items } | Self::Or { items } => one + sum(items, names),
+            Self::And { items } | Self::Or { items } | Self::ExactlyOne { items } => {
+                one + sum(items, names)
+            }
             Self::Not { item } => one + item.measure(names),
-            Self::ExactlyOne { items } => sum(items, names).exactly_one(items.len()),
         }
     }
 
@@ -2806,31 +2792,12 @@ impl JudgmentExprSpec {
                 term: term.to_model(),
                 name: name.clone(),
             }),
-            Self::ExactlyOne { items } => {
-                let lowered = items
+            Self::ExactlyOne { items } => Ok(JudgmentExpr::ExactlyOne(
+                items
                     .iter()
                     .map(JudgmentExprSpec::to_model)
-                    .collect::<Result<Vec<JudgmentExpr>, SpecError>>()?;
-                Ok(JudgmentExpr::Or(
-                    (0..lowered.len())
-                        .map(|holds| {
-                            JudgmentExpr::And(
-                                lowered
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(position, item)| {
-                                        if position == holds {
-                                            item.clone()
-                                        } else {
-                                            JudgmentExpr::Not(Box::new(item.clone()))
-                                        }
-                                    })
-                                    .collect(),
-                            )
-                        })
-                        .collect(),
-                ))
-            }
+                    .collect::<Result<Vec<JudgmentExpr>, SpecError>>()?,
+            )),
         }
     }
 }
@@ -3720,9 +3687,9 @@ mod expression_size_tests {
             | JudgmentExpr::SameEntity { .. }
             | JudgmentExpr::RoleDerived { .. } => 0,
             JudgmentExpr::Exists { body, .. } => judgment_nodes(body),
-            JudgmentExpr::And(items) | JudgmentExpr::Or(items) => {
-                items.iter().map(judgment_nodes).sum()
-            }
+            JudgmentExpr::And(items)
+            | JudgmentExpr::Or(items)
+            | JudgmentExpr::ExactlyOne(items) => items.iter().map(judgment_nodes).sum(),
             JudgmentExpr::Not(item) => judgment_nodes(item),
         }
     }
@@ -3935,11 +3902,8 @@ mod expression_size_tests {
         }
     }
 
-    /// The count says how many nodes `to_model` builds, `exactly_one`
-    /// expansions included, on generated expressions. The expressions come
-    /// from fixed seeds and the largest converts to 815,713 nodes (pinned
-    /// below by what conversion built, not by the count), so whatever the
-    /// count says, this test builds nothing larger.
+    /// The count says how many nodes `to_model` builds, on generated
+    /// expressions from fixed seeds.
     #[test]
     fn the_count_is_the_number_of_nodes_conversion_builds() {
         let (mut checked, mut largest) = (0, 0);
@@ -3964,7 +3928,7 @@ mod expression_size_tests {
             largest = largest.max(built);
         }
         assert_eq!(checked, 4_000);
-        assert_eq!(largest, 815_713, "the generator changed");
+        assert_eq!(largest, 519, "the generator changed");
     }
 
     /// Include calendar conversion and the relation variants. The
@@ -4011,7 +3975,7 @@ mod expression_size_tests {
             }
         }
         assert_eq!(kinds.len(), 10, "only {kinds:?} were generated");
-        assert!(largest > 1_000, "the largest was {largest} nodes");
+        assert!(largest > 300, "the largest was {largest} nodes");
     }
 
     /// Check each wrapper below at the node limit and one node past it.
@@ -4087,21 +4051,7 @@ mod expression_size_tests {
         })]
 
         #[test]
-        fn size_errors_report_the_expanded_count(n in 225usize..400) {
-            let gate = JudgmentExprSpec::ExactlyOne {
-                items: vec![JudgmentExprSpec::Derived { name: "hidden_operand".into() }; n],
-            };
-            let spec: ProgramSpec = serde_json::from_value(serde_json::json!({
-                "derived": [{"name":"d", "entity":"Household", "dtype":"judgment",
-                    "semantics":"judgment", "expr":gate}]
-            })).unwrap();
-            let message = spec.check_expressions().unwrap_err().to_string();
-            let expected = format!("the expression of derived rule `d` expands to {} nodes; the limit is 100000", 1 + 2*n*n);
-            proptest::prop_assert_eq!(message.replace(',', ""), expected);
-        }
-
-        #[test]
-        fn expanded_payload_counts_utf8_bytes_and_input_defaults(
+        fn payload_counts_utf8_bytes_and_input_defaults(
             text in ".{0,64}", fallback in ".{0,64}", n in 2usize..9,
         ) {
             let item = JudgmentExprSpec::Comparison {
@@ -4116,10 +4066,10 @@ mod expression_size_tests {
             };
             let expr = JudgmentExprSpec::ExactlyOne { items: vec![item; n] };
             let size = expr.runtime_size();
-            let copies = u64::try_from(n * n).unwrap();
-            proptest::prop_assert_eq!(size.nodes, 1 + 4 * copies);
+            let items = u64::try_from(n).unwrap();
+            proptest::prop_assert_eq!(size.nodes, 1 + 3 * items);
             let bytes = u64::try_from(text.len() + fallback.len() + 1).unwrap();
-            proptest::prop_assert_eq!(size.bytes, copies * bytes);
+            proptest::prop_assert_eq!(size.bytes, items * bytes);
         }
 
         #[test]
@@ -4134,18 +4084,40 @@ mod expression_size_tests {
         }
     }
 
-    /// The count saturates instead of overflowing, so an expression that
-    /// would expand past `u64` is still refused.
+    #[test]
+    fn size_errors_report_the_count() {
+        for n in [100_000_usize, 123_456] {
+            let gate = JudgmentExprSpec::ExactlyOne {
+                items: vec![
+                    JudgmentExprSpec::Derived {
+                        name: "hidden_operand".into()
+                    };
+                    n
+                ],
+            };
+            let spec: ProgramSpec = serde_json::from_value(serde_json::json!({
+                "derived": [{"name":"d", "entity":"Household", "dtype":"judgment",
+                    "semantics":"judgment", "expr":gate}]
+            }))
+            .unwrap();
+            let message = spec.check_expressions().unwrap_err().to_string();
+            let expected = format!(
+                "the expression of derived rule `d` expands to {} nodes; the limit is 100000",
+                1 + n
+            );
+            assert_eq!(message.replace(',', ""), expected);
+        }
+    }
+
+    /// The count saturates instead of overflowing.
     #[test]
     fn the_count_saturates() {
-        let mut expr = JudgmentExprSpec::Derived { name: "j".into() };
-        for _ in 0..100 {
-            expr = JudgmentExprSpec::ExactlyOne {
-                items: vec![expr, JudgmentExprSpec::Derived { name: "j".into() }],
-            };
-        }
-        assert_eq!(expr.runtime_size().nodes, u64::MAX);
-        assert_eq!(expr.runtime_size().bytes, u64::MAX);
+        let most = ExpressionSize {
+            nodes: u64::MAX,
+            bytes: u64::MAX,
+        };
+        let size = most + ExpressionSize::nodes(1) + ExpressionSize::text("x");
+        assert_eq!((size.nodes, size.bytes), (u64::MAX, u64::MAX));
         assert_eq!(
             ExpressionSize {
                 nodes: 1,
@@ -4156,17 +4128,13 @@ mod expression_size_tests {
             .to_string(),
             "test expands to at least 18,446,744,073,709,551,615 payload bytes; the limit is 6,400,000"
         );
-        assert_eq!(
-            ExpressionSize::nodes(2).exactly_one(usize::MAX).nodes,
-            u64::MAX
-        );
     }
 
     /// A program is refused for an expression too large in a rule, a dated
     /// version, or a derived relation's predicate. The error names the owner.
     #[test]
     fn a_program_names_the_expression_that_is_too_large() {
-        // `exactly_one` of `n` comparisons of two literals: 1 + n² + 3n².
+        // `exactly_one` of `n` comparisons of two literals: 1 + 3n.
         let exactly_one = |n: usize| JudgmentExprSpec::ExactlyOne {
             items: (0..n)
                 .map(|_| JudgmentExprSpec::Comparison {
@@ -4176,8 +4144,8 @@ mod expression_size_tests {
                 })
                 .collect(),
         };
-        assert_eq!(exactly_one(158).runtime_size().nodes, 99_857);
-        assert_eq!(exactly_one(159).runtime_size().nodes, 101_125);
+        assert_eq!(exactly_one(33_333).runtime_size().nodes, 100_000);
+        assert_eq!(exactly_one(33_334).runtime_size().nodes, 100_003);
         let program = |rule: usize, version: usize, predicate: usize| {
             let spec: ProgramSpec = serde_json::from_value(serde_json::json!({
                 "relations": [{
@@ -4200,18 +4168,18 @@ mod expression_size_tests {
             spec.check_expressions().map_err(|error| error.to_string())
         };
         let message =
-            |location: &str| format!("{location} expands to 101,125 nodes; the limit is 100,000");
-        assert_eq!(program(158, 158, 158), Ok(()));
+            |location: &str| format!("{location} expands to 100,003 nodes; the limit is 100,000");
+        assert_eq!(program(33_333, 33_333, 33_333), Ok(()));
         assert_eq!(
-            program(159, 158, 158),
+            program(33_334, 33_333, 33_333),
             Err(message("the expression of derived rule `d`"))
         );
         assert_eq!(
-            program(158, 159, 158),
+            program(33_333, 33_334, 33_333),
             Err(message("the expression of derived rule `d`"))
         );
         assert_eq!(
-            program(158, 158, 159),
+            program(33_333, 33_333, 33_334),
             Err(message("the predicate of derived relation `r`"))
         );
     }
