@@ -4,6 +4,20 @@ Short decision log for architecture choices. Publicly and internally, this is
 the Axiom Rules Engine; the Rust crate and executable are `axiom-rules-engine`. One
 entry per decision, most recent first.
 
+## 2026-12-24 — A compile lists the inputs nothing declares
+
+**Decision.** `compile` and `compile-composed` list each input that no
+`inputs:` block in the program names, with the closest declared name when it is
+within two edits. `--strict` refuses them.
+
+**Why.** A misspelt rule name became an input without a word (#83). An
+undeclared input stays legal by default: in `rulespec-us`, 3,315 of the 5,025
+modules that compile have one.
+
+**Consequences.** The artifact does not change. `CompileOptions` gains
+`strict_inputs`, `CompileError` gains `InferredInputs`, and
+`CompiledProgramArtifact` and `RuleSpecLoweringOutcome` each gain a field.
+
 ## 2026-12-24 — Dropped keys are reported at every level, and `--strict` refuses them
 
 **Decision.** `unknown_rulespec_key` now also covers the document root,

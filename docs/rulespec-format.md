@@ -87,6 +87,14 @@ rule's kind does not read: a date, `formula` or `versions` on a `data_relation`,
 and a `data_relation` or `derived_relation` block on another kind. What
 `inputs`, `metadata` and `verification` hold is not checked.
 
+A name in a formula that no rule declares becomes an input. The two compile
+commands print each such input that no `inputs:` block in the program lists, as
+`inferred_input_001` and so on after a count in `inferred_inputs`. Each line
+gives the names a dataset can use for it and, when a declared rule or input is
+within two letters, asks whether that was meant. To declare an input, list it
+under `inputs:` with its `name`. One entry covers every module of the program,
+because a program has one input slot per name.
+
 When lowering fails, a missing declaration error that carries unknown keys
 lists them for that rule in that module. Other lowering failures print the
 keys to standard error and keep their original Rust error variant. A failure
@@ -105,7 +113,8 @@ error. For example, when a rule that sums over a relation misspells `entity`, th
 error says that the rule has no entity and does not name the key. Rust callers
 get the warning in `diagnostics` or on standard error. The Python wrapper, the
 dense extension and the WebAssembly build do not show it. `--strict` on either
-command makes every compile warning an error, for the module and its imports.
+command makes every compile warning and every inferred input an error, for the
+module and its imports.
 Rust callers use `CompileOptions::strict()`, or
 `RuleSpecLoweringOptions::strict()` when they only lower.
 
