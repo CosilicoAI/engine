@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from datetime import date
 from pathlib import Path
 from typing import Iterable, Literal
 
 from pydantic import BaseModel, ValidationError
-from pydantic_core import PydanticSerializationError, to_jsonable_python
+from pydantic_core import PydanticSerializationError
 
 from .models import (
     CompiledExecutionRequest,
@@ -44,17 +45,36 @@ def _request_json(request: BaseModel) -> str:
 
     Pydantic refuses to write JSON nested more than about 255 levels. A formula
     at the engine's bound of 128 levels nests deeper than that, so the
-    standard library writes what pydantic doesn't. The engine checks the depth
-    itself, with a limit of its own.
+    standard library writes what pydantic doesn't. It writes only plain JSON
+    values and dates. Pydantic has by then used up any iterator in the request,
+    so writing one here would send it empty.
     """
     try:
         return request.model_dump_json(exclude_none=True)
     except PydanticSerializationError:
-        return json.dumps(
+        pass
+    try:
+        text = json.dumps(
             request.model_dump(exclude_none=True),
-            default=to_jsonable_python,
+            default=_date_text,
             allow_nan=False,
+            ensure_ascii=False,
         )
+    except TypeError as error:
+        raise PydanticSerializationError(str(error)) from error
+    # Refuses a surrogate, as pydantic does. Escaped, a pair of them would reach
+    # the engine as another character.
+    text.encode()
+    return text
+
+
+def _date_text(value: object) -> str:
+    if type(value) is date:
+        return value.isoformat()
+    raise TypeError(
+        f"a program nested this deep can hold only plain JSON values and dates, "
+        f"not {type(value).__name__}"
+    )
 
 
 def _read_compiled(text: str) -> CompiledProgram:
@@ -63,11 +83,11 @@ def _read_compiled(text: str) -> CompiledProgram:
     try:
         return CompiledProgram.model_validate_json(text)
     except ValidationError as error:
-        if error.errors()[0]["type"] != "json_invalid":
+        if "recursion limit exceeded" not in str(error.errors()[0].get("ctx")):
             raise
         try:
             artifact = json.loads(text)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             raise error from None
         return CompiledProgram.model_validate(artifact)
 

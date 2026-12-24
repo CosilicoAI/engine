@@ -166,6 +166,37 @@ def test_a_deep_request_that_json_cannot_hold_is_refused() -> None:
         _request_json(circular)
 
 
+@pytest.mark.parametrize(
+    "terms",
+    [
+        lambda wages: (each for each in [wages, wages]),
+        lambda wages: map(dict, [wages, wages]),
+        lambda wages: iter([wages, wages]),
+    ],
+    ids=["generator", "map", "iterator"],
+)
+def test_an_iterator_in_a_deep_request_is_refused_and_not_sent_empty(terms) -> None:
+    request = _deep_request(BOUND)
+    small = {"kind": "add", "items": terms({"kind": "input", "name": "wages"})}
+    request.program.derived.insert(0, {"name": "small", "expr": small})
+    with pytest.raises(ValueError, match="only plain JSON values"):
+        _request_json(request)
+
+
+@pytest.mark.parametrize("levels", [3, BOUND])
+@pytest.mark.parametrize("text", ["\ud83d\ude00", "\ud800"])
+def test_a_surrogate_is_refused_at_any_depth(text: str, levels: int) -> None:
+    # Escaped, the pair would reach the engine as one character.
+    with pytest.raises(ValueError, match="surrogates not allowed"):
+        _request_json(_deep_request(levels, note=text))
+
+
+def test_a_deep_request_keeps_its_text() -> None:
+    request = _deep_request(BOUND, note="£ \U0001f600")
+    written = json.loads(_request_json(request))
+    assert written["program"]["derived"] == request.program.derived
+
+
 def test_only_an_artifact_too_deep_for_pydantic_is_read_twice(monkeypatch) -> None:
     def unexpected(text: str) -> None:
         pytest.fail("the standard library read an artifact pydantic can read")
@@ -183,3 +214,10 @@ def test_reading_an_artifact_reports_what_is_wrong_with_it() -> None:
     # Too deep for pydantic's reader, and not an artifact either.
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         _read_compiled('{"x": ' + "[" * 300 + "]" * 300 + "}")
+    # The standard library can't read these, so pydantic's refusal stands.
+    for text in ["[" * 300, "[" * 200_000, "[" * 300 + "9" * 5_000 + "]" * 300]:
+        with pytest.raises(ValidationError, match="recursion limit exceeded"):
+            _read_compiled(text)
+    # Invalid, not deep: the standard library would accept it.
+    with pytest.raises(ValidationError, match="Invalid JSON"):
+        _read_compiled('{"x": "\\ud800"}')
