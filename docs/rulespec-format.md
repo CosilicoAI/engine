@@ -78,6 +78,15 @@ records such as `proof` inside rule `metadata`. The keys that only an interval
 table takes (`input`, `boundary_dtype`, `rows`, `columns` and `allow_gaps`) are
 unknown on a rule of any other kind.
 
+The same warning names an unknown key at the document root and in `module`,
+`module.validation[]`, `units[]`, `sources[]`, `data_relation` and its
+`arguments[]`, `derived_relation`, and `source_relation` with its `basis` and
+`amendment`. In `module`, `proof_validation` and `deferred_outputs` are records
+that tools keep, and give no warning. The warning also names a field that the
+rule's kind does not read: a date, `formula` or `versions` on a `data_relation`,
+and a `data_relation` or `derived_relation` block on another kind. What
+`inputs`, `metadata` and `verification` hold is not checked.
+
 When lowering fails, a missing declaration error that carries unknown keys
 lists them for that rule in that module. Other lowering failures print the
 keys to standard error and keep their original Rust error variant. A failure
@@ -95,10 +104,10 @@ succeeds. A module that lowers and then fails to compile gives only the compile
 error. For example, when a rule that sums over a relation misspells `entity`, the
 error says that the rule has no entity and does not name the key. Rust callers
 get the warning in `diagnostics` or on standard error. The Python wrapper, the
-dense extension and the WebAssembly build do not show it. Only Rust code can turn
-these warnings into errors, with `RuleSpecLoweringOptions::strict()`, which
-covers imports too. The loader still drops unknown keys in `derived_relation`,
-`source_relation` and `data_relation` without a warning.
+dense extension and the WebAssembly build do not show it. `--strict` on either
+command makes every compile warning an error, for the module and its imports.
+Rust callers use `CompileOptions::strict()`, or
+`RuleSpecLoweringOptions::strict()` when they only lower.
 
 ## Interpretations
 

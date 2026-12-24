@@ -214,6 +214,30 @@ pub struct CompileOptions {
     /// compile errors. Arity is structural in every mode, and executed
     /// relations must be entity-typed in every mode (`relation_typing`).
     pub strict_relation_entities: bool,
+    /// Lower RuleSpec with [`RuleSpecLoweringOptions::strict`], which makes
+    /// each lowering diagnostic an error: an unknown key, a `match` without a
+    /// fallback arm, a questionable relation argument label. It has no effect
+    /// on loading an artifact.
+    ///
+    /// [`RuleSpecLoweringOptions::strict`]: crate::rulespec::RuleSpecLoweringOptions::strict
+    pub strict_rulespec: bool,
+}
+
+impl CompileOptions {
+    /// Every compile warning is an error.
+    pub const fn strict() -> Self {
+        Self {
+            strict_namespaces: true,
+            strict_relation_entities: true,
+            strict_rulespec: true,
+        }
+    }
+
+    const fn lowering(self) -> crate::rulespec::RuleSpecLoweringOptions {
+        crate::rulespec::RuleSpecLoweringOptions {
+            strict: self.strict_rulespec,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -913,14 +937,12 @@ impl CompiledProgramArtifact {
         options: CompileOptions,
     ) -> Result<Self, CompileError> {
         if crate::rulespec::looks_like_rulespec_yaml(source) {
-            let outcome = crate::rulespec::lower_rulespec_str_with_options(
-                source,
-                crate::rulespec::RuleSpecLoweringOptions::default(),
-            )
-            .map_err(|error| CompileError::RuleSpec {
-                path: "<memory>".to_string(),
-                error,
-            })?;
+            let outcome =
+                crate::rulespec::lower_rulespec_str_with_options(source, options.lowering())
+                    .map_err(|error| CompileError::RuleSpec {
+                        path: "<memory>".to_string(),
+                        error,
+                    })?;
             return Self::compile_rulespec_outcome(outcome, "<memory>", options);
         }
         if crate::rulespec::has_top_level_rules_key(source) {
@@ -953,7 +975,7 @@ impl CompiledProgramArtifact {
         let outcome = crate::rulespec::load_rulespec_with_source_with_options(
             root_target,
             source,
-            crate::rulespec::RuleSpecLoweringOptions::default(),
+            options.lowering(),
         )
         .map_err(|error| CompileError::RuleSpec {
             path: crate::rulespec::module_target_for_error(root_target),
@@ -977,15 +999,12 @@ impl CompiledProgramArtifact {
         options: CompileOptions,
     ) -> Result<Self, CompileError> {
         let p = path.as_ref();
-        let outcome = crate::rulespec::load_rulespec_file_with_options(
-            p,
-            roots,
-            crate::rulespec::RuleSpecLoweringOptions::default(),
-        )
-        .map_err(|error| CompileError::RuleSpec {
-            path: p.display().to_string(),
-            error,
-        })?;
+        let outcome =
+            crate::rulespec::load_rulespec_file_with_options(p, roots, options.lowering())
+                .map_err(|error| CompileError::RuleSpec {
+                    path: p.display().to_string(),
+                    error,
+                })?;
         Self::compile_rulespec_outcome(outcome, &p.display().to_string(), options)
     }
 
@@ -1007,15 +1026,12 @@ impl CompiledProgramArtifact {
         options: CompileOptions,
     ) -> Result<Self, CompileError> {
         let p = path.as_ref();
-        let outcome = crate::rulespec::load_composed_rulespec_file_with_options(
-            p,
-            roots,
-            crate::rulespec::RuleSpecLoweringOptions::default(),
-        )
-        .map_err(|error| CompileError::RuleSpec {
-            path: p.display().to_string(),
-            error,
-        })?;
+        let outcome =
+            crate::rulespec::load_composed_rulespec_file_with_options(p, roots, options.lowering())
+                .map_err(|error| CompileError::RuleSpec {
+                    path: p.display().to_string(),
+                    error,
+                })?;
         Self::compile_rulespec_outcome(outcome, &p.display().to_string(), options)
     }
 

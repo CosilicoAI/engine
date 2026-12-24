@@ -374,3 +374,217 @@ rules:
         }
     }
 }
+
+/// One module with a dropped key at every level but a rule's and a version's
+/// own, and the message each gives.
+const NESTED: &str = "format: rulespec/v1
+import: []
+module:
+  sumary: x
+  proof_validation: {}
+  deferred_outputs: []
+  validation: [{oracle: o, status: matches, lastrun: x}]
+units: [{name: k, kind: count, minor_units: 2}]
+rules:
+  - name: members
+    kind: data_relation
+    data_relation:
+      arity: 2
+      predicate: age < 18
+      arguments: [{name: a, entity: Person, entitty: x}, {name: b, entity: Person}]
+  - name: kids
+    kind: derived_relation
+    sources: [{citation: c, page: 3}]
+    derived_relation: {arity: 2, source_relation: members, current_slot: 1, related_slot: 0, where: age < 18, effective_to: x}
+    versions: [{effective_from: 2025-01-01, formula: age < 18}]
+  - name: cited
+    kind: source_relation
+    source_relation:
+      type: cites
+      target: us:policies/z
+      note: x
+      basis: {delegations: x}
+      amendment: {efective: x}
+  - name: seen
+    kind: derived
+    entity: Person
+    dtype: Integer
+    period: Year
+    versions: [{effective_from: 2025-01-01, formula: '1'}]
+";
+
+const NESTED_WARNINGS: [(&str, &str); 12] = [
+    (
+        "",
+        "module: unknown key \"import\"; did you mean `imports`?",
+    ),
+    (
+        "",
+        "module: unknown key \"module.sumary\"; did you mean `summary`?",
+    ),
+    (
+        "",
+        "module: unknown key \"module.validation[0].lastrun\"; did you mean `last_run`?",
+    ),
+    ("", "module: unknown key \"units[0].minor_units\""),
+    (
+        "members",
+        "unknown key \"rules[0].data_relation.predicate\"",
+    ),
+    (
+        "members",
+        "unknown key \"rules[0].data_relation.arguments[0].entitty\"; did you mean `entity`?",
+    ),
+    ("kids", "unknown key \"rules[1].sources[0].page\""),
+    ("kids", "unknown key \"rules[1].derived_relation.where\""),
+    (
+        "kids",
+        "unknown key \"rules[1].derived_relation.effective_to\"",
+    ),
+    ("cited", "unknown key \"rules[2].source_relation.note\""),
+    (
+        "cited",
+        "unknown key \"rules[2].source_relation.basis.delegations\"; did you mean `delegation`?",
+    ),
+    (
+        "cited",
+        "unknown key \"rules[2].source_relation.amendment.efective\"; did you mean `effective`?",
+    ),
+];
+
+#[test]
+fn keys_in_nested_blocks_are_reported() {
+    let load = |source: &str, strict| {
+        load_rulespec_with_source_with_options(
+            "us:policies/main",
+            &Modules(source.into()),
+            RuleSpecLoweringOptions { strict },
+        )
+    };
+    let error = load(NESTED, true).unwrap_err();
+    let RuleSpecError::StrictDiagnostics(report) = error else {
+        panic!("{error}");
+    };
+    let outcome = load(NESTED, false).unwrap();
+    assert_eq!(report.diagnostics, outcome.diagnostics);
+    assert_eq!(outcome.diagnostics.len(), NESTED_WARNINGS.len());
+    let mut clean = NESTED.to_string();
+    for (found, (rule, message)) in outcome.diagnostics.iter().zip(NESTED_WARNINGS) {
+        assert_eq!(
+            (found.path.as_str(), found.rule.as_str()),
+            ("us:policies/p", rule)
+        );
+        assert!(found.message.ends_with(message), "{found}");
+    }
+    // Without those keys the module lowers to the same program, silently.
+    for key in [
+        "import: []\n",
+        "  sumary: x\n",
+        ", lastrun: x",
+        ", minor_units: 2",
+        "      predicate: age < 18\n",
+        ", entitty: x",
+        ", page: 3",
+        ", where: age < 18",
+        ", effective_to: x",
+        "      note: x\n",
+        "delegations: x",
+        "efective: x",
+    ] {
+        assert!(clean.contains(key), "{key}");
+        clean = clean.replace(key, "");
+    }
+    let silent = load(&clean, true).unwrap();
+    assert!(silent.diagnostics.is_empty());
+    let json = |outcome: &RuleSpecLoweringOutcome| serde_json::to_string(&outcome.program).unwrap();
+    assert_eq!(json(&silent), json(&outcome));
+}
+
+/// A known field that the rule's kind never reads is dropped as well.
+#[test]
+fn a_field_the_kind_does_not_read_is_reported() {
+    let module = |rule: &str| format!("format: rulespec/v1\nrules:\n  - {{name: p, {rule}}}\n");
+    let relation = "kind: data_relation, data_relation: {arity: 2}";
+    for (rule, key) in [
+        (format!("{relation}, formula: age < 18"), "formula"),
+        (format!("{relation}, from: 2025-01-01"), "from"),
+        (
+            format!("{relation}, versions: [{{from: 2025-01-01, formula: '1'}}]"),
+            "versions",
+        ),
+        (
+            format!("{relation}, derived_relation: {{arity: 2}}"),
+            "derived_relation",
+        ),
+        (
+            "kind: parameter, from: 2025-01-01, formula: '1', data_relation: {arity: 2}".into(),
+            "data_relation",
+        ),
+    ] {
+        exercise(
+            &module(&rule),
+            None,
+            &[&format!("does not read key \"rules[0].{key}\"")],
+        );
+    }
+    // Null counts as absent, and any kind may carry a source relation.
+    exercise(
+        &module(&format!("{relation}, formula: ~, from: ~")),
+        None,
+        &[],
+    );
+    exercise(
+        &module("kind: parameter, from: 2025-01-01, formula: '1', source_relation: {type: cites}"),
+        None,
+        &[],
+    );
+}
+
+/// The reader refuses an interval table's own unknown keys, and warns about
+/// one in its `sources` as on any other kind.
+#[test]
+fn an_interval_tables_sources_are_checked() {
+    exercise(
+        "format: rulespec/v1
+rules:
+  - {name: p, kind: interval_table, input: income, boundary_dtype: Integer, columns: {rate: {dtype: Decimal}}, sources: [{citation: c, page: 3}], versions: [{from: 2025-01-01, values: [{key: 1, lower: 0, values: {rate: 1}}]}]}
+",
+        None,
+        &["unknown key \"rules[0].sources[0].page\""],
+    );
+}
+
+#[test]
+fn the_strict_option_refuses_what_compile_warns_about() {
+    let temp = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("strict-option-{}", std::process::id()));
+    let root = temp.join("rulespec-us");
+    std::fs::create_dir_all(root.join("us/policies")).unwrap();
+    let program = root.join("us/policies/p.yaml");
+    let output = temp.join("out.json");
+    let compile = |source: &str, strict: bool| {
+        std::fs::write(&program, source).unwrap();
+        let _ = std::fs::remove_file(&output);
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_axiom-rules-engine"));
+        command.args(["compile", "--program"]).arg(&program);
+        command.arg("--rulespec-root").arg(&root);
+        command.arg("--output").arg(&output);
+        command.args(strict.then_some("--strict"));
+        let ran = command.output().unwrap();
+        assert_eq!(ran.status.success(), output.exists());
+        let text = [ran.stdout, ran.stderr].concat();
+        (ran.status.success(), String::from_utf8(text).unwrap())
+    };
+    let (compiled, text) = compile(NESTED, false);
+    assert!(compiled && text.contains("warning_012: "), "{text}");
+    let (compiled, text) = compile(NESTED, true);
+    assert!(!compiled, "{text}");
+    for (_, message) in NESTED_WARNINGS {
+        assert!(text.contains(message), "{text}");
+    }
+    let (compiled, text) = compile(BASE, true);
+    assert!(compiled && !text.contains("warning_"), "{text}");
+    std::fs::remove_dir_all(&temp).unwrap();
+}

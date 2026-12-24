@@ -1883,7 +1883,7 @@ fn field_names<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
 
 fn suggestion(key: &str, names: &[&str]) -> String {
     // The spelling does not tell which end of the period the author meant.
-    if key.starts_with("effective") {
+    if key.starts_with("effective") && names.contains(&"effective_from") {
         return "; use `effective_from` for the first day or `effective_to` for the last day"
             .to_string();
     }
@@ -1929,64 +1929,173 @@ fn has_merge(value: &serde_yaml::Value) -> bool {
     }
 }
 
+/// `module` keys that tools write beside the reader's own, which it leaves to
+/// them as it does a rule's `metadata`.
+const MODULE_TOOL_KEYS: [&str; 2] = ["proof_validation", "deferred_outputs"];
+
+/// Whether a rule of this kind reads the field `key` of [`RuleDefinition`].
+/// A `source_relation` block is read on every kind.
+fn kind_reads(kind: Option<&RuleKind>, key: &str) -> bool {
+    match key {
+        "data_relation" => matches!(kind, None | Some(RuleKind::DataRelation)),
+        "derived_relation" => matches!(kind, None | Some(RuleKind::DerivedRelation)),
+        "versions" | "formula" | "effective_from" | "from" | "effective_to" | "to" => {
+            !matches!(kind, Some(RuleKind::DataRelation))
+        }
+        _ => true,
+    }
+}
+
+/// The key warnings of one module, or of one rule in it.
+struct KeyCheck<'a> {
+    path: &'a str,
+    rule: Option<&'a str>,
+    found: &'a mut Vec<RuleSpecDiagnostic>,
+}
+
+impl KeyCheck<'_> {
+    /// Report each key of the mapping `node`, written at `at`, that is not in
+    /// `fields`. Anything but a mapping has no keys to report.
+    fn check(&mut self, node: &serde_yaml::Value, at: &str, fields: &[&str]) {
+        for key in node.as_mapping().into_iter().flat_map(|map| map.keys()) {
+            let spelling = key.as_str().map(str::to_owned).unwrap_or_else(|| {
+                serde_yaml::to_string(key)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
+            });
+            if !fields.contains(&spelling.as_str()) {
+                self.report(&spelling, at, "unknown key", &suggestion(&spelling, fields));
+            }
+        }
+    }
+
+    fn report(&mut self, key: &str, at: &str, what: &str, hint: &str) {
+        // Names are not checked yet, so bound and escape what is quoted.
+        let owner = self.rule.map_or_else(
+            || "module".to_string(),
+            |rule| format!("rule {:?}", bounded_for_error(rule)),
+        );
+        let dot = if at.is_empty() { "" } else { "." };
+        let key = format!("{at}{dot}{}", bounded_for_error(key));
+        self.found.push(RuleSpecDiagnostic {
+            code: RuleSpecDiagnosticCode::UnknownKey,
+            path: self.path.to_string(),
+            rule: self.rule.unwrap_or_default().to_string(),
+            occurrences: 1,
+            message: format!("{owner}: {what} {key:?}{hint}"),
+        });
+    }
+
+    fn check_each(&mut self, list: &serde_yaml::Value, at: &str, fields: &[&str]) {
+        for (i, node) in list.as_sequence().into_iter().flatten().enumerate() {
+            self.check(node, &format!("{at}[{i}]"), fields);
+        }
+    }
+
+    /// The blocks inside a rule. `source_path` steps refuse an unknown key
+    /// when they are read.
+    fn check_blocks(&mut self, rule: &serde_yaml::Value, at: &str) {
+        self.check_each(
+            &rule["sources"],
+            &format!("{at}.sources"),
+            field_names::<SourceRef>(),
+        );
+        let data = &rule["data_relation"];
+        let place = format!("{at}.data_relation");
+        self.check(data, &place, field_names::<DataRelationRef>());
+        // `name` describes the argument and is dropped by design.
+        let arguments = format!("{place}.arguments");
+        self.check_each(&data["arguments"], &arguments, &["entity", "name"]);
+        self.check(
+            &rule["derived_relation"],
+            &format!("{at}.derived_relation"),
+            field_names::<DerivedRelationRef>(),
+        );
+        let source = &rule["source_relation"];
+        let place = format!("{at}.source_relation");
+        self.check(source, &place, field_names::<SourceRelationRef>());
+        self.check(
+            &source["basis"],
+            &format!("{place}.basis"),
+            field_names::<SourceRelationBasis>(),
+        );
+        self.check(
+            &source["amendment"],
+            &format!("{place}.amendment"),
+            field_names::<SourceRelationAmendment>(),
+        );
+    }
+}
+
 impl RulesDocument {
+    /// The keys outside `rules`. The block of a typed record that denies
+    /// unknown fields has refused them already, and `inputs` is documented to
+    /// hold any description.
+    fn check_module_keys(&mut self, raw: &serde_yaml::Value, path: &str) {
+        let mut keys = KeyCheck {
+            path,
+            rule: None,
+            found: &mut self.key_diagnostics,
+        };
+        keys.check(raw, "", field_names::<RulesDocument>());
+        let mut fields = field_names::<ModuleMetadata>().to_vec();
+        fields.extend(MODULE_TOOL_KEYS);
+        keys.check(&raw["module"], "module", &fields);
+        keys.check_each(
+            &raw["module"]["validation"],
+            "module.validation",
+            field_names::<ValidationRecord>(),
+        );
+        for (i, unit) in self.units.iter().enumerate() {
+            // The fields depend on the unit's kind, so ask the unit itself.
+            let written = serde_json::to_value(unit).unwrap_or_default();
+            let fields: Vec<&str> = written
+                .as_object()
+                .into_iter()
+                .flat_map(|unit| unit.keys().map(String::as_str))
+                .collect();
+            keys.check(&raw["units"][i], &format!("units[{i}]"), &fields);
+        }
+    }
+
     fn check_keys(&mut self, raw: &serde_yaml::Value, path: &str) -> Result<(), RuleSpecError> {
+        self.check_module_keys(raw, path);
         let Some(rules) = raw.get("rules").and_then(serde_yaml::Value::as_sequence) else {
             return Ok(());
         };
-        // `RuleDefinition` also has the fields only an interval table takes.
-        let rule_fields = field_names::<RuleDefinition>()
-            .iter()
-            .copied()
-            .filter(|field| !crate::interval_table::OWN_RULE_KEYS.contains(field))
-            .collect::<Vec<_>>();
         let version_fields = field_names::<RuleVersion>();
         for (i, (rule, node)) in self.rules.iter().zip(rules).enumerate() {
+            let at = format!("rules[{i}]");
+            let mut keys = KeyCheck {
+                path,
+                rule: Some(&rule.name),
+                found: &mut self.key_diagnostics,
+            };
             // Reading this kind has already refused a key it does not know and
             // a version without rows (`interval_table::from_rule`).
             if matches!(rule.kind, Some(RuleKind::IntervalTable)) {
+                keys.check_blocks(node, &at);
                 continue;
             }
-            // Names are not checked yet, so bound and escape what is quoted.
-            let name = bounded_for_error(&rule.name);
             let invalid = |message: String| RuleSpecError::InvalidKey {
                 path: path.to_string(),
-                message: format!("rule {name:?}: {message}"),
+                message: format!("rule {:?}: {message}", bounded_for_error(&rule.name)),
             };
-            let inspect = |node: &serde_yaml::Value,
-                           prefix: &str,
-                           fields: &[&str],
-                           diagnostics: &mut Vec<RuleSpecDiagnostic>| {
-                let Some(map) = node.as_mapping() else {
-                    return;
-                };
-                for key in map.keys() {
-                    let spelling = key.as_str().map(str::to_owned).unwrap_or_else(|| {
-                        serde_yaml::to_string(key)
-                            .unwrap_or_default()
-                            .trim()
-                            .to_owned()
-                    });
-                    if fields.contains(&spelling.as_str()) {
-                        continue;
-                    }
-                    let hint = suggestion(&spelling, fields);
-                    let key = format!("{prefix}.{}", bounded_for_error(&spelling));
-                    diagnostics.push(RuleSpecDiagnostic {
-                        code: RuleSpecDiagnosticCode::UnknownKey,
-                        path: path.to_string(),
-                        rule: rule.name.clone(),
-                        occurrences: 1,
-                        message: format!("rule {name:?}: unknown key {key:?}{hint}"),
-                    });
+            let (rule_fields, unread): (Vec<&str>, Vec<&str>) = field_names::<RuleDefinition>()
+                .iter()
+                .filter(|key| !crate::interval_table::OWN_RULE_KEYS.contains(key))
+                .partition(|key| kind_reads(rule.kind.as_ref(), key));
+            let known: Vec<&str> = rule_fields.iter().chain(&unread).copied().collect();
+            keys.check(node, &at, &known);
+            for key in unread {
+                if has_value(node, key) {
+                    let kind = rule.kind.as_ref().map_or("", RuleKind::as_str);
+                    let what = format!("`kind: {kind}` does not read key");
+                    keys.report(key, &at, &what, "");
                 }
-            };
-            inspect(
-                node,
-                &format!("rules[{i}]"),
-                &rule_fields,
-                &mut self.key_diagnostics,
-            );
+            }
+            keys.check_blocks(node, &at);
             if rule.versions.is_empty() {
                 continue;
             }
@@ -2002,16 +2111,11 @@ impl RulesDocument {
                 if table && has_value(&versions[j], "formula") {
                     return Err(invalid(format!("{prefix}.formula conflicts with values")));
                 }
-                let start = self.key_diagnostics.len();
-                inspect(
-                    &versions[j],
-                    &prefix,
-                    version_fields,
-                    &mut self.key_diagnostics,
-                );
+                let start = keys.found.len();
+                keys.check(&versions[j], &prefix, version_fields);
                 if table && version.values.is_empty() {
                     let mut message = format!("{prefix} needs non-empty values");
-                    for diagnostic in &self.key_diagnostics[start..] {
+                    for diagnostic in &keys.found[start..] {
                         message.push_str(&format!("\n[{}] {diagnostic}", diagnostic.code.as_str()));
                     }
                     return Err(invalid(message));
@@ -3679,6 +3783,12 @@ impl RulesDocument {
                     error: Box::new(error),
                     keys: RuleSpecDiagnosticReport { diagnostics },
                 };
+            }
+            // A module's own keys, such as a misspelt `imports`, may be why.
+            for found in &self.key_diagnostics {
+                if found.path == path && found.rule.is_empty() {
+                    emit_rule_spec_diagnostics(std::slice::from_ref(found));
+                }
             }
             emit_rule_spec_diagnostics(&diagnostics);
             error

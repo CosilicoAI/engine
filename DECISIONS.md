@@ -4,6 +4,22 @@ Short decision log for architecture choices. Publicly and internally, this is
 the Axiom Rules Engine; the Rust crate and executable are `axiom-rules-engine`. One
 entry per decision, most recent first.
 
+## 2026-12-24 — Dropped keys are reported at every level, and `--strict` refuses them
+
+**Decision.** `unknown_rulespec_key` now also covers the document root,
+`module`, `units` and the blocks inside a rule, and a known field that the
+rule's kind does not read. `compile --strict` and `compile-composed --strict`
+make every compile warning an error.
+
+**Why.** A `data_relation` with `predicate: age < 18` compiled to a relation
+without the condition (#317). `module.proof_validation` and
+`module.deferred_outputs` are exempt: thousands of modules carry them as tool
+records, and a warning on every compile hides the ones that matter.
+
+**Consequences.** `CompileOptions` gains `strict_rulespec`, so a Rust struct
+literal without `..Default::default()` must add it. A warning about a key
+outside `rules` has an empty `rule`.
+
 ## 2026-12-22 — RuleSpec reports the keys it does not know
 
 **Decision.** An unknown key in a rule or a version gives an
@@ -37,8 +53,6 @@ because existing modules have some: two in `rulespec-us` have `visibility`.
   error, such as `Formula` or `UnsupportedRuleKind`, comes back as it was.
 - `RuleDefinition` gains the field `metadata`, so a struct literal that names
   every field must add it.
-- An unknown key in a block inside a rule, such as `derived_relation`, is still
-  dropped without a diagnostic.
 
 ## 2026-12-21 — A quotient that is not a decimal stays exact
 
