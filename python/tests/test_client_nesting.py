@@ -8,6 +8,7 @@ itself. They skip without the binary, except in CI, which builds it.
 
 from __future__ import annotations
 
+import enum
 import json
 import os
 import subprocess
@@ -15,7 +16,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError, field_serializer
 
 from axiom_rules_engine import (
     AxiomRulesEngine,
@@ -162,7 +163,7 @@ def test_a_deep_request_that_json_cannot_hold_is_refused() -> None:
     circular = _deep_request(3)
     expr = circular.program.derived[0]["expr"]
     expr["items"].append(expr)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="nests too deep"):
         _request_json(circular)
 
 
@@ -179,6 +180,51 @@ def test_an_iterator_in_a_deep_request_is_refused_and_not_sent_empty(terms) -> N
     request = _deep_request(BOUND)
     small = {"kind": "add", "items": terms({"kind": "input", "name": "wages"})}
     request.program.derived.insert(0, {"name": "small", "expr": small})
+    with pytest.raises(ValueError, match="only plain JSON values"):
+        _request_json(request)
+
+
+class _Cents(BaseModel):
+    kind: str = "decimal"
+    value: int
+
+    @field_serializer("value", when_used="json")
+    def _dollars(self, value: int) -> str:
+        return f"{value / 100:.2f}"
+
+
+class _Label(str, enum.Enum):
+    def __new__(cls, text: str, value: str):
+        label = str.__new__(cls, text)
+        label._value_ = value
+        return label
+
+    BONUS = ("wages", "bonus")
+
+
+class _OtherRequest(ExecutionRequest):
+    pass
+
+
+@pytest.mark.parametrize(
+    "value", [_Cents(value=12_345), _Label.BONUS, {None: 1}, {_Label.BONUS: 1}]
+)
+def test_a_value_the_two_writers_differ_on_is_refused(value: object) -> None:
+    with pytest.raises(ValueError, match="only plain JSON values"):
+        _request_json(_deep_request(BOUND, note=[value]))
+
+
+def test_a_program_key_the_client_does_not_model_is_checked_too() -> None:
+    request = _deep_request(BOUND)
+    request.program.module = {"notes": iter(["a"])}
+    with pytest.raises(ValueError, match="only plain JSON values"):
+        _request_json(request)
+    request.program.module = {"notes": ["a"]}
+    assert json.loads(_request_json(request))["program"]["module"] == {"notes": ["a"]}
+
+
+def test_a_request_model_of_the_callers_own_is_refused_when_deep() -> None:
+    request = _OtherRequest(**dict(_deep_request(BOUND)))
     with pytest.raises(ValueError, match="only plain JSON values"):
         _request_json(request)
 

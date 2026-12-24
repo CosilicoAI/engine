@@ -10,6 +10,7 @@ from typing import Iterable, Literal
 from pydantic import BaseModel, ValidationError
 from pydantic_core import PydanticSerializationError
 
+from . import models
 from .models import (
     CompiledExecutionRequest,
     CompiledProgram,
@@ -45,36 +46,49 @@ def _request_json(request: BaseModel) -> str:
 
     Pydantic refuses to write JSON nested more than about 255 levels. A formula
     at the engine's bound of 128 levels nests deeper than that, so the
-    standard library writes what pydantic doesn't. It writes only plain JSON
-    values and dates. Pydantic has by then used up any iterator in the request,
-    so writing one here would send it empty.
+    standard library writes what pydantic doesn't, if it holds only values
+    that both write alike.
     """
     try:
         return request.model_dump_json(exclude_none=True)
     except PydanticSerializationError:
         pass
     try:
+        _check_plain(request)
         text = json.dumps(
             request.model_dump(exclude_none=True),
-            default=_date_text,
+            default=date.isoformat,
             allow_nan=False,
             ensure_ascii=False,
         )
-    except TypeError as error:
-        raise PydanticSerializationError(str(error)) from error
+    except RecursionError as error:
+        raise ValueError("the request nests too deep to write as JSON") from error
     # Refuses a surrogate, as pydantic does. Escaped, a pair of them would reach
     # the engine as another character.
     text.encode()
     return text
 
 
-def _date_text(value: object) -> str:
-    if type(value) is date:
-        return value.isoformat()
-    raise TypeError(
-        f"a program nested this deep can hold only plain JSON values and dates, "
-        f"not {type(value).__name__}"
-    )
+def _check_plain(value: object) -> None:
+    """Refuse a value that pydantic's JSON and the standard library's could
+    write differently. Exact types only: a subclass or another model may have a
+    serializer of its own, and pydantic has by now used up any iterator."""
+    kind = type(value)
+    if kind in (str, int, float, bool, type(None), date):
+        return
+    if kind in (list, tuple):
+        children = value
+    elif kind is dict and all(type(key) in (str, int) for key in value):
+        children = value.values()
+    elif isinstance(value, BaseModel) and kind.__module__ == models.__name__:
+        children = [*vars(value).values(), *(value.model_extra or {}).values()]
+    else:
+        raise ValueError(
+            "a request nested this deep can hold only plain JSON values and "
+            f"dates, with text or integer keys, not {kind.__name__}"
+        )
+    for child in children:
+        _check_plain(child)
 
 
 def _read_compiled(text: str) -> CompiledProgram:
