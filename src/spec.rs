@@ -3999,20 +3999,6 @@ mod expression_size_tests {
         })]
 
         #[test]
-        fn size_errors_report_the_count(n in 100_000usize..100_100) {
-            let gate = JudgmentExprSpec::ExactlyOne {
-                items: vec![JudgmentExprSpec::Derived { name: "hidden_operand".into() }; n],
-            };
-            let spec: ProgramSpec = serde_json::from_value(serde_json::json!({
-                "derived": [{"name":"d", "entity":"Household", "dtype":"judgment",
-                    "semantics":"judgment", "expr":gate}]
-            })).unwrap();
-            let message = spec.check_expressions().unwrap_err().to_string();
-            let expected = format!("the expression of derived rule `d` expands to {} nodes; the limit is 100000", 1 + n);
-            proptest::prop_assert_eq!(message.replace(',', ""), expected);
-        }
-
-        #[test]
         fn payload_counts_utf8_bytes_and_input_defaults(
             text in ".{0,64}", fallback in ".{0,64}", n in 2usize..9,
         ) {
@@ -4043,6 +4029,31 @@ mod expression_size_tests {
             let size = atom.runtime_size();
             proptest::prop_assert_eq!(size.nodes, 1);
             proptest::prop_assert_eq!(size.bytes, 4 + 16 * u64::try_from(arity).unwrap());
+        }
+    }
+
+    #[test]
+    fn size_errors_report_the_count() {
+        for n in [100_000_usize, 123_456] {
+            let gate = JudgmentExprSpec::ExactlyOne {
+                items: vec![
+                    JudgmentExprSpec::Derived {
+                        name: "hidden_operand".into()
+                    };
+                    n
+                ],
+            };
+            let spec: ProgramSpec = serde_json::from_value(serde_json::json!({
+                "derived": [{"name":"d", "entity":"Household", "dtype":"judgment",
+                    "semantics":"judgment", "expr":gate}]
+            }))
+            .unwrap();
+            let message = spec.check_expressions().unwrap_err().to_string();
+            let expected = format!(
+                "the expression of derived rule `d` expands to {} nodes; the limit is 100000",
+                1 + n
+            );
+            assert_eq!(message.replace(',', ""), expected);
         }
     }
 
