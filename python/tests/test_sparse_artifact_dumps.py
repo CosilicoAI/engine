@@ -417,6 +417,21 @@ def test_every_rust_required_nullable_field_survives_sparse_dumps() -> None:
     assert not missing, missing
 
 
+def test_a_sparse_dump_keeps_the_callers_field_selection() -> None:
+    entry = models.InterfaceIntervalTable(
+        name="bands",
+        id=None,
+        boundary_dtype="decimal",
+        columns={"rate": models.InterfaceIntervalColumn(dtype="decimal", unit=None)},
+    )
+    assert entry.model_dump(exclude_none=True, include={"name"}) == {"name": "bands"}
+    assert entry.model_dump(exclude_none=True, exclude={"id": True, "columns": {"rate": {"unit"}}}) == {
+        "name": "bands",
+        "boundary_dtype": "decimal",
+        "columns": {"rate": {"dtype": "decimal"}},
+    }
+
+
 class _Envelope(BaseModel):
     artifact: CompiledProgram
 
