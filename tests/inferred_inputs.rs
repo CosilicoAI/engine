@@ -219,8 +219,8 @@ fn warnings_are_refused_before_inputs() {
     assert!(matches!(refused, Err(CompileError::InferredInputs { .. })));
 }
 
-/// One edit for a name of four to seven letters, two from eight, and
-/// the closest name wins over the first in the alphabet.
+/// One edit for a name of four to seven letters, two from eight. The closest
+/// name wins over the first in the alphabet.
 #[test]
 fn the_closest_name_keeps_to_its_limit() {
     let head = "inputs: [{name: income}, {name: net_incom_totl}, {name: net_income_totl}]";
@@ -246,8 +246,8 @@ fn the_closest_name_keeps_to_its_limit() {
     }
 }
 
-/// A name under four letters gets no suggestion, but a rule that has
-/// exactly that name is still pointed out.
+/// A name under four letters gets no suggestion, but a rule that has exactly
+/// that name is still pointed out.
 #[test]
 fn a_three_letter_rule_name_is_still_pointed_out() {
     let source = "format: rulespec/v1
@@ -267,9 +267,8 @@ rules:
     );
 }
 
-/// The report covers what formulas read. A misspelt `indexed_by`
-/// label is not read, so it is not reported, although the artifact's input
-/// catalog lists it.
+/// The report covers what formulas read. A misspelt `indexed_by` label is not
+/// read, so it is not reported, although the artifact's input catalog lists it.
 #[test]
 fn an_indexed_by_label_is_not_a_read() {
     let source = |index: &str| {
@@ -293,8 +292,8 @@ rules:
     );
 }
 
-/// An input that only an ended version reads is listed, and a
-/// declared input read for a selected year, under its full id, is not.
+/// An input that only an ended version reads is listed, and a declared input
+/// read for a selected year, under its full id, is not.
 #[test]
 fn dated_versions_and_selected_years() {
     let dated = "format: rulespec/v1
@@ -315,9 +314,8 @@ rules:
     assert!(artifact.inferred_inputs.is_empty());
 }
 
-/// A read through a term of a relation's predicate counts, declared
-/// or not. A misspelt relation is refused by the typing check, so it needs no
-/// line of its own.
+/// A read through a term of a relation's predicate counts, declared or not. A
+/// misspelt relation is refused by the typing check, so it needs no line.
 #[test]
 fn terms_and_a_misspelt_relation() {
     let source = |relation: &str| {
