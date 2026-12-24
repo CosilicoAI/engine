@@ -7,7 +7,7 @@ import os
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 import yaml
 
@@ -503,9 +503,7 @@ def _discover_rulespec_files(root: Path, country: str) -> list[Path]:
                 raise ValueError(f"content root must be a directory: {base}")
             _require_exact_component_spelling(base)
             content_root_count += 1
-            for path in base.rglob("*"):
-                if path.is_symlink():
-                    raise ValueError(f"symlink is forbidden: {path}")
+            for path, is_dir in _content_tree(base):
                 for component in path.relative_to(base).parts:
                     if any(character.isspace() for character in component) or any(
                         character in "#:\"'\\" for character in component
@@ -513,10 +511,8 @@ def _discover_rulespec_files(root: Path, country: str) -> list[Path]:
                         raise ValueError(
                             f"non-canonical RuleSpec path component {component!r}: {path}"
                         )
-                if path.is_dir():
+                if is_dir:
                     continue
-                if not path.is_file():
-                    raise ValueError(f"special path is forbidden: {path}")
                 if path.suffix.lower() in {".yaml", ".yml"} and path.suffix != ".yaml":
                     raise ValueError(f"YAML files must use exact .yaml: {path}")
                 if path.suffix == ".yaml" and Path(path.stem).suffix.lower() in {
@@ -546,13 +542,38 @@ def _validate_root_programs(programs: Path) -> None:
         return
     if not programs.is_dir():
         raise ValueError(f"program root must be a directory: {programs}")
-    for path in programs.rglob("*"):
+    for path, _ in _content_tree(programs):
         if any("\ud800" <= character <= "\udfff" for character in path.name):
             raise ValueError(f"non-UTF-8 path is forbidden: {path!r}")
-        if path.is_symlink():
-            raise ValueError(f"symlink is forbidden: {path}")
-        if not path.is_dir() and not path.is_file():
-            raise ValueError(f"special path is forbidden: {path}")
+
+
+def _content_tree(base: Path) -> Iterator[tuple[Path, bool]]:
+    """Every path below ``base``, and whether it is a directory. A symlink, a
+    special file or a directory that cannot be read is an error, as in
+    `validate_content_tree` in src/rulespec.rs (``Path.rglob`` skips the last)."""
+    pending = [base]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                found = [
+                    (
+                        directory / entry.name,
+                        entry.is_symlink(),
+                        entry.is_dir(follow_symlinks=False),
+                        entry.is_file(follow_symlinks=False),
+                    )
+                    for entry in entries
+                ]
+        except OSError as error:
+            raise ValueError(f"cannot read {directory}: {error}") from error
+        for path, is_symlink, is_dir, is_file in found:
+            if not is_dir and not is_file:
+                kind = "symlink" if is_symlink else "special path"
+                raise ValueError(f"{kind} is forbidden: {path}")
+            if is_dir:
+                pending.append(path)
+            yield path, is_dir
 
 
 def _is_rulespec_file(path: Path) -> bool:
@@ -600,7 +621,16 @@ def _read_module(root: Path, path: Path) -> _Module:
 def _input_concepts(base_id: str, modules: dict[str, _Module]) -> list[ConceptRecord]:
     module = modules[base_id]
     module_concept = module.concepts[0]
-    names = _names_in_scope(base_id, modules)
+    inputs = _formula_input_names(module.formulas, _names_in_scope(base_id, modules))
+    # A table's `indexed_by` label stays a request name of its own module even
+    # when an import declares the name (`input_catalog` in src/model.rs), so a
+    # read of it counts as it would without the import.
+    labels = {
+        rule.get("indexed_by")
+        for rule, _ in module.formulas
+        if rule.get("name") in module.names.parameters
+    }
+    inputs |= labels & _formula_input_names(module.formulas, module.names)
     return [
         ConceptRecord(
             concept_id=f"{base_id}#input.{input_name}",
@@ -611,7 +641,7 @@ def _input_concepts(base_id: str, modules: dict[str, _Module]) -> list[ConceptRe
             citation=module_concept.citation,
             aliases=(input_name,),
         )
-        for input_name in sorted(_formula_input_names(module.formulas, names))
+        for input_name in sorted(inputs)
     ]
 
 
