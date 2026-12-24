@@ -1414,6 +1414,12 @@ mod tests {
             ("0.0001e-99999999999999999999", "0"),
             // Rounds in the 28th decimal place, as the plain digits do.
             ("1.23456789e-24", "0.0000000000000000000000012346"),
+            // `Decimal` alone stops at the digit it rounds on, and never sees
+            // the exponent after it.
+            (
+                "7.628695852107681000000000000001e-13",
+                "0.0000000000007628695852107681",
+            ),
         ] {
             let read = read_decimal(text).unwrap_or_else(|| panic!("`{text}` is a decimal"));
             assert_eq!(read, plain.parse::<Decimal>().unwrap(), "`{text}`");

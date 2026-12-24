@@ -191,7 +191,7 @@ def test_a_row_is_named_by_a_64_bit_integer_and_by_nothing_like_one(annotation, 
             # The engine reads only the digits 0 to 9.
             [0.1, True, "abc", "", ".", "-", "1e", "e3", "1.e3", ".5e3", "1_0e3", "1e0.5", "NaN", "Infinity", " 1", "1.2.3", chr(0xFF11)],
         ),
-        ("text", ["1"], [1, True, 1.0]),
+        ("text", ["1", "1E2"], [1, True, 1.0]),
         (
             "date",
             ["2026-01-01", "2024-02-29", "0000-02-29"],

@@ -54,11 +54,31 @@ rules:
 """
 
 
-def _compile(tmp_path: Path) -> CompiledDenseProgram:
+CODE_MODULE = """\
+format: rulespec/v1
+rules:
+  - name: codes
+    kind: parameter
+    dtype: Text
+    indexed_by: n
+    versions:
+      - effective_from: 2026-01-01
+        values: { 1: '1E2', 2: '10E1', 3: '1A2' }
+  - name: code
+    kind: derived
+    entity: Person
+    dtype: Text
+    versions:
+      - effective_from: 2026-01-01
+        formula: codes[n]
+"""
+
+
+def _compile(tmp_path: Path, module: str = TEXT_MODULE) -> CompiledDenseProgram:
     root = (tmp_path / "rulespec-us").resolve()
     path = root / "us/policies/tests/text.yaml"
     path.parent.mkdir(parents=True)
-    path.write_text(TEXT_MODULE, encoding="utf-8")
+    path.write_text(module, encoding="utf-8")
     return CompiledDenseProgram.from_file(path, rulespec_roots=[root], entity="Person")
 
 
@@ -79,3 +99,10 @@ def test_text_round_trips_value_for_value(tmp_path, as_list, mode) -> None:
     assert outputs["chosen_label"] == [
         greeting if label == "a" else label for label in labels
     ]
+
+
+@pytest.mark.parametrize("mode", ["execute", "execute_f64"])
+def test_a_code_that_looks_like_a_number_stays_text(tmp_path, mode) -> None:
+    program = _compile(tmp_path, CODE_MODULE)
+    result = getattr(program, mode)(**MONTH, inputs={"n": np.array([3, 1, 2])})
+    assert result["outputs"]["code"] == ["1A2", "1E2", "10E1"]
