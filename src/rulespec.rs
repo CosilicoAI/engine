@@ -13,6 +13,7 @@ pub use crate::formula::MAX_FORMULA_DEPTH;
 use crate::interval_table::{IntervalTableError, IntervalTableSpec};
 use crate::source::ModuleSource;
 
+use crate::number::read_decimal;
 use crate::spec::{
     DerivedSemanticsSpec, Expression, IndexedParameterSpec, InputDeclarationSpec, InputElection,
     JudgmentExprSpec, ParameterVersionSpec, ProgramSpec, RelationDerivationSpec,
@@ -6091,7 +6092,13 @@ where
         serde_yaml::Value::Null => Ok(None),
         serde_yaml::Value::String(value) => Ok(Some(value)),
         serde_yaml::Value::Bool(value) => Ok(Some(value.to_string())),
-        serde_yaml::Value::Number(value) => Ok(Some(value.to_string())),
+        serde_yaml::Value::Number(value) => {
+            // YAML writes a small float with an exponent, which no formula
+            // takes. Its plain digits are the same number.
+            let text = value.to_string();
+            let plain = text.contains('e').then(|| read_decimal(&text)).flatten();
+            Ok(Some(plain.map_or(text, |value| value.to_string())))
+        }
         other => Err(serde::de::Error::custom(format!(
             "expected scalar string-like value, got {other:?}"
         ))),
@@ -6172,7 +6179,7 @@ fn scalar_value_from_yaml<E: serde::de::Error>(
         serde_yaml::Value::String(value) => {
             if let Ok(parsed) = value.parse::<i64>() {
                 Ok(ScalarValueSpec::Integer { value: parsed })
-            } else if value.parse::<rust_decimal::Decimal>().is_ok() {
+            } else if read_decimal(&value).is_some() {
                 Ok(ScalarValueSpec::Decimal { value })
             } else if let Ok(parsed) = NaiveDate::parse_from_str(&value, "%Y-%m-%d") {
                 Ok(ScalarValueSpec::Date { value: parsed })
