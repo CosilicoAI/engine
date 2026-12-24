@@ -527,17 +527,84 @@ fn a_field_the_kind_does_not_read_is_reported() {
             &[&format!("does not read key \"rules[0].{key}\"")],
         );
     }
-    // Null counts as absent, and any kind may carry a source relation.
+    // Null counts as absent.
     exercise(
         &module(&format!("{relation}, formula: ~, from: ~")),
         None,
         &[],
     );
+    // A misspelling is not corrected to a field the kind does not read.
+    for (rule, key) in [
+        (format!("{relation}, formulla: x"), "formulla"),
+        (format!("{relation}, effective_form: x"), "effective_form"),
+    ] {
+        exercise(
+            &module(&rule),
+            None,
+            &[&format!("unknown key \"rules[0].{key}\"")],
+        );
+        let warning = lower_rulespec_str_with_options(
+            &module(&rule),
+            RuleSpecLoweringOptions { strict: false },
+        );
+        let message = warning.unwrap().diagnostics[0].message.clone();
+        assert!(message.ends_with(&format!("rules[0].{key}\"")), "{message}");
+    }
+}
+
+/// A derived relation has one version and holds at every date, so an end date
+/// does nothing. Nor does any date on a source relation.
+#[test]
+fn a_date_a_relation_does_not_read_is_reported() {
+    let filtered = |date: &str| {
+        format!(
+            "format: rulespec/v1
+rules:
+  - {{name: members, kind: data_relation, data_relation: {{arity: 2}}}}
+  - name: p
+    kind: derived_relation
+    derived_relation: {{arity: 2, source_relation: members, current_slot: 1, related_slot: 0}}
+    {date}
+"
+        )
+    };
+    let version = "versions: [{from: 2025-01-01, formula: age < 18}]";
+    exercise(&filtered(version), None, &[]);
     exercise(
-        &module("kind: parameter, from: 2025-01-01, formula: '1', source_relation: {type: cites}"),
+        &filtered(&version.replace("formula", "effective_to: 2025-01-31, formula")),
         None,
-        &[],
+        &["does not read key \"rules[1].versions[0].effective_to\""],
     );
+    exercise(
+        &filtered("from: 2025-01-01\n    to: 2025-01-31\n    formula: age < 18"),
+        None,
+        &["does not read key \"rules[1].to\""],
+    );
+    exercise(
+        "format: rulespec/v1
+rules:
+  - {name: p, kind: source_relation, from: 2025-01-01, to: 2025-01-31, source_relation: {type: cites, target: 'us:policies/z'}}
+",
+        None,
+        &["\"rules[0].from\"", "\"rules[0].to\""],
+    );
+}
+
+/// `sets` applies from a rule of any kind. The other types are read only on a
+/// rule of `kind: source_relation`.
+#[test]
+fn only_sets_is_read_on_another_kind() {
+    let module = |relation: &str| {
+        format!(
+            "format: rulespec/v1
+rules:
+  - {{name: p, kind: parameter, from: 2025-01-01, formula: '1', source_relation: {{type: {relation}, target: 'us:policies/z'}}}}
+"
+        )
+    };
+    exercise(&module("sets"), None, &[]);
+    let key = "does not read key \"rules[0].source_relation\"";
+    exercise(&module("restates"), None, &[key]);
 }
 
 /// The reader refuses an interval table's own unknown keys, and warns about
