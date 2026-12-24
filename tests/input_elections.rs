@@ -290,6 +290,36 @@ fn an_inputs_block_without_an_election_is_inert() {
     .unwrap();
 }
 
+/// A block under a near misspelling of `election` is dropped, so the input is
+/// a fact, and compiling says so in either form. An entry may describe its
+/// input under any other key.
+#[test]
+fn a_misspelt_election_gives_a_warning() {
+    let choice = json!({"actor": "Household", "provision": "us/regulation/7/273/1/b/3"});
+    for (key, value, warns) in [
+        ("election", choice.clone(), false),
+        ("elecion", choice.clone(), true),
+        ("Elections", json!([choice]), true),
+        // Two edits away, but a line of text.
+        ("section", json!("273.1(b)(3)"), false),
+        // Three edits away.
+        ("relation", choice.clone(), false),
+    ] {
+        let mut entry = json!({"name": "choice", "entity": "Person"});
+        entry[key] = value;
+        let list = json!([entry]);
+        for (inputs, at) in [(mapping_form(&list), "inputs.choice"), (list, "inputs[0]")] {
+            let source = reader_declaring("p", "choice", inputs, &[]);
+            let artifact = compile(&source);
+            let elections = artifact.program.input_declarations.len();
+            assert_eq!(elections, usize::from(key == "election"), "{key}");
+            let warning = format!("module: unknown key \"{at}.{key}\"; did you mean `election`?");
+            let found: Vec<_> = artifact.diagnostics.iter().map(|d| &d.message).collect();
+            assert_eq!(found, Vec::from_iter(warns.then_some(&warning)), "{key}");
+        }
+    }
+}
+
 /// The fixture without its election compiles exactly as without the block.
 #[test]
 fn the_fixtures_facts_alone_are_inert() {

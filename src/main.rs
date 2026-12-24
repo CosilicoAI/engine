@@ -445,8 +445,8 @@ fn top_usage() -> String {
 }
 
 const COMPILE_USAGE: &str = "\
-usage: axiom-rules-engine compile --program <absolute rules.yaml> --rulespec-root <absolute rulespec-cc> [--rulespec-root <absolute rulespec-cc>]... --output <compiled.json> [--strict] [--corpus-provisions <path> [--corpus-provisions-sha256 <64-hex>]]...
-       axiom-rules-engine compile-composed --program <absolute composition.yaml> --rulespec-root <absolute rulespec-cc> [--rulespec-root <absolute rulespec-cc>]... --output <compiled.json> [--strict] [--corpus-provisions <path> [--corpus-provisions-sha256 <64-hex>]]...
+usage: axiom-rules-engine compile --program <absolute rules.yaml> --rulespec-root <absolute rulespec-cc> [--rulespec-root <absolute rulespec-cc>]... --output <compiled.json> [--strict | --strict-keys | --strict-inputs] [--corpus-provisions <path> [--corpus-provisions-sha256 <64-hex>]]...
+       axiom-rules-engine compile-composed --program <absolute composition.yaml> --rulespec-root <absolute rulespec-cc> [--rulespec-root <absolute rulespec-cc>]... --output <compiled.json> [--strict | --strict-keys | --strict-inputs] [--corpus-provisions <path> [--corpus-provisions-sha256 <64-hex>]]...
 
   --program <path>            `compile`: atomic module inside a configured root.
                               `compile-composed`: originless, external
@@ -456,11 +456,16 @@ usage: axiom-rules-engine compile --program <absolute rules.yaml> --rulespec-roo
                               checkout named rulespec-<country>. This is the
                               sole filesystem import authority.
   --output <path>             Where to write the compiled artifact JSON.
-  --strict                    Fail, and write no artifact, on anything the
+  --strict                    Both --strict-keys and --strict-inputs.
+  --strict-keys               Fail, and write no artifact, on anything the
                               compile would otherwise print as a warning, such
-                              as a key the reader does not know, or list as an
-                              inferred input: a name that a formula reads and
-                              no rule or `inputs:` block declares.
+                              as a key the reader does not know. One stays a
+                              warning, unknown_relation_argument_entity: a
+                              correct module can name a kind that no rule uses.
+  --strict-inputs             Fail, and write no artifact, on anything the
+                              compile would otherwise list as an inferred input:
+                              a name that a formula reads as an input and no
+                              `inputs:` block declares.
   --corpus-provisions <path>  Optional, repeatable. A corpus provisions JSONL
                               file, or a directory scanned recursively for
                               *.jsonl files in sorted path order. Each record's
@@ -513,6 +518,18 @@ fn run_compile(args: Vec<String>, composed: bool) -> Result<(), Box<dyn std::err
             }
             "--strict" => {
                 options = CompileOptions::strict();
+                last_was_provisions = false;
+            }
+            "--strict-keys" => {
+                // Given with either of the others, this adds to it.
+                options = CompileOptions {
+                    strict_inputs: options.strict_inputs,
+                    ..CompileOptions::strict_keys()
+                };
+                last_was_provisions = false;
+            }
+            "--strict-inputs" => {
+                options.strict_inputs = true;
                 last_was_provisions = false;
             }
             "--corpus-provisions" => {

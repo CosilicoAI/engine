@@ -2201,3 +2201,24 @@ fn a_program_built_without_its_table_fails_by_name() {
         .to_string();
     assert_eq!(error, "unknown interval table: bands");
 }
+
+/// Overriding a table compiles the program again without its modules,
+/// and keeps the list from the first compile.
+#[test]
+fn an_override_keeps_the_list_of_undeclared_inputs() {
+    let names = |artifact: &CompiledProgramArtifact| {
+        artifact
+            .inferred_inputs
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&schedule()), ["x"]);
+    let reformed = schedule()
+        .with_interval_table_overrides(&reform(
+            r#"[{"kind": "set_value", "table": "bands", "key": 3, "column": "rate",
+                 "value": {"kind": "decimal", "value": "0.35"}}]"#,
+        ))
+        .expect("a good table");
+    assert_eq!(names(&reformed), ["x"]);
+}

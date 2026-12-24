@@ -1991,10 +1991,14 @@ fn has_merge(value: &serde_yaml::Value) -> bool {
 const MODULE_TOOL_KEYS: [&str; 2] = ["proof_validation", "deferred_outputs"];
 
 /// Whether `rule` reads its field `key`, which its kind decides. An interval
-/// table's own reader checks its fields.
+/// table's own reader checks its fields. A missing or unsupported kind decides
+/// nothing, and lowering refuses the rule for it.
 fn rule_reads(rule: &RuleDefinition, key: &str) -> bool {
-    use RuleKind::{DataRelation, DerivedRelation, SourceRelation};
-    let kind = rule.kind.as_ref();
+    use RuleKind::{DataRelation, DerivedRelation, SourceRelation, Unsupported};
+    let kind = rule
+        .kind
+        .as_ref()
+        .filter(|kind| !matches!(kind, Unsupported(_)));
     match key {
         "data_relation" => matches!(kind, None | Some(DataRelation)),
         "derived_relation" => matches!(kind, None | Some(DerivedRelation)),
@@ -2011,6 +2015,10 @@ fn rule_reads(rule: &RuleDefinition, key: &str) -> bool {
         "effective_from" | "from" => !matches!(kind, Some(DataRelation | SourceRelation)),
         "effective_to" | "to" => {
             !matches!(kind, Some(DataRelation | DerivedRelation | SourceRelation))
+        }
+        // These are an error on a source relation too.
+        "dtype" | "period" | "unit" | "indexed_by" => {
+            !matches!(kind, Some(DataRelation | DerivedRelation))
         }
         _ => true,
     }
@@ -2083,6 +2091,21 @@ impl KeyCheck<'_> {
         }
     }
 
+    /// An input entry may describe its input under any key, and lowering reads
+    /// `election`. So report only a block whose key is nearly that: a line of
+    /// text under `section` or `selection` is a description.
+    fn check_input(&mut self, entry: &serde_yaml::Value, at: &str) {
+        for (key, value) in entry.as_mapping().into_iter().flat_map(|map| map.iter()) {
+            let block = value.is_mapping() || value.is_sequence();
+            let Some(key) = key.as_str().filter(|key| block && *key != "election") else {
+                continue;
+            };
+            if edit_distance(key, "election", 2).is_some() {
+                self.report(key, at, "unknown key", "; did you mean `election`?");
+            }
+        }
+    }
+
     fn check_each(&mut self, list: &serde_yaml::Value, at: &str, fields: &[&str]) {
         for (i, node) in list.as_sequence().into_iter().flatten().enumerate() {
             self.check(node, &format!("{at}[{i}]"), fields);
@@ -2126,8 +2149,7 @@ impl KeyCheck<'_> {
 
 impl RulesDocument {
     /// The keys outside `rules`. The block of a typed record that denies
-    /// unknown fields has refused them already, and `inputs` is documented to
-    /// hold any description.
+    /// unknown fields has refused them already.
     fn check_module_keys(&mut self, raw: &serde_yaml::Value, path: &str) {
         let mut keys = KeyCheck {
             path,
@@ -2152,6 +2174,14 @@ impl RulesDocument {
                 .flat_map(|unit| unit.keys().map(String::as_str))
                 .collect();
             keys.check(&raw["units"][i], &format!("units[{i}]"), &fields);
+        }
+        let inputs = &raw["inputs"];
+        for (i, (name, entry)) in input_entries(inputs).into_iter().enumerate() {
+            let at = match name.and_then(serde_yaml::Value::as_str) {
+                Some(name) if inputs.is_mapping() => format!("inputs.{}", bounded_for_error(name)),
+                _ => format!("inputs[{i}]"),
+            };
+            keys.check_input(entry, &at);
         }
     }
 

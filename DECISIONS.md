@@ -8,27 +8,35 @@ entry per decision, most recent first.
 
 **Decision.** `compile` and `compile-composed` list each input that no
 `inputs:` block in the program names, with the closest declared name when it is
-within two edits. `--strict` refuses them.
+within two edits. `--strict-inputs` refuses them, `--strict-keys` refuses the
+warnings of the next entry, and `--strict` refuses both.
 
 **Why.** A misspelt rule name became an input without a word (#83). An
 undeclared input stays legal by default: in `rulespec-us`, 3,315 of the 5,025
-modules that compile have one.
+modules that compile have one. That is also why the warnings have an option of
+their own: a tool can refuse dropped keys before those modules declare their
+inputs.
 
 **Consequences.** The artifact does not change. `CompileOptions` gains
-`strict_inputs`, `CompileError` gains `InferredInputs`, and
-`CompiledProgramArtifact` and `RuleSpecLoweringOutcome` each gain a field.
+`strict_inputs` and constructors for the two lists, `CompileError` gains
+`InferredInputs`, and `CompiledProgramArtifact` and `RuleSpecLoweringOutcome`
+each gain a field.
 
 ## 2026-12-24 — Dropped keys are reported at every level, and `--strict` refuses them
 
 **Decision.** `unknown_rulespec_key` now also covers the document root,
-`module`, `units` and the blocks inside a rule, and a known field that the
-rule's kind does not read. `compile --strict` and `compile-composed --strict`
-make every compile warning an error.
+`module`, `units` and the blocks inside a rule, a known field that a relation
+does not read, and a relation block on a rule of another kind. `compile --strict`
+and `compile-composed --strict` make every compile warning an error but
+`unknown_relation_argument_entity`.
 
 **Why.** A `data_relation` with `predicate: age < 18` compiled to a relation
 without the condition (#317). `module.proof_validation` and
 `module.deferred_outputs` are exempt: thousands of modules carry them as tool
-records, and a warning on every compile hides the ones that matter.
+records, and a warning on every compile hides the ones that matter. So is
+`period` on a parameter table, which hundreds of tables state. An author cannot
+always repair an unknown argument kind: a relation that is counted must state its
+kinds, and a correct one can name a kind that no rule uses.
 
 **Consequences.** `CompileOptions` gains `strict_rulespec`, so a Rust struct
 literal without `..Default::default()` must add it. A warning about a key

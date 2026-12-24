@@ -220,31 +220,45 @@ pub struct CompileOptions {
     /// compile errors. Arity is structural in every mode, and executed
     /// relations must be entity-typed in every mode (`relation_typing`).
     pub strict_relation_entities: bool,
-    /// Lower RuleSpec with [`RuleSpecLoweringOptions::strict`], which makes
-    /// each lowering diagnostic an error: an unknown key, a `match` without a
-    /// fallback arm, a questionable relation argument label. It has no effect
-    /// on loading an artifact.
-    ///
-    /// [`RuleSpecLoweringOptions::strict`]: crate::rulespec::RuleSpecLoweringOptions::strict
+    /// Refuse a RuleSpec program with a lowering diagnostic: an unknown key, a
+    /// `match` without a fallback arm, a malformed relation argument label. It
+    /// lets `unknown_relation_argument_entity` through as a warning, because a
+    /// correct module can name a kind that no rule uses;
+    /// `strict_relation_entities` refuses that one. It has no effect on loading
+    /// an artifact.
     pub strict_rulespec: bool,
     /// Refuse a RuleSpec program with an [`InferredInput`].
     pub strict_inputs: bool,
 }
 
 impl CompileOptions {
-    /// Every compile warning and every inferred input is an error.
+    /// Refuse what `strict_keys()` refuses and what `strict_inputs()` refuses.
     pub const fn strict() -> Self {
         Self {
-            strict_namespaces: true,
-            strict_relation_entities: true,
-            strict_rulespec: true,
             strict_inputs: true,
+            ..Self::strict_keys()
         }
     }
 
-    const fn lowering(self) -> crate::rulespec::RuleSpecLoweringOptions {
-        crate::rulespec::RuleSpecLoweringOptions {
-            strict: self.strict_rulespec,
+    /// Every compile warning is an error, but for
+    /// `unknown_relation_argument_entity`, which an author cannot always
+    /// repair. An [`InferredInput`] is not a warning, and stays legal.
+    pub const fn strict_keys() -> Self {
+        Self {
+            strict_namespaces: true,
+            strict_relation_entities: false,
+            strict_rulespec: true,
+            strict_inputs: false,
+        }
+    }
+
+    /// Every [`InferredInput`] is an error, and no warning is.
+    pub const fn strict_inputs() -> Self {
+        Self {
+            strict_namespaces: false,
+            strict_relation_entities: false,
+            strict_rulespec: false,
+            strict_inputs: true,
         }
     }
 }
@@ -309,9 +323,9 @@ pub struct CompiledProgramArtifact {
 }
 
 /// A name that a formula reads as an input and no module declares. Lowering
-/// makes any name it cannot resolve an input, so a misspelt rule name asks for a value instead of reading the
-/// rule. It is declared when an `inputs:` block of any module in the program
-/// lists it: a program has one input slot per name.
+/// makes any name it cannot resolve an input, so a misspelt rule name asks for
+/// a value instead of reading the rule. It is declared when an `inputs:` block
+/// of any module in the program lists it: a program has one input slot per name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InferredInput {
     pub slot: String,
@@ -772,6 +786,20 @@ impl CompiledProgramArtifact {
         path: &str,
         options: CompileOptions,
     ) -> Result<Self, CompileError> {
+        use crate::rulespec::{RuleSpecDiagnosticCode, RuleSpecDiagnosticReport, RuleSpecError};
+        if options.strict_rulespec {
+            let advisory = RuleSpecDiagnosticCode::UnknownRelationArgumentEntity;
+            let mut diagnostics = outcome.diagnostics.clone();
+            diagnostics.retain(|diagnostic| diagnostic.code != advisory);
+            if !diagnostics.is_empty() {
+                return Err(CompileError::RuleSpec {
+                    path: path.to_string(),
+                    error: RuleSpecError::StrictDiagnostics(RuleSpecDiagnosticReport {
+                        diagnostics,
+                    }),
+                });
+            }
+        }
         let rulespec_diagnostics = outcome
             .diagnostics
             .into_iter()
@@ -1015,12 +1043,14 @@ impl CompiledProgramArtifact {
         options: CompileOptions,
     ) -> Result<Self, CompileError> {
         if crate::rulespec::looks_like_rulespec_yaml(source) {
-            let outcome =
-                crate::rulespec::lower_rulespec_str_with_options(source, options.lowering())
-                    .map_err(|error| CompileError::RuleSpec {
-                        path: "<memory>".to_string(),
-                        error,
-                    })?;
+            let outcome = crate::rulespec::lower_rulespec_str_with_options(
+                source,
+                crate::rulespec::RuleSpecLoweringOptions::default(),
+            )
+            .map_err(|error| CompileError::RuleSpec {
+                path: "<memory>".to_string(),
+                error,
+            })?;
             return Self::compile_rulespec_outcome(outcome, "<memory>", options);
         }
         if crate::rulespec::has_top_level_rules_key(source) {
@@ -1053,7 +1083,7 @@ impl CompiledProgramArtifact {
         let outcome = crate::rulespec::load_rulespec_with_source_with_options(
             root_target,
             source,
-            options.lowering(),
+            crate::rulespec::RuleSpecLoweringOptions::default(),
         )
         .map_err(|error| CompileError::RuleSpec {
             path: crate::rulespec::module_target_for_error(root_target),
@@ -1077,12 +1107,15 @@ impl CompiledProgramArtifact {
         options: CompileOptions,
     ) -> Result<Self, CompileError> {
         let p = path.as_ref();
-        let outcome =
-            crate::rulespec::load_rulespec_file_with_options(p, roots, options.lowering())
-                .map_err(|error| CompileError::RuleSpec {
-                    path: p.display().to_string(),
-                    error,
-                })?;
+        let outcome = crate::rulespec::load_rulespec_file_with_options(
+            p,
+            roots,
+            crate::rulespec::RuleSpecLoweringOptions::default(),
+        )
+        .map_err(|error| CompileError::RuleSpec {
+            path: p.display().to_string(),
+            error,
+        })?;
         Self::compile_rulespec_outcome(outcome, &p.display().to_string(), options)
     }
 
@@ -1104,12 +1137,15 @@ impl CompiledProgramArtifact {
         options: CompileOptions,
     ) -> Result<Self, CompileError> {
         let p = path.as_ref();
-        let outcome =
-            crate::rulespec::load_composed_rulespec_file_with_options(p, roots, options.lowering())
-                .map_err(|error| CompileError::RuleSpec {
-                    path: p.display().to_string(),
-                    error,
-                })?;
+        let outcome = crate::rulespec::load_composed_rulespec_file_with_options(
+            p,
+            roots,
+            crate::rulespec::RuleSpecLoweringOptions::default(),
+        )
+        .map_err(|error| CompileError::RuleSpec {
+            path: p.display().to_string(),
+            error,
+        })?;
         Self::compile_rulespec_outcome(outcome, &p.display().to_string(), options)
     }
 
