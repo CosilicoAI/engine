@@ -9,9 +9,11 @@ use rust_decimal::Decimal;
 use thiserror::Error;
 
 use crate::interval_table::IntervalTableOp;
+use crate::model::Determination::{self, Determined, Indeterminate};
 use crate::model::{
     ComparisonOp, DType, DataSet, Derived, DerivedSemantics, Extreme, JudgmentExpr,
-    JudgmentOutcome, Period, Program, RelatedValueRef, ScalarExpr, ScalarValue, Term,
+    JudgmentOutcome, MissingFacts, Need, Needs, Period, Program, RelatedValueRef, ScalarExpr,
+    ScalarValue, Term,
 };
 use crate::number::{Number, RelatedSum};
 
@@ -166,6 +168,12 @@ pub enum EvalError {
         period_start: chrono::NaiveDate,
         period_end: chrono::NaiveDate,
     },
+    /// An evaluation under `MissingFacts::Indeterminate` ended unknown, at an
+    /// entry point whose result cannot say so ([`Engine::evaluate_scalar`]).
+    /// Hidden, like the option, until the #215 series lands.
+    #[doc(hidden)]
+    #[error("result is indeterminate: it needs {needs}")]
+    Indeterminate { needs: Needs },
     /// Two records for one input, entity and start date hold different
     /// values. `name` is the first record's name as the dataset spelled it.
     /// `other_name` is the second record's, when the dataset spelled the same
@@ -347,13 +355,27 @@ pub(crate) fn no_matching_arm(
     value: &ScalarValue,
     patterns: &[ScalarExpr],
 ) -> EvalError {
+    no_matching_arm_written(subject, value, patterns, false)
+}
+
+/// [`no_matching_arm`], with every decimal written normalized when
+/// `normalize` is set. Under `MissingFacts::Indeterminate` it is: two records
+/// with the same start whose decimals differ only in scale (`1.0`, `1.00`)
+/// are both admitted, and which one a lookup reads depends on record order,
+/// so a message that showed the scale would too.
+fn no_matching_arm_written(
+    subject: &ScalarExpr,
+    value: &ScalarValue,
+    patterns: &[ScalarExpr],
+    normalize: bool,
+) -> EvalError {
     EvalError::NoMatchingArm {
         rule: String::new(),
-        subject: describe_match_operand(subject),
-        value: describe_scalar_value(value),
+        subject: match_operand_text(subject, normalize),
+        value: scalar_value_text(value, normalize),
         patterns: patterns
             .iter()
-            .map(describe_match_operand)
+            .map(|pattern| match_operand_text(pattern, normalize))
             .collect::<Vec<_>>()
             .join(", "),
     }
@@ -417,8 +439,12 @@ pub(crate) fn relation_construct_outside_derived_relation(construct: &str) -> Ev
 }
 
 pub(crate) fn describe_match_operand(expr: &ScalarExpr) -> String {
+    match_operand_text(expr, false)
+}
+
+fn match_operand_text(expr: &ScalarExpr, normalize: bool) -> String {
     match expr {
-        ScalarExpr::Literal(value) => describe_scalar_value(value),
+        ScalarExpr::Literal(value) => scalar_value_text(value, normalize),
         ScalarExpr::Input(name) | ScalarExpr::Derived(name) => name.clone(),
         ScalarExpr::InputOrElse { name, .. } => name.clone(),
         ScalarExpr::RoleInput { term, name } | ScalarExpr::RoleDerived { term, name } => {
@@ -428,15 +454,160 @@ pub(crate) fn describe_match_operand(expr: &ScalarExpr) -> String {
     }
 }
 
-pub(crate) fn describe_scalar_value(value: &ScalarValue) -> String {
+fn scalar_value_text(value: &ScalarValue, normalize: bool) -> String {
     match value {
         ScalarValue::Bool(value) => value.to_string(),
         ScalarValue::Integer(value) => value.to_string(),
+        ScalarValue::Decimal(value) if normalize => value.normalize().to_string(),
         ScalarValue::Decimal(value) => value.to_string(),
+        ScalarValue::Fraction(value) if normalize => value.written().normalize().to_string(),
         ScalarValue::Fraction(value) => value.to_string(),
         ScalarValue::Text(value) => format!("{value:?}"),
         ScalarValue::Date(value) => value.to_string(),
     }
+}
+
+/// The refusal, under `MissingFacts::Indeterminate`, of a construct the #215
+/// series has not yet given three-valued semantics
+/// (`docs/three-valued-values.md`, section 10); each later PR of the series
+/// removes the uses it lifts. A refusal is not an evaluation failure: it is
+/// its own interrupt, which no `and`/`or` item catches, so the evaluation that
+/// reaches the construct is refused whatever the item's siblings hold, and
+/// nothing reads an unknown there as `not_holds`, zero or an absent member.
+/// The drive returns it as the `TypeMismatch` it carries.
+fn unsupported_under_indeterminate(construct: &str) -> Interrupt {
+    Interrupt::Refused(EvalError::TypeMismatch(format!(
+        "missing_facts=indeterminate does not yet support {construct}"
+    )))
+}
+
+/// A determined value where a construct reads one that this series has not
+/// lifted yet. Only an evaluation under `MissingFacts::Indeterminate` can be
+/// indeterminate, and there it is refused.
+fn require_determined<T>(determination: Determination<T>, construct: &str) -> Eval<T> {
+    match determination {
+        Determined(value) => Ok(value),
+        Indeterminate(_) => Err(unsupported_under_indeterminate(construct)),
+    }
+}
+
+/// The order in which an `and`/`or`, and the program checks, choose among
+/// failures: by message, then by variant and every field, so that the choice
+/// depends on the errors and not on the position they were raised at. Two
+/// errors can render the same message and differ in a field: a `match`
+/// failure gains its rule's name only as it leaves that rule.
+fn failure_order(error: &EvalError) -> (String, String) {
+    (error.to_string(), format!("{error:?}"))
+}
+
+/// Keep the least of the failures seen so far under [`failure_order`].
+fn keep_least_failure(least: &mut Option<EvalError>, error: EvalError) {
+    let replace = match least {
+        Some(kept) => failure_order(&error) < failure_order(kept),
+        None => true,
+    };
+    if replace {
+        *least = Some(error);
+    }
+}
+
+/// The declaration of a selected-year read and the period it reads, or the
+/// error for a contract the program lacks or a year outside the calendar.
+fn selected_year_read<'p>(
+    program: &'p Program,
+    input: &str,
+    year: i32,
+) -> Result<(&'p crate::selected_year::SelectedYearInput, Period), EvalError> {
+    let declaration = program.selected_year_inputs.get(input).ok_or_else(|| {
+        EvalError::TypeMismatch(format!("missing selected-year contract {input}"))
+    })?;
+    let selected = crate::selected_year::period(year).map_err(EvalError::TypeMismatch)?;
+    Ok((declaration, selected))
+}
+
+/// The schema a relation atom of `terms` terms reads, or the error for a
+/// relation it cannot read.
+fn relation_atom_schema<'p>(
+    program: &'p Program,
+    relation: &str,
+    terms: usize,
+) -> Result<&'p crate::model::RelationSchema, EvalError> {
+    let schema = program
+        .relations
+        .get(relation)
+        .ok_or_else(|| EvalError::UnknownRelation(relation.to_string()))?;
+    if terms != schema.arity {
+        return Err(EvalError::TypeMismatch(format!(
+            "relation atom `{relation}` has {terms} terms, but the relation has arity {}",
+            schema.arity
+        )));
+    }
+    if let Some(derivation) = &schema.derivation {
+        if schema.arity != 2 {
+            return Err(EvalError::TypeMismatch(format!(
+                "relation atom `{relation}` uses a derived relation of arity {}; only arity 2 is supported",
+                schema.arity
+            )));
+        }
+        for (slot, kind) in [
+            (derivation.current_slot, "current"),
+            (derivation.related_slot, "related"),
+        ] {
+            if slot >= terms {
+                return Err(EvalError::TypeMismatch(format!(
+                    "relation atom `{relation}` has no {kind} slot {slot}"
+                )));
+            }
+        }
+    } else if terms == 0 {
+        return Err(EvalError::TypeMismatch(format!(
+            "relation atom `{relation}` needs at least one term"
+        )));
+    }
+    Ok(schema)
+}
+
+/// The schema an `exists` generator of `terms` terms reads, or the error for
+/// a relation or slot it cannot generate from.
+fn exists_schema<'p>(
+    program: &'p Program,
+    relation: &str,
+    terms: usize,
+    variable_slot: usize,
+) -> Result<&'p crate::model::RelationSchema, EvalError> {
+    let schema = program
+        .relations
+        .get(relation)
+        .ok_or_else(|| EvalError::UnknownRelation(relation.to_string()))?;
+    if terms != schema.arity || variable_slot >= schema.arity {
+        return Err(EvalError::TypeMismatch(format!(
+            "exists generator `{relation}` has invalid arity or variable slot"
+        )));
+    }
+    if let Some(derivation) = &schema.derivation
+        && (schema.arity != 2 || variable_slot != derivation.related_slot)
+    {
+        return Err(EvalError::TypeMismatch(format!(
+            "inverse_derived_traversal_unsupported: exists generator `{relation}` must bind its binary derived relation's related slot"
+        )));
+    }
+    Ok(schema)
+}
+
+/// The error for an `only_related` whose value is not a Boolean input.
+fn only_related_value_error() -> EvalError {
+    EvalError::TypeMismatch("only_related requires a Boolean input".into())
+}
+
+fn relation_slots_out_of_range(
+    relation: &str,
+    arity: usize,
+    current_slot: usize,
+    related_slot: usize,
+) -> EvalError {
+    EvalError::TypeMismatch(format!(
+        "relation `{relation}` has arity {arity}, but slots {current_slot} and {related_slot} were requested"
+    ))
 }
 
 /// Validate the one unresolvable tie in the input-spell precedence contract.
@@ -527,7 +698,10 @@ pub(crate) struct CacheKey {
 }
 
 /// A derived-rule evaluation the interpreter deferred to its driver instead of
-/// recursing into it (see [`crate::depth`]).
+/// recursing into it (see [`crate::depth`]). Whether a scalar or a judgment
+/// was asked for is part of it: a reference of the wrong kind fails where one
+/// of the right kind would not. The drive's record of rule evaluations that
+/// failed is keyed the same way, deferred or not (see [`Engine::failed`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Deferred {
     Scalar(CacheKey),
@@ -543,12 +717,15 @@ impl Deferred {
 }
 
 /// Why an evaluation inside the interpreter stopped before producing a value:
-/// an evaluation error, or a rule deferred to the driver, which evaluates it
-/// and retries. Only the drivers see `Defer`; the public entry points return
-/// `EvalError`.
-#[derive(Debug)]
+/// an evaluation error; the refusal of a construct `MissingFacts::Indeterminate`
+/// does not support yet (see [`unsupported_under_indeterminate`]), which
+/// nothing catches; or a rule deferred to the driver, which evaluates it and
+/// retries. Only the drivers see `Defer`; the public entry points return
+/// `EvalError`, and a refusal as the `TypeMismatch` it carries.
+#[derive(Clone, Debug)]
 enum Interrupt {
     Error(EvalError),
+    Refused(EvalError),
     Defer(Deferred),
 }
 
@@ -556,7 +733,7 @@ impl Interrupt {
     fn within_rule(self, rule: &str) -> Self {
         match self {
             Self::Error(error) => Self::Error(error.within_rule(rule)),
-            deferred => deferred,
+            other => other,
         }
     }
 }
@@ -849,8 +1026,41 @@ impl<'a> RelationEvalContext<'a> {
     }
 }
 
+/// How an [`Engine`] evaluates. The default is what [`Engine::new`] does.
+///
+/// Incomplete until the #215 series lands (`docs/three-valued-values.md`,
+/// section 14), and not yet reachable from a request.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EvaluationOptions {
+    pub missing_facts: MissingFacts,
+}
+
+/// Something the program checks walk: a rule's formula for the period, or a
+/// derived relation's source and predicate.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Checked {
+    Rule(String),
+    Relation(String),
+}
+
+/// What a reference to a rule asks for.
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Scalar,
+    Judgment,
+}
+
 pub struct Engine<'a> {
     program: &'a Program,
+    options: EvaluationOptions,
+    /// Whether a public entry point runs the program checks under
+    /// `MissingFacts::Indeterminate`. Only a unit test turns them off, to
+    /// reach a wrong-kind reference the checks would refuse.
+    program_checks: bool,
+    /// What the program checks have passed, per period: each rule and
+    /// derived relation is walked once per period.
+    checked: HashMap<Period, HashSet<Checked>>,
     input_index: HashMap<(String, String), Vec<&'a crate::model::InputRecord>>,
     relation_index: HashMap<(String, usize, String), Vec<&'a crate::model::RelationRecord>>,
     relation_records: HashMap<String, Vec<&'a crate::model::RelationRecord>>,
@@ -860,6 +1070,18 @@ pub struct Engine<'a> {
     /// the value; the trace uses it to show the rounding step for audit.
     pre_rounding_cache: HashMap<CacheKey, ScalarValue>,
     judgment_cache: HashMap<CacheKey, JudgmentOutcome>,
+    /// Scalar rule evaluations that ended indeterminate, with their needs,
+    /// keyed like `scalar_cache`. Only `MissingFacts::Indeterminate` fills it.
+    indeterminate_scalars: HashMap<CacheKey, Needs>,
+    /// Judgment rule evaluations that ended unknown, with their needs, keyed
+    /// like `judgment_cache`. Only `MissingFacts::Indeterminate` fills it.
+    undetermined_judgments: HashMap<CacheKey, Needs>,
+    /// Rule evaluations that failed or were refused in the current drive,
+    /// under `MissingFacts::Indeterminate`, keyed by what was asked for. Each
+    /// is raised again at every later reference in the drive instead of being
+    /// evaluated again (see [`Engine::remember_failure`] and
+    /// [`Engine::run_tasks`]). It holds no deferral.
+    failed: HashMap<Deferred, Interrupt>,
     execution_trace: HashMap<CacheKey, NodeExecutionTrace>,
     trace_index: HashMap<CacheKey, NodeTraceIndex>,
     active_evaluations: Vec<CacheKey>,
@@ -1224,12 +1446,18 @@ impl<'a> Engine<'a> {
 
         Self {
             program,
+            options: EvaluationOptions::default(),
+            program_checks: true,
+            checked: HashMap::new(),
             input_index,
             relation_index,
             relation_records,
             scalar_cache: HashMap::new(),
             pre_rounding_cache: HashMap::new(),
             judgment_cache: HashMap::new(),
+            indeterminate_scalars: HashMap::new(),
+            undetermined_judgments: HashMap::new(),
+            failed: HashMap::new(),
             execution_trace: HashMap::new(),
             trace_index: HashMap::new(),
             active_evaluations: Vec::new(),
@@ -1264,6 +1492,32 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// An interpreter that evaluates under `options`. Under
+    /// `MissingFacts::Error`, the default, it computes exactly what
+    /// [`Engine::new`] computes. Under `MissingFacts::Indeterminate`, an
+    /// input no record covers makes the result that reads it unknown, naming
+    /// the input (`docs/three-valued-values.md`, section 5), and each public
+    /// evaluation first checks the program for defects no dataset can change
+    /// (section 4).
+    ///
+    /// Fallible because later PRs of the #215 series validate the dataset
+    /// here; for now it always succeeds. Incomplete until that series lands,
+    /// and not yet reachable from a request.
+    #[doc(hidden)]
+    pub fn with_options(
+        program: &'a Program,
+        data: &'a DataSet,
+        options: EvaluationOptions,
+    ) -> Result<Self, EvalError> {
+        let mut engine = Self::with_tracing(program, data, true);
+        engine.options = options;
+        Ok(engine)
+    }
+
+    fn three_valued(&self) -> bool {
+        self.options.missing_facts == MissingFacts::Indeterminate
+    }
+
     /// The same interpreter, resolving at most `limit` derived relations on
     /// the native stack at once, so tests can force every nested resolution
     /// through the suspend-and-resume driver.
@@ -1273,24 +1527,68 @@ impl<'a> Engine<'a> {
         self
     }
 
+    // The names below are not links: until the #215 series lands all three
+    // are hidden from the docs, where a link would lead nowhere.
+    /// The value of a scalar rule. A result that is indeterminate, which only
+    /// an engine built with `Engine::with_options` can reach, is
+    /// `EvalError::Indeterminate`; `Engine::scalar_determination` returns it
+    /// as a value.
     pub fn evaluate_scalar(
         &mut self,
         derived_name: &str,
         entity_id: &str,
         period: &Period,
     ) -> Result<ScalarValue, EvalError> {
-        self.drive(Some((derived_name, entity_id, period)), |engine| {
-            engine.scalar_rule(derived_name, entity_id, period)
-        })
-        .map(ScalarValue::written)
+        match self.scalar_determination(derived_name, entity_id, period)? {
+            Determined(value) => Ok(value),
+            Indeterminate(needs) => Err(EvalError::Indeterminate { needs }),
+        }
     }
 
+    /// The outcome of a judgment rule; an unknown one is
+    /// [`JudgmentOutcome::Undetermined`].
     pub fn evaluate_judgment(
         &mut self,
         derived_name: &str,
         entity_id: &str,
         period: &Period,
     ) -> Result<JudgmentOutcome, EvalError> {
+        Ok(
+            match self.judgment_determination(derived_name, entity_id, period)? {
+                Determined(outcome) => outcome,
+                Indeterminate(_) => JudgmentOutcome::Undetermined,
+            },
+        )
+    }
+
+    /// The value of a scalar rule, or the inputs it needs when it is
+    /// indeterminate. Hidden, like [`Engine::with_options`], until the #215
+    /// series lands.
+    #[doc(hidden)]
+    pub fn scalar_determination(
+        &mut self,
+        derived_name: &str,
+        entity_id: &str,
+        period: &Period,
+    ) -> Result<Determination<ScalarValue>, EvalError> {
+        self.check_rule(derived_name, Kind::Scalar, period)?;
+        let determination = self.drive(Some((derived_name, entity_id, period)), |engine| {
+            engine.scalar_rule(derived_name, entity_id, period)
+        })?;
+        Ok(determination.map(ScalarValue::written))
+    }
+
+    /// The outcome of a judgment rule, or the inputs it needs when it is
+    /// unknown. Hidden, like [`Engine::with_options`], until the #215 series
+    /// lands.
+    #[doc(hidden)]
+    pub fn judgment_determination(
+        &mut self,
+        derived_name: &str,
+        entity_id: &str,
+        period: &Period,
+    ) -> Result<Determination<JudgmentOutcome>, EvalError> {
+        self.check_rule(derived_name, Kind::Judgment, period)?;
         self.drive(Some((derived_name, entity_id, period)), |engine| {
             engine.judgment_rule(derived_name, entity_id, period)
         })
@@ -1301,7 +1599,11 @@ impl<'a> Engine<'a> {
     /// Tasks form a stack: a task can defer a rule it reaches, which runs
     /// first. The first error ends the evaluation, as it would the recursive
     /// one: an error propagates unchanged from the rule it occurs in to the
-    /// root, so a task's error is the root's.
+    /// root, so a task's error is the root's. Under
+    /// `MissingFacts::Indeterminate` an error can instead be caught on its
+    /// way, by an `and`/`or` item, so a rule's error is recorded and raised
+    /// again wherever the rule is referenced later in the drive (see
+    /// [`Engine::remember_failure`] and [`Engine::run_tasks`]).
     fn drive<T>(
         &mut self,
         rule: Option<(&str, &str, &Period)>,
@@ -1358,6 +1660,7 @@ impl<'a> Engine<'a> {
         self.member_chains.clear();
         #[cfg(test)]
         self.members.clear();
+        self.failed.clear();
         crate::depth::add_visits(std::mem::take(&mut self.visits));
         result
     }
@@ -1382,9 +1685,34 @@ impl<'a> Engine<'a> {
                             .map(|_| ()),
                     };
                     match evaluated {
+                        // A task that ends unknown is finished too: its
+                        // result is cached.
                         Ok(()) => {
                             tasks.pop();
                             waiting.remove(&task);
+                            continue;
+                        }
+                        // The task cannot tell whether the reference that
+                        // deferred it sits in an `and`/`or` item, which
+                        // catches a failure under the mode. So the failure is
+                        // recorded against the deferred request and the
+                        // interrupted evaluation retried: it reaches the
+                        // reference again, finds the record instead of
+                        // deferring, and fails there, where an item can catch
+                        // it. A refusal is recorded the same way, as a
+                        // refusal, so that it is caught nowhere and ends the
+                        // evaluation as an error does. The rule has already
+                        // recorded a failure of its formula (see
+                        // `remember_failure`); this also records one raised
+                        // before the formula runs, such as a missing formula
+                        // version, which the retry would otherwise defer
+                        // again.
+                        Err(failure @ (Interrupt::Error(_) | Interrupt::Refused(_)))
+                            if self.three_valued() =>
+                        {
+                            tasks.pop();
+                            waiting.remove(&task);
+                            self.failed.insert(task, failure);
                             continue;
                         }
                         Err(interrupt) => interrupt,
@@ -1393,6 +1721,7 @@ impl<'a> Engine<'a> {
             };
             match interrupt {
                 Interrupt::Error(error) => return Err(self.first_error(error)),
+                Interrupt::Refused(error) => return Err(error),
                 // A rule deferred while a task waiting on it is still open
                 // reaches itself.
                 Interrupt::Defer(deferred) if waiting.contains(&deferred) => {
@@ -1441,14 +1770,24 @@ impl<'a> Engine<'a> {
         derived_name: &str,
         entity_id: &str,
         period: &Period,
-    ) -> Eval<ScalarValue> {
+    ) -> Eval<Determination<ScalarValue>> {
         let key = CacheKey {
             derived: derived_name.to_string(),
             entity_id: entity_id.to_string(),
             period: period.clone(),
         };
         if let Some(value) = self.scalar_cache.get(&key) {
-            return Ok(value.clone());
+            return Ok(Determined(value.clone()));
+        }
+        if let Some(needs) = self.indeterminate_scalars.get(&key) {
+            return Ok(Indeterminate(needs.clone()));
+        }
+        // A failure this request met earlier in the drive is raised again
+        // here, where the reference sits (see `remember_failure`).
+        if !self.failed.is_empty() {
+            if let Some(failure) = self.failed.get(&Deferred::Scalar(key.clone())) {
+                return Err(failure.clone());
+            }
         }
         if self.depth >= self.suspend_depth {
             return Err(Interrupt::Defer(Deferred::Scalar(key)));
@@ -1479,16 +1818,30 @@ impl<'a> Engine<'a> {
             .pop()
             .expect("scalar evaluation pushed an active trace key");
         debug_assert_eq!(finished, key);
-        let value = evaluated.map_err(|interrupt| {
+        let value = match evaluated.map_err(|interrupt| {
             interrupt.within_rule(derived.id.as_deref().unwrap_or(derived_name))
-        })?;
+        }) {
+            Ok(Determined(value)) => value,
+            Ok(Indeterminate(needs)) => {
+                self.indeterminate_scalars.insert(key, needs.clone());
+                return Ok(Indeterminate(needs));
+            }
+            Err(interrupt) => {
+                return Err(self.remember_failure(Deferred::Scalar(key), interrupt));
+            }
+        };
         // Apply the rule's opt-in output rounding before caching, so the
         // rounded value is what both direct queries and dependent rules
         // (`ScalarExpr::Derived`) observe. Absent `rounding` is a no-op, and a
         // dependent rule reads the exact value. When rounding actually moves
         // the value as written, keep the pre-rounding amount so the trace can
         // show the rounding step.
-        let rounded = apply_output_rounding(derived, value.clone())?;
+        let rounded = match apply_output_rounding(derived, value.clone()) {
+            Ok(rounded) => rounded,
+            Err(error) => {
+                return Err(self.remember_failure(Deferred::Scalar(key), error.into()));
+            }
+        };
         if self.tracing && derived.rounding.is_some() {
             let unrounded = value.written();
             if rounded != unrounded {
@@ -1496,7 +1849,7 @@ impl<'a> Engine<'a> {
             }
         }
         self.scalar_cache.insert(key, rounded.clone());
-        Ok(rounded)
+        Ok(Determined(rounded))
     }
 
     fn judgment_rule(
@@ -1504,14 +1857,22 @@ impl<'a> Engine<'a> {
         derived_name: &str,
         entity_id: &str,
         period: &Period,
-    ) -> Eval<JudgmentOutcome> {
+    ) -> Eval<Determination<JudgmentOutcome>> {
         let key = CacheKey {
             derived: derived_name.to_string(),
             entity_id: entity_id.to_string(),
             period: period.clone(),
         };
         if let Some(value) = self.judgment_cache.get(&key) {
-            return Ok(*value);
+            return Ok(Determined(*value));
+        }
+        if let Some(needs) = self.undetermined_judgments.get(&key) {
+            return Ok(Indeterminate(needs.clone()));
+        }
+        if !self.failed.is_empty() {
+            if let Some(failure) = self.failed.get(&Deferred::Judgment(key.clone())) {
+                return Err(failure.clone());
+            }
         }
         if self.depth >= self.suspend_depth {
             return Err(Interrupt::Defer(Deferred::Judgment(key)));
@@ -1542,11 +1903,39 @@ impl<'a> Engine<'a> {
             .pop()
             .expect("judgment evaluation pushed an active trace key");
         debug_assert_eq!(finished, key);
-        let value = evaluated.map_err(|interrupt| {
+        let value = match evaluated.map_err(|interrupt| {
             interrupt.within_rule(derived.id.as_deref().unwrap_or(derived_name))
-        })?;
+        }) {
+            Ok(Determined(value)) => value,
+            Ok(Indeterminate(needs)) => {
+                self.undetermined_judgments.insert(key, needs.clone());
+                return Ok(Indeterminate(needs));
+            }
+            Err(interrupt) => {
+                return Err(self.remember_failure(Deferred::Judgment(key), interrupt));
+            }
+        };
         self.judgment_cache.insert(key, value);
-        Ok(value)
+        Ok(Determined(value))
+    }
+
+    /// Under `MissingFacts::Indeterminate`, remember for the rest of the drive
+    /// that rule evaluation `request` failed or was refused, and return the
+    /// interrupt. Every later reference raises it again from the record (see
+    /// [`Engine::scalar_rule`]) instead of evaluating the rule again. An
+    /// `and`/`or` item catches a failure, so without the record a rule that
+    /// fails would be evaluated once per reference, and a chain whose every
+    /// level references the level below twice would double its work per
+    /// level (`docs/three-valued-values.md`, 5.9). Like a cached value, the
+    /// failure is intrinsic to the rule, entity and period: the rule's body is
+    /// evaluated the same way wherever it is referenced from. A deferral is
+    /// not a failure and is not kept. Without the mode the first failure ends
+    /// the drive, so nothing is kept.
+    fn remember_failure(&mut self, request: Deferred, failure: Interrupt) -> Interrupt {
+        if self.three_valued() && !matches!(failure, Interrupt::Defer(_)) {
+            self.failed.insert(request, failure.clone());
+        }
+        failure
     }
 
     /// The original entity-wide projection, used as a reference on a fresh
@@ -1661,8 +2050,75 @@ impl<'a> Engine<'a> {
             .copied()
     }
 
+    /// The needs of a rule evaluation that ended unknown, scalar or judgment.
+    /// Hidden, like [`Engine::with_options`], until the #215 series lands.
+    #[doc(hidden)]
+    pub fn needs(&self, derived: &str, entity_id: &str, period: &Period) -> Option<Needs> {
+        let key = CacheKey {
+            derived: derived.to_string(),
+            entity_id: entity_id.to_string(),
+            period: period.clone(),
+        };
+        self.indeterminate_scalars
+            .get(&key)
+            .or_else(|| self.undetermined_judgments.get(&key))
+            .cloned()
+    }
+
     fn record_evaluated_dependency(&mut self, key: CacheKey) {
         self.record_effect(TraceEffect::Evaluated(key));
+    }
+
+    /// The scalar rule `name` evaluated at `entity_id`, for an expression
+    /// that reads it, with the read recorded as a dependency.
+    ///
+    /// Without the mode the edge is recorded before the rule runs: when the
+    /// rule fails for a missing input, the trace of a member output still
+    /// follows the edge to what the rule had finished
+    /// ([`Engine::evaluated_trace_instances_from`]). Under
+    /// `MissingFacts::Indeterminate` it is recorded once the rule returns, so
+    /// a rule whose failure an `and`/`or` item catches has no edge.
+    fn scalar_reference(
+        &mut self,
+        name: &str,
+        entity_id: &str,
+        period: &Period,
+    ) -> Eval<Determination<ScalarValue>> {
+        let edge = CacheKey {
+            derived: name.to_string(),
+            entity_id: entity_id.to_string(),
+            period: period.clone(),
+        };
+        if !self.three_valued() {
+            self.record_evaluated_dependency(edge);
+            return self.scalar_rule(name, entity_id, period);
+        }
+        let value = self.scalar_rule(name, entity_id, period)?;
+        self.record_evaluated_dependency(edge);
+        Ok(value)
+    }
+
+    /// The judgment rule `name` evaluated at `entity_id`, for an expression
+    /// that reads it; [`Engine::scalar_reference`] says when the dependency
+    /// is recorded.
+    fn judgment_reference(
+        &mut self,
+        name: &str,
+        entity_id: &str,
+        period: &Period,
+    ) -> Eval<Determination<JudgmentOutcome>> {
+        let edge = CacheKey {
+            derived: name.to_string(),
+            entity_id: entity_id.to_string(),
+            period: period.clone(),
+        };
+        if !self.three_valued() {
+            self.record_evaluated_dependency(edge);
+            return self.judgment_rule(name, entity_id, period);
+        }
+        let outcome = self.judgment_rule(name, entity_id, period)?;
+        self.record_evaluated_dependency(edge);
+        Ok(outcome)
     }
 
     /// A read through a term: an input read at the term's id, or a scalar
@@ -1672,7 +2128,7 @@ impl<'a> Engine<'a> {
         expr: &ScalarExpr,
         period: &Period,
         relation_context: Option<RelationEvalContext<'_>>,
-    ) -> Eval<ScalarValue> {
+    ) -> Eval<Determination<ScalarValue>> {
         match expr {
             ScalarExpr::RoleInput { term, name } => {
                 Ok(self.role_input(*term, name, period, relation_context)?)
@@ -1691,8 +2147,8 @@ impl<'a> Engine<'a> {
         name: &str,
         period: &Period,
         relation_context: Option<RelationEvalContext<'_>>,
-    ) -> Result<ScalarValue, EvalError> {
-        self.lookup_input(name, term_id(term, name, relation_context)?, period)
+    ) -> Result<Determination<ScalarValue>, EvalError> {
+        self.read_input(name, term_id(term, name, relation_context)?, period)
     }
 
     /// The scalar rule `name` evaluated at `term`'s id.
@@ -1702,9 +2158,9 @@ impl<'a> Engine<'a> {
         name: &str,
         period: &Period,
         relation_context: Option<RelationEvalContext<'_>>,
-    ) -> Eval<ScalarValue> {
-        let target_entity_id = self.role_dependency(term, name, period, relation_context)?;
-        self.scalar_rule(name, target_entity_id, period)
+    ) -> Eval<Determination<ScalarValue>> {
+        let target_entity_id = self.role_target(term, name, relation_context)?;
+        self.scalar_reference(name, target_entity_id, period)
     }
 
     /// The judgment rule `name` evaluated at `term`'s id.
@@ -1714,9 +2170,9 @@ impl<'a> Engine<'a> {
         name: &str,
         period: &Period,
         relation_context: Option<RelationEvalContext<'_>>,
-    ) -> Eval<JudgmentOutcome> {
-        let target_entity_id = self.role_dependency(term, name, period, relation_context)?;
-        self.judgment_rule(name, target_entity_id, period)
+    ) -> Eval<Determination<JudgmentOutcome>> {
+        let target_entity_id = self.role_target(term, name, relation_context)?;
+        self.judgment_reference(name, target_entity_id, period)
     }
 
     /// The judgments only a relation role can evaluate, behind one call site
@@ -1731,20 +2187,31 @@ impl<'a> Engine<'a> {
         expr: &'a JudgmentExpr,
         period: &Period,
         relation_context: Option<RelationEvalContext<'_>>,
-    ) -> Eval<JudgmentOutcome> {
+    ) -> Eval<Determination<JudgmentOutcome>> {
         match expr {
             JudgmentExpr::RoleDerived { term, name } => {
                 self.role_judgment_rule(*term, name, period, relation_context)
             }
-            JudgmentExpr::RelationAtom { relation, terms } => {
-                self.atom_judgment(relation, terms, period, relation_context)
+            // Both read an absent tuple as false, so the mode refuses them.
+            JudgmentExpr::RelationAtom { .. } if self.three_valued() => {
+                Err(unsupported_under_indeterminate("a relation atom"))
             }
-            JudgmentExpr::Exists { .. } => self.exists_judgment(expr, period, relation_context),
+            JudgmentExpr::Exists { .. } if self.three_valued() => {
+                Err(unsupported_under_indeterminate("`exists` over a relation"))
+            }
+            JudgmentExpr::RelationAtom { relation, terms } => self
+                .atom_judgment(relation, terms, period, relation_context)
+                .map(Determined),
+            JudgmentExpr::Exists { .. } => self
+                .exists_judgment(expr, period, relation_context)
+                .map(Determined),
             JudgmentExpr::SameEntity {
                 left,
                 right,
                 negated,
-            } => self.same_entity_judgment(*left, *right, *negated, relation_context),
+            } => self
+                .same_entity_judgment(*left, *right, *negated, relation_context)
+                .map(Determined),
             _ => unreachable!("only relation-role judgments"),
         }
     }
@@ -1854,12 +2321,9 @@ impl<'a> Engine<'a> {
                 variables: Some(&bound),
                 ..context
             };
-            let evaluated = self.eval_judgment_expr_inner(
-                body,
-                context.related_id,
-                period,
-                Some(bound_context),
-            );
+            let evaluated = self
+                .eval_judgment_expr_inner(body, context.related_id, period, Some(bound_context))
+                .and_then(|outcome| require_determined(outcome, "an undetermined `exists` body"));
             #[cfg(test)]
             {
                 // Count a resumed site only after its bound body actually ran.
@@ -1932,21 +2396,8 @@ impl<'a> Engine<'a> {
         period: &Period,
         context: RelationEvalContext<'_>,
     ) -> Eval<Vec<String>> {
-        let schema = self
-            .program
-            .relations
-            .get(relation)
-            .ok_or_else(|| EvalError::UnknownRelation(relation.to_string()))?;
-        if terms.len() != schema.arity || variable_slot >= schema.arity {
-            return Err(EvalError::TypeMismatch(format!(
-                "exists generator `{relation}` has invalid arity or variable slot"
-            ))
-            .into());
-        }
+        let schema = exists_schema(self.program, relation, terms.len(), variable_slot)?;
         if let Some(derivation) = &schema.derivation {
-            if schema.arity != 2 || variable_slot != derivation.related_slot {
-                return Err(EvalError::TypeMismatch(format!("inverse_derived_traversal_unsupported: exists generator `{relation}` must bind its binary derived relation's related slot")).into());
-            }
             let anchor = term_id(terms[derivation.current_slot], relation, Some(context))?;
             return self.related_entity_ids(
                 relation,
@@ -2005,24 +2456,18 @@ impl<'a> Engine<'a> {
         )
     }
 
-    /// The id a rule read through `term` is evaluated on, recorded as a
-    /// dependency there. This and the reads above live outside
-    /// `scalar_node` and `judgment_node`: every nesting level pays for those
-    /// two frames, and a debug build does not overlap its match arms' slots.
-    fn role_dependency<'c>(
-        &mut self,
+    /// The id a rule read through `term` is evaluated on. This and the reads
+    /// above live outside `scalar_node` and `judgment_node`: every nesting
+    /// level pays for those two frames, and a debug build does not overlap its
+    /// match arms' slots.
+    fn role_target<'c>(
+        &self,
         term: Term,
         name: &str,
-        period: &Period,
         relation_context: Option<RelationEvalContext<'c>>,
     ) -> Result<&'c str, EvalError> {
         let target_entity_id = term_id(term, name, relation_context)?;
         self.get_derived(name)?;
-        self.record_evaluated_dependency(CacheKey {
-            derived: name.to_string(),
-            entity_id: target_entity_id.to_string(),
-            period: period.clone(),
-        });
         Ok(target_entity_id)
     }
 
@@ -2277,16 +2722,21 @@ impl<'a> Engine<'a> {
     }
 
     /// Evaluate an expression outside any rule, for the bulk evaluator's
-    /// per-entity relation aggregations.
+    /// per-entity relation aggregations. Like [`Engine::evaluate_scalar`], an
+    /// indeterminate result is [`EvalError::Indeterminate`].
     pub(crate) fn eval_scalar_expr(
         &mut self,
         expr: &'a ScalarExpr,
         entity_id: &str,
         period: &Period,
     ) -> Result<ScalarValue, EvalError> {
-        self.drive(None, |engine| {
+        self.check_expression(expr, period)?;
+        match self.drive(None, |engine| {
             engine.eval_scalar_expr_inner(expr, entity_id, period, None)
-        })
+        })? {
+            Determined(value) => Ok(value),
+            Indeterminate(needs) => Err(EvalError::Indeterminate { needs }),
+        }
     }
 
     fn eval_scalar_expr_inner(
@@ -2295,70 +2745,36 @@ impl<'a> Engine<'a> {
         entity_id: &str,
         period: &Period,
         relation_context: Option<RelationEvalContext<'_>>,
-    ) -> Eval<ScalarValue> {
+    ) -> Eval<Determination<ScalarValue>> {
         self.nested(|engine| engine.scalar_node(expr, entity_id, period, relation_context))
     }
 
+    /// One scalar node. Operands, conversions and checked arithmetic run in
+    /// the reference order. Once an operand is indeterminate the node still
+    /// evaluates and converts the rest, raising what they raise, but does no
+    /// more arithmetic: the result is indeterminate with the needs of every
+    /// indeterminate operand (`Determination::zip`). Only
+    /// `MissingFacts::Indeterminate` makes an operand indeterminate, so
+    /// without it each node computes what it always has.
     fn scalar_node(
         &mut self,
         expr: &'a ScalarExpr,
         entity_id: &str,
         period: &Period,
         relation_context: Option<RelationEvalContext<'_>>,
-    ) -> Eval<ScalarValue> {
+    ) -> Eval<Determination<ScalarValue>> {
         match expr {
-            ScalarExpr::Literal(value) => Ok(value.clone()),
+            ScalarExpr::Literal(value) => Ok(Determined(value.clone())),
             ScalarExpr::InputForYear { input, year } => {
-                let declaration =
-                    self.program
-                        .selected_year_inputs
-                        .get(input)
-                        .ok_or_else(|| {
-                            EvalError::TypeMismatch(format!(
-                                "missing selected-year contract {input}"
-                            ))
-                        })?;
-                let selected =
-                    crate::selected_year::period(*year).map_err(EvalError::TypeMismatch)?;
-                let value = self.lookup_input(&declaration.slot, entity_id, &selected)?;
-                let records = self
-                    .input_index
-                    .get(&(declaration.slot.clone(), entity_id.to_string()));
-                let mut covering = records
-                    .into_iter()
-                    .flat_map(|items| items.iter())
-                    .filter(|record| record.interval.contains_period(&selected));
-                let first = covering.next();
-                let invalid_owner = first.is_none_or(|record| record.entity != declaration.entity)
-                    || first.is_some_and(|first| {
-                        covering
-                            .take_while(|record| record.interval.start == first.interval.start)
-                            .any(|record| record.entity != declaration.entity)
-                    });
-                if invalid_owner {
-                    return Err(EvalError::TypeMismatch(format!(
-                        "{} requires owner {}",
-                        input, declaration.entity
-                    ))
-                    .into());
-                }
-                declaration
-                    .check_value(&value)
-                    .map_err(EvalError::TypeMismatch)?;
-                self.record_effect(TraceEffect::SelectedYearRead(SelectedYearTraceRead {
-                    input: input.clone(),
-                    entity_id: entity_id.to_string(),
-                    selected_period: selected,
-                    value: value.clone(),
-                }));
-                Ok(value)
+                Ok(self.read_selected_year_input(input, *year, entity_id)?)
             }
-            ScalarExpr::Input(name) => Ok(self.lookup_input(name, entity_id, period)?),
+            ScalarExpr::Input(name) => Ok(self.read_input(name, entity_id, period)?),
             ScalarExpr::InputOrElse { name, default } => {
-                match self.lookup_input(name, entity_id, period) {
-                    Ok(value) => Ok(value),
-                    Err(EvalError::MissingInput { .. }) => Ok(default.clone()),
-                    Err(other) => Err(other.into()),
+                // Under the mode a missing cell is indeterminate, never the
+                // default: a default would turn absence into a value.
+                match self.read_input(name, entity_id, period) {
+                    Err(EvalError::MissingInput { .. }) => Ok(Determined(default.clone())),
+                    read => Ok(read?),
                 }
             }
             ScalarExpr::Derived(name) => {
@@ -2366,12 +2782,7 @@ impl<'a> Engine<'a> {
                 let target_entity_id = relation_context
                     .and_then(|context| context.entity_id_for(&derived.entity))
                     .unwrap_or(entity_id);
-                self.record_evaluated_dependency(CacheKey {
-                    derived: name.clone(),
-                    entity_id: target_entity_id.to_string(),
-                    period: period.clone(),
-                });
-                self.scalar_rule(name, target_entity_id, period)
+                self.scalar_reference(name, target_entity_id, period)
             }
             ScalarExpr::RoleInput { .. } | ScalarExpr::RoleDerived { .. } => {
                 self.role_scalar(expr, period, relation_context)
@@ -2379,47 +2790,55 @@ impl<'a> Engine<'a> {
             ScalarExpr::ParameterLookup { parameter, index } => {
                 let lookup_key = self
                     .eval_scalar_expr_inner(index, entity_id, period, relation_context)?
-                    .as_index()
-                    .ok_or_else(|| {
-                        EvalError::TypeMismatch(format!(
-                            "parameter key for `{parameter}` must be an integer"
-                        ))
+                    .try_map(|key| {
+                        key.as_index().ok_or_else(|| {
+                            EvalError::TypeMismatch(format!(
+                                "parameter key for `{parameter}` must be an integer"
+                            ))
+                        })
                     })?;
-                Ok(self.lookup_parameter(parameter, lookup_key, period)?)
+                Ok(lookup_key.try_map(|key| self.lookup_parameter(parameter, key, period))?)
             }
             ScalarExpr::IntervalTable { table, op, input } => {
                 let value = self.eval_number(input, entity_id, period, relation_context)?;
-                Ok(self.read_interval_table(table, op, value, period)?)
+                Ok(value.try_map(|value| self.read_interval_table(table, op, value, period))?)
             }
             ScalarExpr::Add(items) => {
-                let mut total = Number::ZERO;
+                let mut total = Determined(Number::ZERO);
                 for item in items {
-                    total = total.checked_add(&self.eval_number(
-                        item,
-                        entity_id,
-                        period,
-                        relation_context,
-                    )?)?;
+                    let operand = self.eval_number(item, entity_id, period, relation_context)?;
+                    total = total
+                        .zip(operand)
+                        .try_map(|(total, operand)| total.checked_add(&operand))?;
                 }
-                Ok(total.into())
+                Ok(total.map(ScalarValue::from))
             }
-            ScalarExpr::Sub(left, right) => Ok(self
-                .eval_number(left, entity_id, period, relation_context)?
-                .checked_sub(&self.eval_number(right, entity_id, period, relation_context)?)?
-                .into()),
-            ScalarExpr::Mul(left, right) => Ok(self
-                .eval_number(left, entity_id, period, relation_context)?
-                .checked_mul(&self.eval_number(right, entity_id, period, relation_context)?)?
-                .into()),
+            ScalarExpr::Sub(left, right) => {
+                let left = self.eval_number(left, entity_id, period, relation_context)?;
+                let right = self.eval_number(right, entity_id, period, relation_context)?;
+                Ok(left
+                    .zip(right)
+                    .try_map(|(left, right)| left.checked_sub(&right))?
+                    .map(ScalarValue::from))
+            }
+            ScalarExpr::Mul(left, right) => {
+                let left = self.eval_number(left, entity_id, period, relation_context)?;
+                let right = self.eval_number(right, entity_id, period, relation_context)?;
+                Ok(left
+                    .zip(right)
+                    .try_map(|(left, right)| left.checked_mul(&right))?
+                    .map(ScalarValue::from))
+            }
             ScalarExpr::Div(left, right) => {
                 let divisor = self.eval_number(right, entity_id, period, relation_context)?;
-                if divisor.is_zero() {
+                if matches!(&divisor, Determined(divisor) if divisor.is_zero()) {
                     return Err(EvalError::DivisionByZero.into());
                 }
-                Ok(self
-                    .eval_number(left, entity_id, period, relation_context)?
-                    .checked_div(&divisor)?
-                    .into())
+                let dividend = self.eval_number(left, entity_id, period, relation_context)?;
+                Ok(dividend
+                    .zip(divisor)
+                    .try_map(|(dividend, divisor)| dividend.checked_div(&divisor))?
+                    .map(ScalarValue::from))
             }
             ScalarExpr::Max(items) => {
                 let mut iter = items.iter();
@@ -2432,11 +2851,15 @@ impl<'a> Engine<'a> {
                 let mut best = self.eval_number(first, entity_id, period, relation_context)?;
                 for item in iter {
                     let candidate = self.eval_number(item, entity_id, period, relation_context)?;
-                    if candidate.rank(&best).is_gt() {
-                        best = candidate;
-                    }
+                    best = best.zip(candidate).map(|(best, candidate)| {
+                        if candidate.rank(&best).is_gt() {
+                            candidate
+                        } else {
+                            best
+                        }
+                    });
                 }
-                Ok(best.into())
+                Ok(best.map(ScalarValue::from))
             }
             ScalarExpr::Min(items) => {
                 let mut iter = items.iter();
@@ -2449,101 +2872,123 @@ impl<'a> Engine<'a> {
                 let mut best = self.eval_number(first, entity_id, period, relation_context)?;
                 for item in iter {
                     let candidate = self.eval_number(item, entity_id, period, relation_context)?;
-                    if candidate.rank(&best).is_lt() {
-                        best = candidate;
-                    }
+                    best = best.zip(candidate).map(|(best, candidate)| {
+                        if candidate.rank(&best).is_lt() {
+                            candidate
+                        } else {
+                            best
+                        }
+                    });
                 }
-                Ok(best.into())
+                Ok(best.map(ScalarValue::from))
             }
             ScalarExpr::Ceil(value) => Ok(self
                 .eval_number(value, entity_id, period, relation_context)?
-                .ceil()
-                .into()),
+                .map(|value| value.ceil().into())),
             ScalarExpr::Floor(value) => Ok(self
                 .eval_number(value, entity_id, period, relation_context)?
-                .floor()
-                .into()),
+                .map(|value| value.floor().into())),
             ScalarExpr::CalendarYearsToMonths { years } => {
                 let years =
                     self.eval_scalar_expr_inner(years, entity_id, period, relation_context)?;
-                Ok(ScalarValue::Integer(calendar_years_to_months(&years)?))
+                Ok(years
+                    .try_map(|years| calendar_years_to_months(&years).map(ScalarValue::Integer))?)
             }
-            ScalarExpr::PeriodStart => Ok(ScalarValue::Date(period.start)),
-            ScalarExpr::PeriodEnd => Ok(ScalarValue::Date(period.end)),
+            ScalarExpr::PeriodStart => Ok(Determined(ScalarValue::Date(period.start))),
+            ScalarExpr::PeriodEnd => Ok(Determined(ScalarValue::Date(period.end))),
             ScalarExpr::DateAddDays { date, days } => {
                 let base = self
                     .eval_scalar_expr_inner(date, entity_id, period, relation_context)?
-                    .as_date()
-                    .ok_or_else(|| {
-                        EvalError::TypeMismatch(
-                            "date_add_days expects a date on the left".to_string(),
-                        )
+                    .try_map(|base| {
+                        base.as_date().ok_or_else(|| {
+                            EvalError::TypeMismatch(
+                                "date_add_days expects a date on the left".to_string(),
+                            )
+                        })
                     })?;
                 let offset = self
                     .eval_scalar_expr_inner(days, entity_id, period, relation_context)?
-                    .as_index()
-                    .ok_or_else(|| {
-                        EvalError::TypeMismatch(
-                            "date_add_days expects an integer day count on the right".to_string(),
-                        )
+                    .try_map(|offset| {
+                        offset.as_index().ok_or_else(|| {
+                            EvalError::TypeMismatch(
+                                "date_add_days expects an integer day count on the right"
+                                    .to_string(),
+                            )
+                        })
                     })?;
-                Ok(ScalarValue::Date(shift_calendar_days(base, offset)?))
+                Ok(base.zip(offset).try_map(|(base, offset)| {
+                    shift_calendar_days(base, offset).map(ScalarValue::Date)
+                })?)
             }
             ScalarExpr::DateAddMonths { date, months } => {
                 let base = self
                     .eval_scalar_expr_inner(date, entity_id, period, relation_context)?
-                    .as_date()
-                    .ok_or_else(|| {
-                        EvalError::TypeMismatch(
-                            "date_add_months expects a date on the left".to_string(),
-                        )
+                    .try_map(|base| {
+                        base.as_date().ok_or_else(|| {
+                            EvalError::TypeMismatch(
+                                "date_add_months expects a date on the left".to_string(),
+                            )
+                        })
                     })?;
                 let offset = self
                     .eval_scalar_expr_inner(months, entity_id, period, relation_context)?
-                    .as_index()
-                    .ok_or_else(|| {
-                        EvalError::TypeMismatch(
-                            "date_add_months expects an integer month count on the right"
-                                .to_string(),
-                        )
+                    .try_map(|offset| {
+                        offset.as_index().ok_or_else(|| {
+                            EvalError::TypeMismatch(
+                                "date_add_months expects an integer month count on the right"
+                                    .to_string(),
+                            )
+                        })
                     })?;
-                Ok(ScalarValue::Date(shift_calendar_months(base, offset)?))
+                Ok(base.zip(offset).try_map(|(base, offset)| {
+                    shift_calendar_months(base, offset).map(ScalarValue::Date)
+                })?)
             }
             ScalarExpr::DateAddYears { date, years } => {
                 let base = self
                     .eval_scalar_expr_inner(date, entity_id, period, relation_context)?
-                    .as_date()
-                    .ok_or_else(|| {
-                        EvalError::TypeMismatch(
-                            "date_add_years expects a date on the left".to_string(),
-                        )
+                    .try_map(|base| {
+                        base.as_date().ok_or_else(|| {
+                            EvalError::TypeMismatch(
+                                "date_add_years expects a date on the left".to_string(),
+                            )
+                        })
                     })?;
                 let offset = self
                     .eval_scalar_expr_inner(years, entity_id, period, relation_context)?
-                    .as_index()
-                    .ok_or_else(|| {
-                        EvalError::TypeMismatch(
-                            "date_add_years expects an integer year count on the right".to_string(),
-                        )
+                    .try_map(|offset| {
+                        offset.as_index().ok_or_else(|| {
+                            EvalError::TypeMismatch(
+                                "date_add_years expects an integer year count on the right"
+                                    .to_string(),
+                            )
+                        })
                     })?;
-                Ok(ScalarValue::Date(shift_calendar_years(base, offset)?))
+                Ok(base.zip(offset).try_map(|(base, offset)| {
+                    shift_calendar_years(base, offset).map(ScalarValue::Date)
+                })?)
             }
             ScalarExpr::DaysBetween { from, to } => {
                 let a = self
                     .eval_scalar_expr_inner(from, entity_id, period, relation_context)?
-                    .as_date()
-                    .ok_or_else(|| {
-                        EvalError::TypeMismatch(
-                            "days_between expects a date for `from`".to_string(),
-                        )
+                    .try_map(|from| {
+                        from.as_date().ok_or_else(|| {
+                            EvalError::TypeMismatch(
+                                "days_between expects a date for `from`".to_string(),
+                            )
+                        })
                     })?;
                 let b = self
                     .eval_scalar_expr_inner(to, entity_id, period, relation_context)?
-                    .as_date()
-                    .ok_or_else(|| {
-                        EvalError::TypeMismatch("days_between expects a date for `to`".to_string())
+                    .try_map(|to| {
+                        to.as_date().ok_or_else(|| {
+                            EvalError::TypeMismatch(
+                                "days_between expects a date for `to`".to_string(),
+                            )
+                        })
                     })?;
-                Ok(ScalarValue::Integer(b.signed_duration_since(a).num_days()))
+                Ok(a.zip(b)
+                    .map(|(a, b)| ScalarValue::Integer(b.signed_duration_since(a).num_days())))
             }
             ScalarExpr::OnlyRelated {
                 relation,
@@ -2551,6 +2996,11 @@ impl<'a> Engine<'a> {
                 related_slot,
                 value,
             } => {
+                if self.three_valued() {
+                    return Err(unsupported_under_indeterminate(
+                        "`only_related` over a relation",
+                    ));
+                }
                 let ids = self.related_entity_ids(
                     relation,
                     *current_slot,
@@ -2581,19 +3031,13 @@ impl<'a> Engine<'a> {
                     }
                 };
                 let RelatedValueRef::Input(name) = value else {
-                    return Err(EvalError::TypeMismatch(
-                        "only_related requires a Boolean input".into(),
-                    )
-                    .into());
+                    return Err(only_related_value_error().into());
                 };
                 let result = self.lookup_input(name, related, period)?;
                 if !matches!(result, ScalarValue::Bool(_)) {
-                    return Err(EvalError::TypeMismatch(
-                        "only_related requires a Boolean input".into(),
-                    )
-                    .into());
+                    return Err(only_related_value_error().into());
                 }
-                Ok(result)
+                Ok(Determined(result))
             }
             ScalarExpr::CountRelated {
                 relation,
@@ -2601,6 +3045,9 @@ impl<'a> Engine<'a> {
                 related_slot,
                 where_clause,
             } => {
+                if self.three_valued() {
+                    return Err(unsupported_under_indeterminate("`count` over a relation"));
+                }
                 let fold = self.fold_related(
                     expr,
                     (relation, *current_slot, *related_slot),
@@ -2614,7 +3061,7 @@ impl<'a> Engine<'a> {
                     unreachable!("a fold keeps its kind");
                 };
                 // A count of collected ids fits in i64 on every supported target.
-                Ok(ScalarValue::Integer(count as i64))
+                Ok(Determined(ScalarValue::Integer(count as i64)))
             }
             ScalarExpr::SumRelated {
                 relation,
@@ -2623,6 +3070,9 @@ impl<'a> Engine<'a> {
                 value,
                 where_clause,
             } => {
+                if self.three_valued() {
+                    return Err(unsupported_under_indeterminate("`sum` over a relation"));
+                }
                 let fold = self.fold_related(
                     expr,
                     (relation, *current_slot, *related_slot),
@@ -2635,7 +3085,7 @@ impl<'a> Engine<'a> {
                 let Fold::Total(total) = fold else {
                     unreachable!("a sum finishes as its total");
                 };
-                Ok(total.into())
+                Ok(Determined(total.into()))
             }
             ScalarExpr::ExtremeRelated {
                 extreme,
@@ -2645,6 +3095,11 @@ impl<'a> Engine<'a> {
                 value,
                 where_clause,
             } => {
+                if self.three_valued() {
+                    return Err(unsupported_under_indeterminate(
+                        "`min`/`max` over a relation",
+                    ));
+                }
                 let fold = self.fold_related(
                     expr,
                     (relation, *current_slot, *related_slot),
@@ -2662,7 +3117,7 @@ impl<'a> Engine<'a> {
                 };
                 // The least of nothing has no value; the encoder guards the
                 // call with a count rather than the engine inventing one.
-                best.ok_or_else(|| {
+                best.map(Determined).ok_or_else(|| {
                     EvalError::EmptyRelatedAggregate {
                         function: extreme.call_name(where_clause.is_some()),
                         relation: relation.clone(),
@@ -2680,6 +3135,9 @@ impl<'a> Engine<'a> {
                 value,
                 where_clause,
             } => {
+                if self.three_valued() {
+                    return Err(unsupported_under_indeterminate("`only` over a relation"));
+                }
                 let fold = self.fold_related(
                     expr,
                     (relation, *current_slot, *related_slot),
@@ -2716,8 +3174,9 @@ impl<'a> Engine<'a> {
                 then_expr,
                 else_expr,
             } => {
-                if self
-                    .eval_judgment_expr_inner(condition, entity_id, period, relation_context)?
+                let condition =
+                    self.eval_judgment_expr_inner(condition, entity_id, period, relation_context)?;
+                if require_determined(condition, "an `if` whose condition is undetermined")?
                     .is_holds()
                 {
                     self.record_skipped_scalar_dependencies(
@@ -2740,9 +3199,19 @@ impl<'a> Engine<'a> {
                 }
             }
             ScalarExpr::NoMatch { subject, patterns } => {
+                // The patterns only label the error; they are never evaluated,
+                // and an indeterminate subject never reaches the error.
                 let value =
                     self.eval_scalar_expr_inner(subject, entity_id, period, relation_context)?;
-                Err(no_matching_arm(subject, &value, patterns).into())
+                match value {
+                    Determined(value) => {
+                        Err(
+                            no_matching_arm_written(subject, &value, patterns, self.three_valued())
+                                .into(),
+                        )
+                    }
+                    Indeterminate(needs) => Ok(Indeterminate(needs)),
+                }
             }
             // Cross-period reductions are only defined when a batch is supplied
             // per period (the dense lifetime surface). The sparse single-period
@@ -2758,7 +3227,7 @@ impl<'a> Engine<'a> {
         expr: &'a JudgmentExpr,
         entity_id: &str,
         period: &Period,
-    ) -> Eval<JudgmentOutcome> {
+    ) -> Eval<Determination<JudgmentOutcome>> {
         self.eval_judgment_expr_inner(expr, entity_id, period, None)
     }
 
@@ -2768,7 +3237,7 @@ impl<'a> Engine<'a> {
         entity_id: &str,
         period: &Period,
         relation_context: Option<RelationEvalContext<'_>>,
-    ) -> Eval<JudgmentOutcome> {
+    ) -> Eval<Determination<JudgmentOutcome>> {
         self.nested(|engine| engine.judgment_node(expr, entity_id, period, relation_context))
     }
 
@@ -2778,32 +3247,29 @@ impl<'a> Engine<'a> {
         entity_id: &str,
         period: &Period,
         relation_context: Option<RelationEvalContext<'_>>,
-    ) -> Eval<JudgmentOutcome> {
+    ) -> Eval<Determination<JudgmentOutcome>> {
         match expr {
             JudgmentExpr::Comparison { left, op, right } => {
                 let left_value =
                     self.eval_scalar_expr_inner(left, entity_id, period, relation_context)?;
                 let right_value =
                     self.eval_scalar_expr_inner(right, entity_id, period, relation_context)?;
-                Ok(
-                    if self.compare_scalar_values(&left_value, *op, &right_value)? {
-                        JudgmentOutcome::Holds
-                    } else {
-                        JudgmentOutcome::NotHolds
-                    },
-                )
+                Ok(left_value.zip(right_value).try_map(|(left, right)| {
+                    self.compare_scalar_values(&left, *op, &right).map(|holds| {
+                        if holds {
+                            JudgmentOutcome::Holds
+                        } else {
+                            JudgmentOutcome::NotHolds
+                        }
+                    })
+                })?)
             }
             JudgmentExpr::Derived(name) => {
                 let derived = self.get_derived(name)?;
                 let target_entity_id = relation_context
                     .and_then(|context| context.entity_id_for(&derived.entity))
                     .unwrap_or(entity_id);
-                self.record_evaluated_dependency(CacheKey {
-                    derived: name.clone(),
-                    entity_id: target_entity_id.to_string(),
-                    period: period.clone(),
-                });
-                self.judgment_rule(name, target_entity_id, period)
+                self.judgment_reference(name, target_entity_id, period)
             }
             JudgmentExpr::RoleDerived { .. }
             | JudgmentExpr::RelationAtom { .. }
@@ -2816,9 +3282,12 @@ impl<'a> Engine<'a> {
                 current_slot,
                 related_slot,
             } => {
+                if self.three_valued() {
+                    return Err(unsupported_under_indeterminate("`relation_member`"));
+                }
                 let context = relation_context
                     .ok_or_else(|| relation_member_outside_derived_relation(relation))?;
-                Ok(
+                Ok(Determined(
                     if self.relation_contains(
                         relation,
                         *current_slot,
@@ -2831,78 +3300,101 @@ impl<'a> Engine<'a> {
                     } else {
                         JudgmentOutcome::NotHolds
                     },
-                )
+                ))
             }
-            JudgmentExpr::And(items) => {
-                let mut saw_undetermined = false;
-                for (index, item) in items.iter().enumerate() {
-                    match self.eval_judgment_expr_inner(
-                        item,
-                        entity_id,
-                        period,
-                        relation_context,
-                    )? {
-                        JudgmentOutcome::Holds => {}
-                        JudgmentOutcome::NotHolds => {
-                            for skipped in &items[index + 1..] {
-                                self.record_skipped_judgment_dependencies(
-                                    skipped,
-                                    entity_id,
-                                    period,
-                                    relation_context,
-                                    TraceSkipReason::ShortCircuit,
-                                );
-                            }
-                            return Ok(JudgmentOutcome::NotHolds);
-                        }
-                        JudgmentOutcome::Undetermined => saw_undetermined = true,
-                    }
-                }
-                Ok(if saw_undetermined {
-                    JudgmentOutcome::Undetermined
-                } else {
-                    JudgmentOutcome::Holds
-                })
-            }
-            JudgmentExpr::Or(items) => {
-                let mut saw_undetermined = false;
-                for (index, item) in items.iter().enumerate() {
-                    match self.eval_judgment_expr_inner(
-                        item,
-                        entity_id,
-                        period,
-                        relation_context,
-                    )? {
-                        JudgmentOutcome::Holds => {
-                            for skipped in &items[index + 1..] {
-                                self.record_skipped_judgment_dependencies(
-                                    skipped,
-                                    entity_id,
-                                    period,
-                                    relation_context,
-                                    TraceSkipReason::ShortCircuit,
-                                );
-                            }
-                            return Ok(JudgmentOutcome::Holds);
-                        }
-                        JudgmentOutcome::NotHolds => {}
-                        JudgmentOutcome::Undetermined => saw_undetermined = true,
-                    }
-                }
-                Ok(if saw_undetermined {
-                    JudgmentOutcome::Undetermined
-                } else {
-                    JudgmentOutcome::NotHolds
-                })
-            }
-            JudgmentExpr::Not(item) => Ok(
-                match self.eval_judgment_expr_inner(item, entity_id, period, relation_context)? {
+            JudgmentExpr::And(items) => self.connective(
+                items,
+                JudgmentOutcome::NotHolds,
+                entity_id,
+                period,
+                relation_context,
+            ),
+            JudgmentExpr::Or(items) => self.connective(
+                items,
+                JudgmentOutcome::Holds,
+                entity_id,
+                period,
+                relation_context,
+            ),
+            JudgmentExpr::Not(item) => Ok(self
+                .eval_judgment_expr_inner(item, entity_id, period, relation_context)?
+                .map(|outcome| match outcome {
                     JudgmentOutcome::Holds => JudgmentOutcome::NotHolds,
                     JudgmentOutcome::NotHolds => JudgmentOutcome::Holds,
                     JudgmentOutcome::Undetermined => JudgmentOutcome::Undetermined,
-                },
-            ),
+                })),
         }
+    }
+
+    /// `and` (`decisive` is `NotHolds`) or `or` (`decisive` is `Holds`). The
+    /// items run left to right and stop at the first decisive one, whose
+    /// skipped siblings the trace records.
+    ///
+    /// Under `MissingFacts::Indeterminate` they also run past an unknown item
+    /// and past one that fails (`docs/three-valued-values.md` 5.4): an item's
+    /// evaluation error is caught here, the only place this series catches
+    /// one, so a decisive item decides whatever its siblings did, in either
+    /// order. With no decisive item the result is unknown with every unknown
+    /// item's needs; else the least caught failure (see [`failure_order`]),
+    /// raised again from here; else the other outcome. A deferral and a
+    /// refusal pass through uncaught. Nothing about catching reaches a
+    /// referenced rule's body, so a rule's result does not depend on where
+    /// it is referenced from. Without the mode no error is caught, so this
+    /// short-circuits and fails exactly as it always has.
+    fn connective(
+        &mut self,
+        items: &'a [JudgmentExpr],
+        decisive: JudgmentOutcome,
+        entity_id: &str,
+        period: &Period,
+        relation_context: Option<RelationEvalContext<'_>>,
+    ) -> Eval<Determination<JudgmentOutcome>> {
+        let mut needs: Option<Needs> = None;
+        let mut failure: Option<EvalError> = None;
+        let mut saw_undetermined = false;
+        for (index, item) in items.iter().enumerate() {
+            match self.eval_judgment_expr_inner(item, entity_id, period, relation_context) {
+                Ok(Determined(outcome)) if outcome == decisive => {
+                    for skipped in &items[index + 1..] {
+                        self.record_skipped_judgment_dependencies(
+                            skipped,
+                            entity_id,
+                            period,
+                            relation_context,
+                            TraceSkipReason::ShortCircuit,
+                        );
+                    }
+                    return Ok(Determined(decisive));
+                }
+                Ok(Determined(JudgmentOutcome::Undetermined)) => saw_undetermined = true,
+                Ok(Determined(_)) => {}
+                Ok(Indeterminate(item_needs)) => match &mut needs {
+                    Some(needs) => needs.extend(item_needs),
+                    None => needs = Some(item_needs),
+                },
+                Err(Interrupt::Error(error)) if self.three_valued() => {
+                    // A suspended relation resolution travels as an error
+                    // too, but no failure: it must not be caught. The mode
+                    // refuses every relation read, so none reaches here.
+                    debug_assert!(self.suspended_on.is_none());
+                    keep_least_failure(&mut failure, error);
+                }
+                Err(interrupt) => return Err(interrupt),
+            }
+        }
+        if let Some(needs) = needs {
+            return Ok(Indeterminate(needs));
+        }
+        if let Some(error) = failure {
+            return Err(error.into());
+        }
+        Ok(Determined(if saw_undetermined {
+            JudgmentOutcome::Undetermined
+        } else if decisive == JudgmentOutcome::NotHolds {
+            JudgmentOutcome::Holds
+        } else {
+            JudgmentOutcome::NotHolds
+        }))
     }
 
     /// Walk the related entities of `entity_id` in order, and fold into
@@ -2985,6 +3477,7 @@ impl<'a> Engine<'a> {
                     );
                     return Err(interrupt);
                 }
+                Err(refusal @ Interrupt::Refused(_)) => return Err(refusal),
                 Err(error) => return Err(fold.overflow().map_or(error, Interrupt::from)),
             }
             next += 1;
@@ -3019,17 +3512,19 @@ impl<'a> Engine<'a> {
         period: &Period,
     ) -> Eval<MemberPart> {
         if let Some(predicate) = where_clause {
-            if !self
-                .eval_judgment_expr(predicate, related_id, period)?
-                .is_holds()
-            {
+            let selected = self.eval_judgment_expr(predicate, related_id, period)?;
+            if !require_determined(selected, "an undetermined `where` clause")?.is_holds() {
                 return Ok(MemberPart::Excluded);
             }
         }
         match value {
-            Some(value) => Ok(MemberPart::Valued(
-                self.eval_related_value(value, related_id, period)?,
-            )),
+            Some(value) => {
+                let value = self.eval_related_value(value, related_id, period)?;
+                Ok(MemberPart::Valued(require_determined(
+                    value,
+                    "an indeterminate value in an aggregation",
+                )?))
+            }
             None => Ok(MemberPart::Selected),
         }
     }
@@ -3039,17 +3534,10 @@ impl<'a> Engine<'a> {
         value: &'a RelatedValueRef,
         entity_id: &str,
         period: &Period,
-    ) -> Eval<ScalarValue> {
+    ) -> Eval<Determination<ScalarValue>> {
         match value {
-            RelatedValueRef::Input(name) => Ok(self.lookup_input(name, entity_id, period)?),
-            RelatedValueRef::Derived(name) => {
-                self.record_evaluated_dependency(CacheKey {
-                    derived: name.clone(),
-                    entity_id: entity_id.to_string(),
-                    period: period.clone(),
-                });
-                self.scalar_rule(name, entity_id, period)
-            }
+            RelatedValueRef::Input(name) => Ok(self.read_input(name, entity_id, period)?),
+            RelatedValueRef::Derived(name) => self.scalar_reference(name, entity_id, period),
         }
     }
 
@@ -3059,11 +3547,83 @@ impl<'a> Engine<'a> {
         entity_id: &str,
         period: &Period,
         relation_context: Option<RelationEvalContext<'_>>,
-    ) -> Eval<Number> {
+    ) -> Eval<Determination<Number>> {
         Ok(self
             .eval_scalar_expr_inner(expr, entity_id, period, relation_context)?
-            .as_number()
-            .ok_or_else(|| EvalError::TypeMismatch("expected numeric scalar".to_string()))?)
+            .try_map(|value| {
+                value
+                    .as_number()
+                    .ok_or_else(|| EvalError::TypeMismatch("expected numeric scalar".to_string()))
+            })?)
+    }
+
+    /// Read an input's cell for a stated year. A cell no record covers is
+    /// what [`Engine::read_input`] makes it; the owner and type of a covering
+    /// record are checked against the declaration in either mode. Kept
+    /// outside `scalar_node`, whose frame every nesting level pays for.
+    fn read_selected_year_input(
+        &mut self,
+        input: &str,
+        year: i32,
+        entity_id: &str,
+    ) -> Result<Determination<ScalarValue>, EvalError> {
+        let (declaration, selected) = selected_year_read(self.program, input, year)?;
+        let value = match self.read_input(&declaration.slot, entity_id, &selected)? {
+            Determined(value) => value,
+            unknown => return Ok(unknown),
+        };
+        let records = self
+            .input_index
+            .get(&(declaration.slot.clone(), entity_id.to_string()));
+        let mut covering = records
+            .into_iter()
+            .flat_map(|items| items.iter())
+            .filter(|record| record.interval.contains_period(&selected));
+        let first = covering.next();
+        let invalid_owner = first.is_none_or(|record| record.entity != declaration.entity)
+            || first.is_some_and(|first| {
+                covering
+                    .take_while(|record| record.interval.start == first.interval.start)
+                    .any(|record| record.entity != declaration.entity)
+            });
+        if invalid_owner {
+            return Err(EvalError::TypeMismatch(format!(
+                "{} requires owner {}",
+                input, declaration.entity
+            )));
+        }
+        declaration
+            .check_value(&value)
+            .map_err(EvalError::TypeMismatch)?;
+        self.record_effect(TraceEffect::SelectedYearRead(SelectedYearTraceRead {
+            input: input.to_string(),
+            entity_id: entity_id.to_string(),
+            selected_period: selected,
+            value: value.clone(),
+        }));
+        Ok(Determined(value))
+    }
+
+    /// Read an input cell. Under `MissingFacts::Indeterminate` a cell no
+    /// record covers is indeterminate, with that cell as its need; without
+    /// the mode it is `MissingInput`, as [`Engine::lookup_input`] reports it.
+    fn read_input(
+        &self,
+        name: &str,
+        entity_id: &str,
+        period: &Period,
+    ) -> Result<Determination<ScalarValue>, EvalError> {
+        match self.lookup_input(name, entity_id, period) {
+            Ok(value) => Ok(Determined(value)),
+            Err(EvalError::MissingInput { .. }) if self.three_valued() => {
+                Ok(Indeterminate(Needs::one(Need::Input {
+                    name: name.to_string(),
+                    entity_id: entity_id.to_string(),
+                    period: period.clone(),
+                })))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn lookup_input(
@@ -3217,6 +3777,14 @@ impl<'a> Engine<'a> {
         entity_id: &str,
         period: &Period,
     ) -> Eval<Vec<String>> {
+        // Relations are closed-world here: an absent tuple is no member. The
+        // mode must never read one that way, so until the series gives
+        // relations open-world semantics every read is refused.
+        if self.three_valued() {
+            return Err(unsupported_under_indeterminate(
+                "reading a relation's members",
+            ));
+        }
         self.nested(|engine| {
             #[cfg(test)]
             if engine.recursive_relation_oracle {
@@ -3262,10 +3830,12 @@ impl<'a> Engine<'a> {
             .get(relation)
             .ok_or_else(|| EvalError::UnknownRelation(relation.to_string()))?;
         if current_slot >= schema.arity || related_slot >= schema.arity {
-            return Err(EvalError::TypeMismatch(format!(
-                "relation `{relation}` has arity {}, but slots {current_slot} and {related_slot} were requested",
-                schema.arity
-            ))
+            return Err(relation_slots_out_of_range(
+                relation,
+                schema.arity,
+                current_slot,
+                related_slot,
+            )
             .into());
         }
         let key = self.step(
@@ -3357,7 +3927,9 @@ impl<'a> Engine<'a> {
                     Some(context),
                 ) {
                     Ok(outcome) => {
-                        if outcome.is_holds() {
+                        if require_determined(outcome, "an undetermined relation predicate")?
+                            .is_holds()
+                        {
                             selected.push(related_id.clone());
                         }
                     }
@@ -3466,38 +4038,10 @@ impl<'a> Engine<'a> {
         period: &Period,
     ) -> Eval<bool> {
         let program: &'a Program = self.program;
-        let schema = program
-            .relations
-            .get(relation)
-            .ok_or_else(|| EvalError::UnknownRelation(relation.to_string()))?;
-        if ids.len() != schema.arity {
-            return Err(EvalError::TypeMismatch(format!(
-                "relation atom `{relation}` has {} terms, but the relation has arity {}",
-                ids.len(),
-                schema.arity
-            ))
-            .into());
-        }
+        let schema = relation_atom_schema(program, relation, ids.len())?;
         if let Some(derivation) = &schema.derivation {
-            if schema.arity != 2 {
-                return Err(EvalError::TypeMismatch(format!(
-                    "relation atom `{relation}` uses a derived relation of arity {}; only arity 2 is supported",
-                    schema.arity
-                ))
-                .into());
-            }
-            let current_id = ids.get(derivation.current_slot).ok_or_else(|| {
-                EvalError::TypeMismatch(format!(
-                    "relation atom `{relation}` has no current slot {}",
-                    derivation.current_slot
-                ))
-            })?;
-            let related_id = ids.get(derivation.related_slot).ok_or_else(|| {
-                EvalError::TypeMismatch(format!(
-                    "relation atom `{relation}` has no related slot {}",
-                    derivation.related_slot
-                ))
-            })?;
+            let current_id = ids[derivation.current_slot];
+            let related_id = ids[derivation.related_slot];
             return Ok(self
                 .related_entity_ids(
                     relation,
@@ -3509,15 +4053,9 @@ impl<'a> Engine<'a> {
                 .binary_search_by(|candidate| candidate.as_str().cmp(related_id))
                 .is_ok());
         }
-        let Some(first_id) = ids.first() else {
-            return Err(EvalError::TypeMismatch(format!(
-                "relation atom `{relation}` needs at least one term"
-            ))
-            .into());
-        };
         let records = self
             .relation_index
-            .get(&(relation.to_string(), 0, (*first_id).to_string()))
+            .get(&(relation.to_string(), 0, ids[0].to_string()))
             .map_or(&[][..], Vec::as_slice);
         self.visits += records.len();
         Ok(records.iter().any(|record| {
@@ -3543,10 +4081,12 @@ impl<'a> Engine<'a> {
             .get(relation)
             .ok_or_else(|| EvalError::UnknownRelation(relation.to_string()))?;
         if current_slot >= schema.arity || related_slot >= schema.arity {
-            return Err(EvalError::TypeMismatch(format!(
-                "relation `{relation}` has arity {}, but slots {current_slot} and {related_slot} were requested",
-                schema.arity
-            )));
+            return Err(relation_slots_out_of_range(
+                relation,
+                schema.arity,
+                current_slot,
+                related_slot,
+            ));
         }
         Ok(schema)
     }
@@ -3873,8 +4413,10 @@ impl<'a> Engine<'a> {
                             self.pending_paths.insert(level.clone(), progress);
                             return Err(interrupt);
                         }
+                        // A refusal is no member result, so it is not
+                        // memoized as one.
                         let Interrupt::Error(error) = interrupt else {
-                            unreachable!("deferral saved above")
+                            return Err(interrupt);
                         };
                         self.derived_members.insert(
                             level.clone(),
@@ -3947,12 +4489,17 @@ impl<'a> Engine<'a> {
                 related_entity,
                 variables: None,
             };
-            match self.eval_judgment_expr_inner(
-                &derivation.predicate,
-                candidate,
-                &level.period,
-                Some(context),
-            ) {
+            let evaluated = self
+                .eval_judgment_expr_inner(
+                    &derivation.predicate,
+                    candidate,
+                    &level.period,
+                    Some(context),
+                )
+                .and_then(|outcome| {
+                    require_determined(outcome, "an undetermined relation predicate")
+                });
+            match evaluated {
                 Ok(outcome) => {
                     if outcome.is_holds() {
                         kept.push(candidate.clone());
@@ -3985,6 +4532,10 @@ impl<'a> Engine<'a> {
                     failure = Some(error);
                     break;
                 }
+                Err(refusal @ Interrupt::Refused(_)) => {
+                    self.member_captures.pop();
+                    return Err(refusal);
+                }
                 Err(Interrupt::Defer(_)) => unreachable!("deferrals are saved for retry above"),
             }
         }
@@ -4010,6 +4561,423 @@ impl<'a> Engine<'a> {
         right: &ScalarValue,
     ) -> Result<bool, EvalError> {
         compare_scalar_values(left, op, right)
+    }
+
+    /// Check what a reference to rule `name`, asking for `kind`, can reach
+    /// (see [`Engine::check_program`]).
+    fn check_rule(&mut self, name: &str, kind: Kind, period: &Period) -> Result<(), EvalError> {
+        self.check_program(period, |walk| walk.rule_reference(name, kind))
+    }
+
+    /// Check what `expr`, evaluated outside any rule, can reach (see
+    /// [`Engine::check_program`]).
+    fn check_expression(&mut self, expr: &ScalarExpr, period: &Period) -> Result<(), EvalError> {
+        self.check_program(period, |walk| walk.scalar(expr, None))
+    }
+
+    /// Under `MissingFacts::Indeterminate`, refuse before anything is
+    /// evaluated a program defect that no dataset can change
+    /// (`docs/three-valued-values.md`, section 4), with the error evaluation
+    /// would raise for it. Today such a defect fails only an evaluation that
+    /// reaches it; under the mode an `and`/`or` item catches failures, so
+    /// one behind a decisive item would otherwise disappear. A refusal here
+    /// is not an evaluation failure, and nothing catches it.
+    ///
+    /// The checks cover everything `root` can reach by reference, using the
+    /// formula each rule has for `period`. What they pass is remembered per
+    /// period, so each rule is walked once; a run that finds a defect
+    /// remembers nothing, and the next call finds the same one.
+    fn check_program(
+        &mut self,
+        period: &Period,
+        root: impl FnOnce(&mut ProgramWalk<'_>),
+    ) -> Result<(), EvalError> {
+        if !self.three_valued() || !self.program_checks {
+            return Ok(());
+        }
+        let mut walk = ProgramWalk {
+            program: self.program,
+            period,
+            checked: self.checked.get(period),
+            seen: HashSet::new(),
+            pending: Vec::new(),
+            defect: None,
+        };
+        root(&mut walk);
+        while let Some(item) = walk.pending.pop() {
+            walk.walk(&item);
+        }
+        if let Some(defect) = walk.defect {
+            return Err(defect);
+        }
+        let seen = walk.seen;
+        self.checked.entry(period.clone()).or_default().extend(seen);
+        Ok(())
+    }
+}
+
+/// One run of the program checks (see [`Engine::check_program`]). It walks
+/// what evaluation can execute, and only that: a `no_match`'s patterns only
+/// label its error and are never evaluated, so they are not walked. Rules
+/// and derived relations are walked from a worklist rather than by recursion
+/// across references, so a long chain of rules does not deepen the stack;
+/// within one formula the walk recurses, as evaluation does.
+struct ProgramWalk<'p> {
+    program: &'p Program,
+    period: &'p Period,
+    /// What earlier runs passed for this period.
+    checked: Option<&'p HashSet<Checked>>,
+    /// What this run has queued.
+    seen: HashSet<Checked>,
+    pending: Vec<Checked>,
+    /// The least defect found (see [`failure_order`]), so that the one
+    /// reported does not depend on the order of the walk.
+    defect: Option<EvalError>,
+}
+
+impl ProgramWalk<'_> {
+    fn defect(&mut self, error: EvalError) {
+        keep_least_failure(&mut self.defect, error);
+    }
+
+    fn queue(&mut self, item: Checked) {
+        if self.checked.is_some_and(|checked| checked.contains(&item)) {
+            return;
+        }
+        if self.seen.insert(item.clone()) {
+            self.pending.push(item);
+        }
+    }
+
+    /// A reference to rule `name` asking for `kind`, which fails as evaluating
+    /// it would: for an unknown rule, an undeclared unit, then, when the rule
+    /// has a formula for the period, the wrong kind. A rule with no formula
+    /// for the period is no defect: it fails if evaluation reaches it, as it
+    /// always has.
+    fn rule_reference(&mut self, name: &str, kind: Kind) {
+        let Some(derived) = self.program.derived.get(name) else {
+            return self.defect(EvalError::UnknownDerived(name.to_string()));
+        };
+        if let Some(unit) = &derived.unit {
+            if !self.program.units.contains_key(unit) {
+                return self.defect(EvalError::UnknownUnit(unit.clone()));
+            }
+        }
+        let Some(semantics) = derived.semantics_at(self.period) else {
+            return;
+        };
+        match (kind, semantics) {
+            (Kind::Scalar, DerivedSemantics::Judgment(_)) => {
+                self.defect(EvalError::ExpectedScalar(name.to_string()))
+            }
+            (Kind::Judgment, DerivedSemantics::Scalar(_)) => {
+                self.defect(EvalError::ExpectedJudgment(name.to_string()))
+            }
+            _ => self.queue(Checked::Rule(name.to_string())),
+        }
+    }
+
+    /// A read of `relation` from `current_slot` to `related_slot`, which
+    /// reaches a derived relation's source and predicate.
+    fn relation_read(&mut self, relation: &str, current_slot: usize, related_slot: usize) {
+        let Some(schema) = self.program.relations.get(relation) else {
+            return self.defect(EvalError::UnknownRelation(relation.to_string()));
+        };
+        if current_slot >= schema.arity || related_slot >= schema.arity {
+            return self.defect(relation_slots_out_of_range(
+                relation,
+                schema.arity,
+                current_slot,
+                related_slot,
+            ));
+        }
+        self.relation_schema(relation, schema);
+    }
+
+    /// A relation an expression reads: a derived one is walked too.
+    fn relation_schema(&mut self, relation: &str, schema: &crate::model::RelationSchema) {
+        if schema.derivation.is_some() {
+            self.queue(Checked::Relation(relation.to_string()));
+        }
+    }
+
+    fn walk(&mut self, item: &Checked) {
+        let program = self.program;
+        match item {
+            Checked::Rule(name) => {
+                match program
+                    .derived
+                    .get(name)
+                    .and_then(|derived| derived.semantics_at(self.period))
+                {
+                    Some(DerivedSemantics::Scalar(expr)) => self.scalar(expr, None),
+                    Some(DerivedSemantics::Judgment(expr)) => self.judgment(expr, None),
+                    // Queued only for a rule with a formula for the period.
+                    None => {}
+                }
+            }
+            Checked::Relation(name) => {
+                if let Some(derivation) = program
+                    .relations
+                    .get(name)
+                    .and_then(|schema| schema.derivation.as_ref())
+                {
+                    if let Some(source) = &derivation.source_relation {
+                        self.relation_read(
+                            source,
+                            derivation.current_slot,
+                            derivation.related_slot,
+                        );
+                    }
+                    for step in derivation.source_path.iter().flatten() {
+                        self.relation_read(&step.relation, step.from_slot, step.to_slot);
+                    }
+                    self.judgment(&derivation.predicate, Some(0));
+                }
+            }
+        }
+    }
+
+    /// A term of a relation predicate, read as `name`, which must be bound in
+    /// `scope`.
+    fn term(&mut self, term: Term, name: &str, scope: Option<usize>) {
+        let bound = match (scope, term) {
+            (None, _) => false,
+            (Some(variables), Term::Var(index)) => index < variables,
+            (Some(_), _) => true,
+        };
+        if !bound {
+            self.defect(relation_role_outside_derived_relation(term, name));
+        }
+    }
+
+    /// What a `where` clause and an aggregated value can reach. Neither is
+    /// evaluated with the relation context of a predicate around it.
+    fn related_value(&mut self, value: &RelatedValueRef, where_clause: Option<&JudgmentExpr>) {
+        if let Some(where_clause) = where_clause {
+            self.judgment(where_clause, None);
+        }
+        if let RelatedValueRef::Derived(name) = value {
+            self.rule_reference(name, Kind::Scalar);
+        }
+    }
+
+    /// `scope`: `Some` when `expr` is part of a derived relation's own
+    /// predicate, the only place evaluation gives a `relation_member`, a read
+    /// through a term, an atom or an `exists` the relation context it needs,
+    /// with the number of `exists` variables bound around it. A rule the
+    /// predicate references, and an aggregation's `where` clause or value, are
+    /// evaluated without it.
+    fn scalar(&mut self, expr: &ScalarExpr, scope: Option<usize>) {
+        match expr {
+            ScalarExpr::Literal(_)
+            | ScalarExpr::Input(_)
+            | ScalarExpr::InputOrElse { .. }
+            | ScalarExpr::PeriodStart
+            | ScalarExpr::PeriodEnd => {}
+            ScalarExpr::InputForYear { input, year } => {
+                if let Err(error) = selected_year_read(self.program, input, *year) {
+                    self.defect(error);
+                }
+            }
+            ScalarExpr::Derived(name) => self.rule_reference(name, Kind::Scalar),
+            ScalarExpr::RoleInput { term, name } => self.term(*term, name, scope),
+            ScalarExpr::RoleDerived { term, name } => {
+                self.term(*term, name, scope);
+                self.rule_reference(name, Kind::Scalar);
+            }
+            ScalarExpr::ParameterLookup { parameter, index } => {
+                self.scalar(index, scope);
+                if !self.program.parameters.contains_key(parameter) {
+                    self.defect(EvalError::UnknownParameter(parameter.clone()));
+                }
+            }
+            ScalarExpr::IntervalTable { table, input, .. } => {
+                self.scalar(input, scope);
+                if !self.program.interval_tables.contains_key(table) {
+                    self.defect(EvalError::UnknownIntervalTable(table.clone()));
+                }
+            }
+            ScalarExpr::Add(items) => {
+                for item in items {
+                    self.scalar(item, scope);
+                }
+            }
+            ScalarExpr::Max(items) | ScalarExpr::Min(items) => {
+                if items.is_empty() {
+                    let call = if matches!(expr, ScalarExpr::Max(_)) {
+                        "max"
+                    } else {
+                        "min"
+                    };
+                    self.defect(EvalError::TypeMismatch(format!(
+                        "{call}() requires at least one operand"
+                    )));
+                }
+                for item in items {
+                    self.scalar(item, scope);
+                }
+            }
+            ScalarExpr::Sub(left, right)
+            | ScalarExpr::Mul(left, right)
+            | ScalarExpr::Div(left, right) => {
+                self.scalar(left, scope);
+                self.scalar(right, scope);
+            }
+            ScalarExpr::Ceil(value)
+            | ScalarExpr::Floor(value)
+            | ScalarExpr::CalendarYearsToMonths { years: value } => self.scalar(value, scope),
+            ScalarExpr::DateAddDays { date, days: offset }
+            | ScalarExpr::DateAddMonths {
+                date,
+                months: offset,
+            }
+            | ScalarExpr::DateAddYears {
+                date,
+                years: offset,
+            } => {
+                self.scalar(date, scope);
+                self.scalar(offset, scope);
+            }
+            ScalarExpr::DaysBetween { from, to } => {
+                self.scalar(from, scope);
+                self.scalar(to, scope);
+            }
+            ScalarExpr::CountRelated {
+                relation,
+                current_slot,
+                related_slot,
+                where_clause,
+            } => {
+                self.relation_read(relation, *current_slot, *related_slot);
+                if let Some(where_clause) = where_clause {
+                    self.judgment(where_clause, None);
+                }
+            }
+            ScalarExpr::SumRelated {
+                relation,
+                current_slot,
+                related_slot,
+                value,
+                where_clause,
+            }
+            | ScalarExpr::ExtremeRelated {
+                relation,
+                current_slot,
+                related_slot,
+                value,
+                where_clause,
+                ..
+            }
+            | ScalarExpr::SingleRelated {
+                relation,
+                current_slot,
+                related_slot,
+                value,
+                where_clause,
+            } => {
+                self.relation_read(relation, *current_slot, *related_slot);
+                self.related_value(value, where_clause.as_deref());
+            }
+            ScalarExpr::OnlyRelated {
+                relation,
+                current_slot,
+                related_slot,
+                value,
+            } => {
+                self.relation_read(relation, *current_slot, *related_slot);
+                if !matches!(value, RelatedValueRef::Input(_)) {
+                    self.defect(only_related_value_error());
+                }
+            }
+            ScalarExpr::If {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                self.judgment(condition, scope);
+                self.scalar(then_expr, scope);
+                self.scalar(else_expr, scope);
+            }
+            ScalarExpr::NoMatch { subject, .. } => self.scalar(subject, scope),
+            ScalarExpr::OverPeriods { kind, .. } => {
+                self.defect(EvalError::OverPeriodsOutsideLifetime(kind.as_call_name()))
+            }
+        }
+    }
+
+    fn judgment(&mut self, expr: &JudgmentExpr, scope: Option<usize>) {
+        match expr {
+            JudgmentExpr::Comparison { left, right, .. } => {
+                self.scalar(left, scope);
+                self.scalar(right, scope);
+            }
+            JudgmentExpr::Derived(name) => self.rule_reference(name, Kind::Judgment),
+            JudgmentExpr::RelationMember {
+                relation,
+                current_slot,
+                related_slot,
+            } => {
+                if scope.is_some() {
+                    self.relation_read(relation, *current_slot, *related_slot);
+                } else {
+                    self.defect(relation_member_outside_derived_relation(relation));
+                }
+            }
+            JudgmentExpr::RoleDerived { term, name } => {
+                self.term(*term, name, scope);
+                self.rule_reference(name, Kind::Judgment);
+            }
+            JudgmentExpr::RelationAtom { relation, terms } => {
+                if scope.is_none() {
+                    return self
+                        .defect(relation_construct_outside_derived_relation("relation atom"));
+                }
+                for term in terms {
+                    self.term(*term, relation, scope);
+                }
+                match relation_atom_schema(self.program, relation, terms.len()) {
+                    Ok(schema) => self.relation_schema(relation, schema),
+                    Err(error) => self.defect(error),
+                }
+            }
+            JudgmentExpr::Exists {
+                relation,
+                terms,
+                variable_slot,
+                body,
+            } => {
+                let Some(variables) = scope else {
+                    return self.defect(relation_construct_outside_derived_relation("exists"));
+                };
+                // The generator reads every term but the one it binds.
+                for (slot, term) in terms.iter().enumerate() {
+                    if slot != *variable_slot {
+                        self.term(*term, relation, scope);
+                    }
+                }
+                match exists_schema(self.program, relation, terms.len(), *variable_slot) {
+                    Ok(schema) => self.relation_schema(relation, schema),
+                    Err(error) => self.defect(error),
+                }
+                self.judgment(body, Some(variables.saturating_add(1)));
+            }
+            JudgmentExpr::SameEntity { left, right, .. } => {
+                if scope.is_none() {
+                    return self.defect(relation_construct_outside_derived_relation(
+                        "term comparison",
+                    ));
+                }
+                self.term(*left, "term comparison", scope);
+                self.term(*right, "term comparison", scope);
+            }
+            JudgmentExpr::And(items) | JudgmentExpr::Or(items) => {
+                for item in items {
+                    self.judgment(item, scope);
+                }
+            }
+            JudgmentExpr::Not(item) => self.judgment(item, scope),
+        }
     }
 }
 
@@ -4291,6 +5259,296 @@ pub fn expect_dtype(derived: &Derived, expected: DType) -> Result<(), EvalError>
             "derived `{}` has dtype {:?}, expected {:?}",
             derived.name, derived.dtype, expected
         )))
+    }
+}
+
+/// Cases of `MissingFacts::Indeterminate` that only the engine's internals
+/// reach; `tests/three_valued.rs` has the rest.
+#[cfg(test)]
+mod three_valued_tests {
+    use super::*;
+    use crate::depth::with_suspend_depth;
+    use crate::model::{DerivedVersion, Interval};
+
+    fn period() -> Period {
+        Period::month(2026, 1)
+    }
+
+    fn rule(name: &str, dtype: DType, semantics: DerivedSemantics) -> Derived {
+        Derived {
+            id: None,
+            name: name.to_string(),
+            entity: "Case".to_string(),
+            dtype,
+            unit: None,
+            rounding: None,
+            source: None,
+            source_url: None,
+            corpus_citation_path: None,
+            semantics,
+            versions: Vec::<DerivedVersion>::new(),
+        }
+    }
+
+    fn program(rules: Vec<Derived>) -> Program {
+        let mut program = Program::default();
+        for rule in rules {
+            program.add_derived(rule).expect("distinct rule names");
+        }
+        program
+    }
+
+    fn int(value: i64) -> ScalarExpr {
+        ScalarExpr::Literal(ScalarValue::Integer(value))
+    }
+
+    fn comparison(left: ScalarExpr, op: ComparisonOp, right: ScalarExpr) -> JudgmentExpr {
+        JudgmentExpr::Comparison { left, op, right }
+    }
+
+    fn three_valued<'a>(program: &'a Program, data: &'a DataSet) -> Engine<'a> {
+        Engine::with_options(
+            program,
+            data,
+            EvaluationOptions {
+                missing_facts: MissingFacts::Indeterminate,
+            },
+        )
+        .expect("the options are accepted")
+    }
+
+    /// The failure the drive records for a rule is keyed by the kind of value
+    /// asked for as well as by rule, entity and period. The program checks
+    /// refuse a wrong-kind reference, so only an engine that skips them can
+    /// show the key matters: the judgment reference to the scalar rule `s`
+    /// fails and is recorded, by the rule itself and, at threshold 1, where it
+    /// defers, by the driver too, and the scalar reference to `s` later in the
+    /// same drive still evaluates it.
+    #[test]
+    fn a_failed_wrong_kind_reference_does_not_fail_a_right_kind_one() {
+        let program = program(vec![
+            rule("s", DType::Integer, DerivedSemantics::Scalar(int(5))),
+            rule(
+                "root",
+                DType::Judgment,
+                DerivedSemantics::Judgment(JudgmentExpr::Or(vec![
+                    JudgmentExpr::And(vec![
+                        JudgmentExpr::Derived("s".to_string()),
+                        comparison(int(0), ComparisonOp::Eq, int(1)),
+                    ]),
+                    comparison(
+                        ScalarExpr::Derived("s".to_string()),
+                        ComparisonOp::Gt,
+                        int(0),
+                    ),
+                ])),
+            ),
+        ]);
+        let data = DataSet::default();
+
+        let refused = three_valued(&program, &data).judgment_determination("root", "c1", &period());
+        assert!(
+            matches!(&refused, Err(EvalError::ExpectedJudgment(name)) if name == "s"),
+            "the program checks refuse the wrong-kind reference: {refused:?}"
+        );
+
+        for threshold in [usize::MAX, 1, 2] {
+            with_suspend_depth(threshold, || {
+                let mut engine = three_valued(&program, &data);
+                engine.program_checks = false;
+                let result = engine.judgment_determination("root", "c1", &period());
+                assert!(
+                    matches!(result, Ok(Determined(JudgmentOutcome::Holds))),
+                    "threshold {threshold}: {result:?}"
+                );
+            });
+        }
+
+        // The record is what made the difference: drive the same evaluation
+        // by hand and look at it before the drive clears it.
+        for threshold in [usize::MAX, 1] {
+            with_suspend_depth(threshold, || {
+                let mut engine = three_valued(&program, &data);
+                engine.program_checks = false;
+                let result =
+                    engine.run_tasks(|engine| engine.judgment_rule("root", "c1", &period()));
+                assert!(matches!(result, Ok(Determined(JudgmentOutcome::Holds))));
+                let key = CacheKey {
+                    derived: "s".to_string(),
+                    entity_id: "c1".to_string(),
+                    period: period(),
+                };
+                assert!(
+                    matches!(
+                        engine.failed.get(&Deferred::Judgment(key.clone())),
+                        Some(Interrupt::Error(EvalError::ExpectedJudgment(_)))
+                    ),
+                    "threshold {threshold}: the wrong-kind reference failed: {:?}",
+                    engine.failed
+                );
+                assert!(!engine.failed.contains_key(&Deferred::Scalar(key)));
+                assert_eq!(
+                    engine.cached_scalar("s", "c1", &period()),
+                    Some(ScalarValue::Integer(5))
+                );
+            });
+        }
+    }
+
+    /// Two `match` failures with the same message, one raised in the
+    /// expression and one inside a rule whose name makes the messages
+    /// coincide, are chosen between by their fields, so the choice is the
+    /// same in either order before the error leaves any rule.
+    /// `tests/three_valued.rs` checks the same pair after it leaves one.
+    #[test]
+    fn equal_messages_are_chosen_between_by_their_fields_before_leaving_a_rule() {
+        let inner = "` covers `a";
+        let subject = "a` covers `x";
+        let program = program(vec![rule(
+            inner,
+            DType::Integer,
+            DerivedSemantics::Scalar(ScalarExpr::NoMatch {
+                subject: Box::new(ScalarExpr::Input("x".to_string())),
+                patterns: vec![int(2)],
+            }),
+        )]);
+        let mut data = DataSet::default();
+        for slot in ["x", subject] {
+            data.add_input(
+                slot,
+                "Case",
+                "c1",
+                Interval::covering(&period()),
+                ScalarValue::Integer(1),
+            );
+        }
+        let inline = comparison(
+            ScalarExpr::NoMatch {
+                subject: Box::new(ScalarExpr::Input(subject.to_string())),
+                patterns: vec![int(2)],
+            },
+            ComparisonOp::Gt,
+            int(0),
+        );
+        let referenced = comparison(
+            ScalarExpr::Derived(inner.to_string()),
+            ComparisonOp::Gt,
+            int(0),
+        );
+        let expressions = [
+            JudgmentExpr::And(vec![inline.clone(), referenced.clone()]),
+            JudgmentExpr::And(vec![referenced, inline]),
+        ]
+        .map(|condition| ScalarExpr::If {
+            condition: Box::new(condition),
+            then_expr: Box::new(int(1)),
+            else_expr: Box::new(int(0)),
+        });
+        let errors: Vec<EvalError> = expressions
+            .iter()
+            .map(|expr| {
+                three_valued(&program, &data)
+                    .eval_scalar_expr(expr, "c1", &period())
+                    .expect_err("both items fail and neither decides")
+            })
+            .collect();
+        let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            messages[0],
+            "no `match` arm in `` covers `a` covers `x` = 1 (arms: 2); add an arm for it or a final `_ =>` arm"
+        );
+        assert_eq!(format!("{:?}", errors[0]), format!("{:?}", errors[1]));
+        assert!(
+            matches!(&errors[0], EvalError::NoMatchingArm { rule, subject: chosen, .. }
+                if rule.is_empty() && chosen == subject),
+            "the error raised in the expression is the least: {:?}",
+            errors[0]
+        );
+    }
+
+    /// A relation atom and an `exists` read an absent tuple as false. The
+    /// program checks refuse one outside a relation predicate, and the option
+    /// refuses the relation before its predicate runs, so only an engine that
+    /// skips the checks reaches one. Even there it is refused, not caught and
+    /// not read, beside an item that decides.
+    #[test]
+    fn a_reached_atom_or_exists_is_refused() {
+        let terms = || vec![Term::Anchor, Term::Candidate];
+        for (read, construct) in [
+            (
+                JudgmentExpr::RelationAtom {
+                    relation: "members".to_string(),
+                    terms: terms(),
+                },
+                "a relation atom",
+            ),
+            (
+                JudgmentExpr::Exists {
+                    relation: "members".to_string(),
+                    terms: terms(),
+                    variable_slot: 1,
+                    body: Box::new(JudgmentExpr::And(Vec::new())),
+                },
+                "`exists` over a relation",
+            ),
+        ] {
+            let holds = JudgmentExpr::And(Vec::new());
+            let program = program(vec![rule(
+                "root",
+                DType::Judgment,
+                DerivedSemantics::Judgment(JudgmentExpr::Or(vec![read, holds])),
+            )]);
+            let data = DataSet::default();
+            let mut engine = three_valued(&program, &data);
+            engine.program_checks = false;
+            let error = engine
+                .judgment_determination("root", "c1", &period())
+                .expect_err("the read is refused");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "type mismatch: missing_facts=indeterminate does not yet support {construct}"
+                )
+            );
+        }
+    }
+
+    /// What the program checks pass is remembered per period; a run that
+    /// finds a defect remembers nothing.
+    #[test]
+    fn program_checks_remember_only_what_passed() {
+        let program = program(vec![
+            rule("a", DType::Integer, DerivedSemantics::Scalar(int(1))),
+            rule(
+                "b",
+                DType::Decimal,
+                DerivedSemantics::Scalar(ScalarExpr::Add(vec![
+                    ScalarExpr::Derived("a".to_string()),
+                    int(1),
+                ])),
+            ),
+            rule(
+                "bad",
+                DType::Decimal,
+                DerivedSemantics::Scalar(ScalarExpr::Add(vec![
+                    ScalarExpr::Derived("b".to_string()),
+                    ScalarExpr::Derived("missing_rule".to_string()),
+                ])),
+            ),
+        ]);
+        let data = DataSet::default();
+        let mut engine = three_valued(&program, &data);
+        let refused = engine.scalar_determination("bad", "c1", &period());
+        assert!(matches!(refused, Err(EvalError::UnknownDerived(_))));
+        assert!(engine.checked.is_empty());
+        assert!(matches!(
+            engine.scalar_determination("b", "c1", &period()),
+            Ok(Determined(_))
+        ));
+        let passed = &engine.checked[&period()];
+        assert_eq!(passed.len(), 2);
+        assert!(passed.contains(&Checked::Rule("a".to_string())));
+        assert!(passed.contains(&Checked::Rule("b".to_string())));
     }
 }
 
