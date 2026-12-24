@@ -4,6 +4,24 @@ Short decision log for architecture choices. Publicly and internally, this is
 the Axiom Rules Engine; the Rust crate and executable are `axiom-rules-engine`. One
 entry per decision, most recent first.
 
+## 2026-12-24 — A member that cannot be decided is shown, not left out
+
+**Decision.** When a member output reaches an input the dataset does not give,
+`undetermined_instances` names the member and the input. A judgment also lists
+the member in `instance_trace` with the outcome `undetermined`. An id that the
+dataset uses for two kinds is a member of each.
+
+**Why.** Both members were left out, so a household with an unanswered
+purchase-and-prepare question read as a smaller household (#220). The wire format
+already had the outcome `undetermined`, so a list of members keeps its length for
+a caller that knows nothing new. An amount has no such value, and an invented node
+kind would break callers that read one, so only the new list names it.
+
+**Consequences.** `QueryResult` gains a field, so a Rust struct literal must add
+it. The list gives the first input each evaluation reached; others can be missing.
+Counting a unit with such a member still fails, as every missing input does. A
+count with bounds, and a unit's members as an output of their own, wait for #215.
+
 ## 2026-12-24 — A compile lists the inputs nothing declares
 
 **Decision.** `compile` and `compile-composed` list each input that no

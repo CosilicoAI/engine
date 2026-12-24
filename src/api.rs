@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -100,11 +100,12 @@ pub struct ExecutionQuery {
     /// Rules and parameters to answer at `entity_id`. A member output is a
     /// rule whose entity differs from the one kind the input records give
     /// `entity_id` (a `Person` rule asked at a `Household` id with household
-    /// records). It is evaluated at every id the dataset gives the rule's
-    /// kind, in explain mode, and its values are in `instance_trace`, not in
-    /// `outputs`. A member missing an input is left out, and any other error
-    /// fails the request. When no member answers, the output keeps its
-    /// ordinary meaning and is evaluated at `entity_id`.
+    /// records). It is evaluated at every other id the dataset gives the
+    /// rule's kind, in explain mode, and its values are in `instance_trace`,
+    /// not in `outputs`. A member missing an input is in
+    /// `undetermined_instances`, and any other error fails the request. When
+    /// no member answers, the output keeps its ordinary meaning and is
+    /// evaluated at `entity_id`.
     pub outputs: Vec<String>,
     /// Decision/assessment time: the date the determination is made, as
     /// opposed to `period`, which is valid time — the benefit period the law
@@ -157,6 +158,26 @@ pub struct QueryResult {
     /// `outputs`). Explain mode only; omitted when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub instance_trace: BTreeMap<String, BTreeMap<String, DerivedTraceNode>>,
+    /// The members a member output cannot be decided for, because its
+    /// evaluation there reached an input the dataset does not give: public rule
+    /// key -> entity id -> that input. Such a member is neither in nor out. A
+    /// judgment lists it in `instance_trace` too, as `undetermined`. Omitted
+    /// when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub undetermined_instances: BTreeMap<String, BTreeMap<String, MissingFact>>,
+}
+
+/// The first input an evaluation reached that no record gives. Others can be
+/// missing too.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MissingFact {
+    /// The name a dataset gives the input.
+    pub input: String,
+    /// The entity the input is about, which can be another than the member.
+    pub entity_id: String,
+    pub start: NaiveDate,
+    pub end: NaiveDate,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -510,19 +531,19 @@ fn with_request_input_name(error: ApiError, program: &crate::model::Program) -> 
     else {
         return error;
     };
-    let name = program
-        .input_catalog()
-        .get(&name)
-        .map(|request_names| {
-            crate::compile::canonical_request_name(&name, request_names).to_string()
-        })
-        .unwrap_or(name);
     ApiError::Eval(EvalError::MissingInput {
-        name,
+        name: request_input_name(name, &program.input_catalog()),
         entity_id,
         period_start,
         period_end,
     })
+}
+
+fn request_input_name(slot: String, catalog: &BTreeMap<String, Vec<String>>) -> String {
+    match catalog.get(&slot) {
+        Some(names) => crate::compile::canonical_request_name(&slot, names).to_string(),
+        None => slot,
+    }
 }
 
 /// Each query evaluates its output rules on its `entity_id`, so that id has
@@ -569,16 +590,17 @@ fn query_entity_kinds(
 /// ambiguous id all keep the ordinary meaning, so the rule is evaluated at
 /// the query's id.
 ///
-/// A member output is evaluated at every id of its kind, from the input
+/// A member output is evaluated at every other id of its kind, from the input
 /// records and the relation slots both, so a member with no facts of its own
-/// is still found (and left out when its rule needs one). When no member
-/// answers, `execute_explain` evaluates the output at the query's id after
-/// all, so a request that fails without member outputs still fails.
+/// is still found (and undetermined when its rule needs one). An id used for
+/// two kinds is a member of each. When no member answers, `execute_explain`
+/// evaluates the output at the query's id after all, so a request that fails
+/// without member outputs still fails.
 struct MemberOutputs {
     /// Per query position: output reference -> the rule's canonical kind.
     by_query: Vec<BTreeMap<String, String>>,
-    /// Canonical kind -> the ids the dataset gives that kind alone, sorted.
-    ids_by_kind: BTreeMap<String, Vec<String>>,
+    /// Canonical kind -> the ids the dataset gives that kind.
+    ids_by_kind: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Record that the dataset gives `entity_id` the kind `entity`; an id given
@@ -611,10 +633,13 @@ impl MemberOutputs {
         };
 
         let mut input_kinds = BTreeMap::<String, Option<String>>::new();
+        let mut ids_by_kind = BTreeMap::<String, BTreeSet<String>>::new();
         for input in &dataset.inputs {
-            note_kind(&mut input_kinds, &input.entity_id, canonical(&input.entity));
+            let kind = canonical(&input.entity);
+            let ids = ids_by_kind.entry(kind.clone()).or_default();
+            ids.insert(input.entity_id.clone());
+            note_kind(&mut input_kinds, &input.entity_id, kind);
         }
-        let mut kind_by_id = input_kinds.clone();
         for record in &dataset.relations {
             let Some(slots) = program
                 .resolve_relation_name(&record.name)
@@ -623,7 +648,8 @@ impl MemberOutputs {
                 continue;
             };
             for (entity_id, entity) in record.tuple.iter().zip(slots) {
-                note_kind(&mut kind_by_id, entity_id, canonical(entity));
+                let ids = ids_by_kind.entry(canonical(entity)).or_default();
+                ids.insert(entity_id.clone());
             }
         }
 
@@ -650,12 +676,6 @@ impl MemberOutputs {
             })
             .collect();
 
-        let mut ids_by_kind = BTreeMap::<String, Vec<String>>::new();
-        for (entity_id, kind) in kind_by_id {
-            if let Some(kind) = kind {
-                ids_by_kind.entry(kind).or_default().push(entity_id);
-            }
-        }
         Self {
             by_query,
             ids_by_kind,
@@ -671,9 +691,11 @@ impl MemberOutputs {
             .map(String::as_str)
     }
 
-    /// The ids a member output of `kind` is evaluated at.
-    fn ids_of(&self, kind: &str) -> &[String] {
-        self.ids_by_kind.get(kind).map_or(&[], Vec::as_slice)
+    /// The ids a member output of `kind` is evaluated at for a query at
+    /// `query_id`.
+    fn ids_of<'a>(&'a self, kind: &str, query_id: &'a str) -> impl Iterator<Item = &'a String> {
+        let ids = self.ids_by_kind.get(kind).into_iter().flatten();
+        ids.filter(move |id| *id != query_id)
     }
 
     fn first_member_output(&self) -> Option<&str> {
@@ -872,10 +894,12 @@ fn execute_explain(
 ) -> Result<ExecutionResponse, ApiError> {
     let mut engine = Engine::new(&program, &dataset);
     let mut results = Vec::with_capacity(queries.len());
+    let input_catalog = std::cell::LazyCell::new(|| program.input_catalog());
 
     for (position, query) in queries.into_iter().enumerate() {
         let period = query.period.to_model()?;
         let mut outputs = BTreeMap::new();
+        let mut undetermined = BTreeMap::new();
         let mut trace_roots = Vec::new();
         let mut member_instances = Vec::new();
 
@@ -933,7 +957,8 @@ fn execute_explain(
             };
             if let Some(kind) = members.entity_of(position, output_reference) {
                 let mut answered = false;
-                for entity_id in members.ids_of(kind) {
+                let mut missing = BTreeMap::new();
+                for entity_id in members.ids_of(kind, &query.entity_id) {
                     // Even an attempt that lacks an input can finish a rule
                     // at the query id before it fails.
                     member_instances.push(key(entity_id));
@@ -948,12 +973,29 @@ fn execute_explain(
                     match evaluated {
                         Ok(()) => answered = true,
                         // A member without the facts its rule reads has no
-                        // value; the other members still answer.
-                        Err(EvalError::MissingInput { .. }) => {}
+                        // value, and the response says so; the other members
+                        // still answer.
+                        Err(EvalError::MissingInput {
+                            name,
+                            entity_id: subject,
+                            period_start,
+                            period_end,
+                        }) => {
+                            let fact = MissingFact {
+                                input: request_input_name(name, &input_catalog),
+                                entity_id: subject,
+                                start: period_start,
+                                end: period_end,
+                            };
+                            missing.insert(entity_id.clone(), fact);
+                        }
                         Err(error) => return Err(error.into()),
                     }
                 }
                 if answered {
+                    if !missing.is_empty() {
+                        undetermined.insert(output_key, (derived, semantics, missing));
+                    }
                     continue;
                 }
                 // No member answered, so the output keeps its ordinary
@@ -996,7 +1038,7 @@ fn execute_explain(
             }
         }
 
-        let (trace, instance_trace) = collect_trace(
+        let (trace, mut instance_trace) = collect_trace(
             program,
             &engine,
             &query.entity_id,
@@ -1004,6 +1046,16 @@ fn execute_explain(
             trace_roots,
             &member_instances,
         );
+        let mut undetermined_instances = BTreeMap::new();
+        for (rule, (derived, semantics, missing)) in undetermined {
+            if matches!(semantics, DerivedSemantics::Judgment(_)) {
+                let nodes = instance_trace.entry(rule.clone()).or_default();
+                for entity_id in missing.keys() {
+                    nodes.insert(entity_id.clone(), undetermined_node(derived, entity_id));
+                }
+            }
+            undetermined_instances.insert(rule, missing);
+        }
 
         results.push(QueryResult {
             entity_id: query.entity_id,
@@ -1012,10 +1064,31 @@ fn execute_explain(
             outputs,
             trace,
             instance_trace,
+            undetermined_instances,
         });
     }
 
     Ok(ExecutionResponse { metadata, results })
+}
+
+/// A judgment that a missing input left without an outcome. Its evaluation did
+/// not finish, so the node holds nothing it read.
+fn undetermined_node(derived: &crate::model::Derived, entity_id: &str) -> DerivedTraceNode {
+    DerivedTraceNode::Judgment {
+        name: derived.name.clone(),
+        id: derived.id.clone(),
+        entity_id: entity_id.to_string(),
+        unit: derived.unit.clone(),
+        outcome: JudgmentOutcomeSpec::Undetermined,
+        source: derived.source.clone(),
+        source_url: derived.source_url.clone(),
+        executed_expression: String::new(),
+        parameter_reads: Vec::new(),
+        interval_table_reads: Vec::new(),
+        selected_year_reads: Vec::new(),
+        dependencies: Vec::new(),
+        not_evaluated_dependencies: Vec::new(),
+    }
 }
 
 type InstanceTrace = BTreeMap<String, BTreeMap<String, DerivedTraceNode>>;

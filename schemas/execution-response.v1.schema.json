@@ -427,6 +427,34 @@
       ],
       "type": "string"
     },
+    "MissingFact": {
+      "description": "The first input an evaluation reached that no record gives. Others can be\nmissing too.",
+      "properties": {
+        "end": {
+          "format": "date",
+          "type": "string"
+        },
+        "entity_id": {
+          "description": "The entity the input is about, which can be another than the member.",
+          "type": "string"
+        },
+        "input": {
+          "description": "The name a dataset gives the input.",
+          "type": "string"
+        },
+        "start": {
+          "format": "date",
+          "type": "string"
+        }
+      },
+      "required": [
+        "input",
+        "entity_id",
+        "start",
+        "end"
+      ],
+      "type": "object"
+    },
     "NotEvaluatedDependency": {
       "properties": {
         "dependency": {
@@ -629,6 +657,16 @@
             "$ref": "#/$defs/DerivedTraceNode"
           },
           "default": {},
+          "type": "object"
+        },
+        "undetermined_instances": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "$ref": "#/$defs/MissingFact"
+            },
+            "type": "object"
+          },
+          "description": "The members a member output cannot be decided for, because its\nevaluation there reached an input the dataset does not give: public rule\nkey -> entity id -> that input. Such a member is neither in nor out. A\njudgment lists it in `instance_trace` too, as `undetermined`. Omitted\nwhen empty.",
           "type": "object"
         }
       },

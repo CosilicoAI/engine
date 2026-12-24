@@ -1,0 +1,164 @@
+//! A member output says which members it cannot decide, and why (#220). It
+//! used to leave them out, so a household with an unanswered question read as
+//! a smaller one.
+
+use axiom_rules_engine::api::{CompiledExecutionRequest, execute_compiled_request};
+use axiom_rules_engine::compile::CompiledProgramArtifact as Artifact;
+use axiom_rules_engine::source::{ModuleSource, SourceError};
+use serde_json::{Value, json};
+
+const MODULE: &str = "us:policies/example/unit";
+const TEXT: &str = "
+format: rulespec/v1
+rules:
+  - {name: member_of_household, kind: data_relation,
+     data_relation: {arity: 2, arguments: [Person, Household]}}
+  - {name: in_unit, kind: derived, entity: Person, dtype: Judgment, period: Month,
+     effective_from: 2026-01-01, formula: prepares_meals_with_household}
+  - {name: share, kind: derived, entity: Person, dtype: Decimal, period: Month,
+     effective_from: 2026-01-01, formula: income / 2}
+  - {name: unit, kind: derived_relation, derived_relation: {arity: 2,
+     source_relation: member_of_household, entity: Unit, member_relation: members},
+     versions: [{effective_from: 2026-01-01, formula: in_unit}]}
+  - {name: unit_size, kind: derived, entity: Unit, dtype: Integer, period: Month,
+     effective_from: 2026-01-01, formula: len(members)}
+  - {name: bedrooms_each, kind: derived, entity: Household, dtype: Decimal, period: Month,
+     effective_from: 2026-01-01, formula: bedrooms}
+  - {name: filers, kind: derived, entity: TaxUnit, dtype: Integer, period: Month,
+     effective_from: 2026-01-01, formula: filer_count}
+";
+
+struct Module;
+
+impl ModuleSource for Module {
+    fn load(&self, target: &str) -> Result<Option<String>, SourceError> {
+        Ok((target == MODULE).then(|| TEXT.to_string()))
+    }
+}
+
+fn fact(name: &str, entity: &str, entity_id: &str, value: Value) -> Value {
+    json!({"name": format!("{MODULE}#input.{name}"), "entity": entity, "entity_id": entity_id,
+        "interval": {"start": "2026-01-01", "end": "2026-02-01"}, "value": value})
+}
+
+fn answer(person: &str, yes: bool) -> Value {
+    let value = json!({"kind": "bool", "value": yes});
+    fact("prepares_meals_with_household", "Person", person, value)
+}
+
+/// The result of asking `outputs` at `h1`, which has members `p1`, `p2` and
+/// `p3`. Fast must give the same one.
+fn ask(facts: &[Value], outputs: &[&str]) -> Result<Value, String> {
+    let interval = json!({"start": "2026-01-01", "end": "2026-02-01"});
+    let mut inputs = vec![fact(
+        "bedrooms",
+        "Household",
+        "h1",
+        json!({"kind": "integer", "value": 2}),
+    )];
+    inputs.extend(facts.iter().cloned());
+    let relation = format!("{MODULE}#relation.member_of_household");
+    let relations = ["p1", "p2", "p3"]
+        .map(|person| json!({"name": relation, "tuple": [person, "h1"], "interval": interval}));
+    let outputs = outputs
+        .iter()
+        .map(|name| format!("{MODULE}#{name}"))
+        .collect::<Vec<_>>();
+    let [explain, fast] = ["explain", "fast"].map(|mode| {
+        let artifact = Artifact::from_rulespec_with_source(MODULE, &Module).unwrap();
+        let request = json!({"mode": mode, "dataset": {"inputs": inputs, "relations": relations},
+            "queries": [{"entity_id": "h1", "outputs": outputs, "period":
+                {"period_kind": "month", "start": "2026-01-01", "end": "2026-02-01"}}]});
+        let request: CompiledExecutionRequest = serde_json::from_value(request).unwrap();
+        let response = execute_compiled_request(artifact, request).map_err(|e| e.to_string())?;
+        Ok(serde_json::to_value(&response.results[0]).unwrap())
+    });
+    assert_eq!(explain, fast);
+    explain
+}
+
+#[test]
+fn an_undecided_member_is_shown_with_the_fact_it_lacks() {
+    let result = ask(&[answer("p1", true), answer("p2", false)], &["in_unit"]).unwrap();
+    let id = format!("{MODULE}#in_unit");
+    let node = |person: &str, outcome: &str| {
+        json!({"kind": "judgment", "name": "in_unit", "id": id, "entity_id": person,
+            "unit": null, "outcome": outcome, "dependencies": [],
+            "executed_expression": "(input(\"prepares_meals_with_household\") == true)"})
+    };
+    let mut unknown = node("p3", "undetermined");
+    unknown
+        .as_object_mut()
+        .unwrap()
+        .remove("executed_expression");
+    let lacks = json!({"input": format!("{MODULE}#input.prepares_meals_with_household"),
+        "entity_id": "p3", "start": "2026-01-01", "end": "2026-02-01"});
+    assert_eq!(
+        result,
+        json!({"entity_id": "h1", "period":
+                {"period_kind": "month", "start": "2026-01-01", "end": "2026-02-01"},
+            "outputs": {}, "trace": {},
+            "instance_trace": {&id: {"p1": node("p1", "holds"), "p2": node("p2", "not_holds"),
+                "p3": unknown}},
+            "undetermined_instances": {&id: {"p3": lacks}}})
+    );
+    // A household whose facts are all known has no such key.
+    let facts = [("p1", true), ("p2", false), ("p3", true)].map(|(p, yes)| answer(p, yes));
+    let result = ask(&facts, &["in_unit"]).unwrap();
+    assert_eq!(result["instance_trace"][&id]["p3"], node("p3", "holds"));
+    assert!(result.get("undetermined_instances").is_none());
+    // Counting the unit still fails, and names the same fact.
+    let error = ask(&[answer("p1", true), answer("p2", false)], &["unit_size"]).unwrap_err();
+    assert!(
+        error.contains("#input.prepares_meals_with_household` for entity `p3`"),
+        "{error}"
+    );
+}
+
+/// An amount has no undetermined value, so only the list names the member.
+#[test]
+fn an_amount_that_cannot_be_computed_is_listed() {
+    let income = |person| {
+        fact(
+            "income",
+            "Person",
+            person,
+            json!({"kind": "integer", "value": 10}),
+        )
+    };
+    let result = ask(&[income("p1"), income("p3")], &["share"]).unwrap();
+    let id = format!("{MODULE}#share");
+    let members = result["instance_trace"][&id].as_object().unwrap();
+    assert_eq!(members.keys().collect::<Vec<_>>(), ["p1", "p3"]);
+    let lacks = &result["undetermined_instances"][&id];
+    assert_eq!(lacks["p2"]["input"], format!("{MODULE}#input.income"));
+    assert_eq!(lacks.as_object().unwrap().len(), 1);
+}
+
+/// `p3` is a tax unit's id too. It was in no list, though its answer is known.
+#[test]
+fn an_id_used_for_two_kinds_is_a_member_of_each() {
+    let filers = fact(
+        "filer_count",
+        "TaxUnit",
+        "p3",
+        json!({"kind": "integer", "value": 1}),
+    );
+    let mut facts = ["p1", "p2", "p3"]
+        .map(|person| answer(person, true))
+        .to_vec();
+    facts.push(filers);
+    let result = ask(&facts, &["in_unit", "filers"]).unwrap();
+    let members = |rule: &str| {
+        let nodes = &result["instance_trace"][format!("{MODULE}#{rule}")];
+        nodes
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(members("in_unit"), ["p1", "p2", "p3"]);
+    assert_eq!(members("filers"), ["p3"]);
+    assert!(result.get("undetermined_instances").is_none());
+}

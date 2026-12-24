@@ -653,6 +653,15 @@ DerivedTraceNode = Annotated[
 ]
 
 
+class MissingFact(BaseModel):
+    """The first input an evaluation reached that no record gives."""
+
+    input: str
+    entity_id: str
+    start: date
+    end: date
+
+
 class QueryResult(BaseModel):
     entity_id: str
     period: Period
@@ -663,6 +672,9 @@ class QueryResult(BaseModel):
     # Rule values at other entity instances: rule key -> entity id -> node.
     # Explain mode only; the engine omits it when empty.
     instance_trace: dict[str, dict[str, DerivedTraceNode]] = Field(default_factory=dict)
+    # Members a member output cannot be decided for: rule key -> entity id ->
+    # the input it lacks. A judgment is in `instance_trace` too, undetermined.
+    undetermined_instances: dict[str, dict[str, MissingFact]] = Field(default_factory=dict)
 
 
 class ExecutionMetadata(BaseModel):

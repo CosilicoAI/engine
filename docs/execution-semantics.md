@@ -53,9 +53,12 @@ processes queries and their outputs in request order.
 - **Member outputs are evaluated per instance.** When input records give the
   query id a single kind and a requested rule belongs to another entity kind,
   Explain tries each id the dataset identifies with the rule's kind.
-  Entity-free rules are exempt. Answers go in `instance_trace` under the
-  rule's public key and member id. A missing input omits that member.
-  Other errors fail the request.
+  Entity-free rules are exempt. An id used for two kinds is a member of each.
+  Answers go in `instance_trace` under the rule's public key and member id. When
+  a member's evaluation reaches an input the dataset does not give,
+  `undetermined_instances` names the member and that input, and a judgment's
+  node says `undetermined`: the member is neither in nor out. Other errors fail
+  the request.
   If no member answers, Explain evaluates the rule at the query id as an
   ordinary output.
 - **Each Explain result matches the query run alone.** Queries share a cache.

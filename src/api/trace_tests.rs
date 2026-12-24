@@ -144,6 +144,7 @@ fn fresh_result(request: &ExecutionRequest, query: &ExecutionQuery) -> Value {
         outputs,
         trace,
         instance_trace,
+        undetermined_instances: BTreeMap::new(),
     })
 }
 
