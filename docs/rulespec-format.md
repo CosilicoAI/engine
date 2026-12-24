@@ -1017,7 +1017,10 @@ An `interval_table` node has the `table`'s name, the `input` expression and an
 `column`).
 
 Literal values carry their own `kind`: `bool`, `integer`, `decimal`, `text`,
-or `date`.
+or `date`. A `decimal` holds text: plain digits, or digits with an exponent
+(`-7.6e-13`), which mean the same number written out. That holds in a dataset, a
+pin, an interval table and a lifetime column too. A number written inside a
+formula takes no exponent.
 
 Formula surface and lowered form do not map one-to-one: `match` lowers into
 nested `if` comparisons (a match without `_` ends in a `no_match` node carrying

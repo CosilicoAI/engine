@@ -187,9 +187,9 @@ def test_a_row_is_named_by_a_64_bit_integer_and_by_nothing_like_one(annotation, 
         ("integer", [1, -(2**63)], [True, "1", 1.0, 2**63]),
         (
             "decimal",
-            ["0.1", 1, "-1_000.50", "+3", ".5", "5."],
-            # The engine reads no exponent and only the digits 0 to 9.
-            [0.1, True, "abc", "", ".", "-", "1e3", "NaN", "Infinity", " 1", "1.2.3", chr(0xFF11)],
+            ["0.1", 1, "-1_000.50", "+3", ".5", "5.", "1e3", "-7.6E-13", "1.5e+2"],
+            # The engine reads only the digits 0 to 9.
+            [0.1, True, "abc", "", ".", "-", "1e", "e3", "1.e3", ".5e3", "1_0e3", "1e0.5", "NaN", "Infinity", " 1", "1.2.3", chr(0xFF11)],
         ),
         ("text", ["1"], [1, True, 1.0]),
         (
