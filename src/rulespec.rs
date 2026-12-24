@@ -6533,15 +6533,14 @@ mod set_tests {
         }
     }
 
-    // Exactly 6,400,000 payload bytes after expansion, with only 100
-    // stored leaves. Adding any read forces the checker to report its size.
+    // Exactly 6,400,000 payload bytes. Adding any read forces the checker to report its size.
     fn full_payload() -> JudgmentExprSpec {
         JudgmentExprSpec::ExactlyOne {
             items: vec![
                 JudgmentExprSpec::Derived {
                     name: "x".repeat(640)
                 };
-                100
+                10_000
             ],
         }
     }
@@ -6615,9 +6614,9 @@ mod set_tests {
         let mut declarations = [declaration(&imported), declaration(&local)];
         let scope = RelationScope::new(&doc, &declarations);
         let mut program = set_program(root, 1);
-        // One hundred copies of one hundred reads at 640 bytes each.
+        // Ten thousand reads at 640 bytes each.
         let full = JudgmentExprSpec::ExactlyOne {
-            items: vec![member("r"); 100],
+            items: vec![member("r"); 10_000],
         };
         with_large(&mut program, sum_where(member("r")));
         let small = program.derived[2].semantics.clone();

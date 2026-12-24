@@ -1568,6 +1568,14 @@ fn format_judgment_expression(
                     .join(separator)
             )
         }
+        JudgmentExpr::ExactlyOne(items) => format!(
+            "exactly_one({})",
+            items
+                .iter()
+                .map(|item| format_judgment_expression(program, item))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         JudgmentExpr::Not(item) => {
             format!("not ({})", format_judgment_expression(program, item))
         }
