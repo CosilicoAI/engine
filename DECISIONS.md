@@ -4,6 +4,32 @@ Short decision log for architecture choices. Publicly and internally, this is
 the Axiom Rules Engine; the Rust crate and executable are `axiom-rules-engine`. One
 entry per decision, most recent first.
 
+## 2026-12-24 — One open derived version keeps its start date on release/v0.1
+
+**Decision.** Lowering keeps the version of every derived rule, including a rule
+with one version and no `effective_to`. Explain, bulk-fast, and dense execution
+give the missing-derived-version error for a period that starts before
+`effective_from`. This backports the date part of #130 (fix for #84), and the
+lifetime check of #270. The artifact format version stays 2.
+
+**Why.** Lowering dropped the only version of such a rule, so the rule answered
+for periods before its start.
+
+**Consequences.**
+
+- A stored artifact changes only when it is compiled again. An artifact without
+  `versions` still loads and answers for every period, as before.
+- Engine v0.1.2 loads a newly compiled artifact. Its explain and bulk-fast paths
+  enforce the start date. Its dense compiler refuses the rules, because it
+  refuses every derived rule that has `versions`.
+- The dense compiler accepts one version without `effective_to` and checks the
+  start for each execution, also for a rule that it inlines through a relation.
+  It still refuses other versioned rules that it compiles directly. A rule with
+  several versions or an end date that is inlined through a relation still uses
+  its last formula without a date check, as before.
+- The other parts of #130 (match patterns, unit declarations, refusals of
+  ambiguous ranges and defaults) are not on this line.
+
 ## 2026-07-21 — Artifact v2 makes `effective_to` executable and fail-closed
 
 **Decision.** Parameter and derived versions carry an optional inclusive
