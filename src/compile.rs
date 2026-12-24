@@ -79,8 +79,7 @@ pub enum CompileError {
     #[error("strict relation entity validation failed:\n{0}")]
     StrictRelationEntityDiagnostics(CompileDiagnosticReport),
     #[error(
-        "{path}: a formula reads {} that no rule and no `inputs:` block declares; declare each one, or correct its name:\n{}",
-        if inputs.len() == 1 { "a name" } else { "names" },
+        "{path}: formulas read these names as inputs, and no `inputs:` block lists them; list each one, or correct the formula:\n{}",
         inputs.iter().map(|input| format!("  {input}")).collect::<Vec<_>>().join("\n")
     )]
     InferredInputs {
@@ -309,8 +308,8 @@ pub struct CompiledProgramArtifact {
     pub inferred_inputs: Vec<InferredInput>,
 }
 
-/// A name that a formula reads and nothing declares. Lowering makes it an
-/// input, so a misspelt rule name asks for a value instead of reading the
+/// A name that a formula reads as an input and no module declares. Lowering
+/// makes any name it cannot resolve an input, so a misspelt rule name asks for a value instead of reading the
 /// rule. It is declared when an `inputs:` block of any module in the program
 /// lists it: a program has one input slot per name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -319,7 +318,8 @@ pub struct InferredInput {
     /// The names a dataset can supply it under, each with the module whose
     /// formula reads it.
     pub request_names: Vec<String>,
-    /// The declared rule or input whose name is a likely correction.
+    /// The declared rule or input whose name is a likely correction, or the
+    /// slot's own name when a rule has it but a formula reads an input there.
     pub nearest: Option<String>,
 }
 
@@ -327,6 +327,9 @@ impl std::fmt::Display for InferredInput {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.request_names.join(", "))?;
         match &self.nearest {
+            Some(name) if *name == self.slot => {
+                formatter.write_str(" (a rule has this name, but a formula reads an input here)")
+            }
             Some(name) => write!(formatter, " (did you mean `{name}`?)"),
             None => Ok(()),
         }

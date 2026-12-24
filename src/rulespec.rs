@@ -752,8 +752,13 @@ pub struct RuleSpecNames {
 impl RuleSpecNames {
     /// The declared name that `name` is most likely a misspelling of: within
     /// one edit, or two for a name of eight bytes or more. Names of law often
-    /// differ by a word, so a looser match would mostly be wrong.
+    /// differ by a word, so a looser match would mostly be wrong. It is `name`
+    /// itself when a rule has that name and the formula reads it as an input
+    /// all the same.
     pub(crate) fn nearest(&self, name: &str) -> Option<&str> {
+        if let Some(rule) = self.rules.get(name) {
+            return Some(rule);
+        }
         let limit = match name.len() {
             0..=3 => return None,
             4..=7 => 1,
@@ -762,7 +767,6 @@ impl RuleSpecNames {
         self.rules
             .iter()
             .chain(&self.inputs)
-            .filter(|known| *known != name)
             .filter_map(|known| Some((edit_distance(name, known, limit)?, known.as_str())))
             .min()
             .map(|(_, known)| known)
@@ -1918,14 +1922,22 @@ fn edit_distance(from: &str, to: &str, limit: usize) -> Option<usize> {
     if from.len().abs_diff(to.len()) > limit {
         return None;
     }
-    let mut row: Vec<_> = (0..=to.len()).collect();
-    for a in from.bytes() {
-        let mut diagonal = row[0];
-        row[0] += 1;
-        let mut least = row[0];
-        for (i, b) in to.bytes().enumerate() {
-            let cost = (diagonal + usize::from(a != b)).min(1 + row[i].min(row[i + 1]));
-            diagonal = std::mem::replace(&mut row[i + 1], cost);
+    let same = from.bytes().zip(to.bytes()).take_while(|(a, b)| a == b);
+    let same = same.count();
+    let (from, to) = (&from.as_bytes()[same..], &to.as_bytes()[same..]);
+    // A cell further than `limit` off the diagonal is over the limit, so each
+    // row computes only the band around it.
+    let over = limit + 1;
+    let mut row: Vec<_> = (0..=to.len()).map(|cost| cost.min(over)).collect();
+    for (i, a) in from.iter().enumerate() {
+        let start = i.saturating_sub(limit);
+        let end = (i + limit + 1).min(to.len());
+        let mut diagonal = row[start];
+        row[start] = if start == 0 { (i + 1).min(over) } else { over };
+        let mut least = row[start];
+        for j in start..end {
+            let cost = (diagonal + usize::from(*a != to[j])).min(1 + row[j].min(row[j + 1]));
+            diagonal = std::mem::replace(&mut row[j + 1], cost.min(over));
             least = least.min(cost);
         }
         // No later row can be below this one's least.
@@ -6957,6 +6969,41 @@ mod source_integrity_properties {
                 Ok(())
             })
             .expect("a header value without a line feed must keep its exact bytes");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn edit_distance_matches_the_full_table() {
+    let full = |a: &[u8], b: &[u8]| {
+        let mut table = vec![vec![0; b.len() + 1]; a.len() + 1];
+        for i in 0..=a.len() {
+            for j in 0..=b.len() {
+                table[i][j] = if i == 0 || j == 0 {
+                    i + j
+                } else {
+                    let change = usize::from(a[i - 1] != b[j - 1]);
+                    (table[i - 1][j - 1] + change).min(1 + table[i - 1][j].min(table[i][j - 1]))
+                };
+            }
+        }
+        table[a.len()][b.len()]
+    };
+    // Every word of up to five letters from {a, b}, against every other.
+    let mut words = vec![String::new()];
+    for start in 0..31 {
+        for letter in ["a", "b"] {
+            words.push(format!("{}{letter}", words[start]));
+        }
+    }
+    for a in &words {
+        for b in &words {
+            let distance = full(a.as_bytes(), b.as_bytes());
+            for limit in 0..5 {
+                let expected = (distance <= limit).then_some(distance);
+                assert_eq!(edit_distance(a, b, limit), expected, "{a} {b} {limit}");
+            }
+        }
     }
 }
 

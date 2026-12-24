@@ -145,9 +145,13 @@ rules:
   - {name: members, kind: data_relation, data_relation: {arity: 2, arguments: [Person, Household]}}
   - {name: kids, kind: derived_relation, derived_relation: {arity: 2, source_relation: members, current_slot: 1, related_slot: 0}, versions: [{from: 2025-01-01, formula: age_now < 18}]}
   - {name: seen, kind: derived, entity: Person, dtype: Integer, period: Month, versions: [{from: 2025-01-01, formula: '1'}]}
+  - {name: rate, kind: parameter, dtype: Integer, versions: [{from: 2025-01-01, formula: '2'}]}
+  - {name: rated, kind: derived, entity: Household, dtype: Integer, period: Month, versions: [{from: 2025-01-01, formula: 'sum(members.rate)'}]}
   - {name: total, kind: derived, entity: Household, dtype: Integer, period: Month, versions: [{from: 2025-01-01, formula: 'sum(kids.wages)'}]}
 ";
-    assert_eq!(report(source), ["age_now", "wages"]);
+    // A related read takes an input even where a parameter has its name.
+    let rate = "rate (a rule has this name, but a formula reads an input here)";
+    assert_eq!(report(source), ["age_now", rate, "wages"]);
 }
 
 #[test]

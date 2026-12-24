@@ -94,8 +94,11 @@ that is not reported, because every such rule states one. What
 A name in a formula that no rule declares becomes an input. The two compile
 commands print each such input that no `inputs:` block in the program lists, as
 `inferred_input_001` and so on after a count in `inferred_inputs`. Each line
-gives the names a dataset can use for it and, when a declared rule or input is
-within two letters, asks whether that was meant. To declare an input, list it
+gives the names a dataset can use for it. When a declared rule or input is one
+letter away, or two for a name of eight letters or more, the line asks whether
+that was meant; two swapped letters count as two. The line also says when a rule
+has the name but the formula reads an input there, as `sum(members.rate)` does
+with a parameter `rate`. To declare an input, list it
 under `inputs:` with its `name`. One entry covers every module of the program,
 because a program has one input slot per name.
 
