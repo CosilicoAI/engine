@@ -822,9 +822,10 @@ def _parse_formula(formula: Any) -> _ParsedFormula:
 
 
 def _without_outer_parentheses(tokens: list[str]) -> list[str]:
-    """``tokens`` without the parentheses around the whole formula. The parser
-    recurses into each pair, and Python's stack would end before the engine's
-    bound does. More pairs than the engine reads are left as they are."""
+    """Strip outer pairs and collapse repeated grouping inside arguments.
+    Recursing into each pair would exhaust Python's stack before the engine's
+    depth limit. Leave over-limit outer groups for the existing fallback.
+    """
     opened: list[int] = []
     closes: dict[int, int] = {}
     for position, token in enumerate(tokens):
@@ -837,7 +838,19 @@ def _without_outer_parentheses(tokens: list[str]) -> list[str]:
         pairs += 1
     if pairs >= MAX_FORMULA_DEPTH:
         return tokens
-    return tokens[pairs : len(tokens) - pairs]
+    # Inside an argument leave one grouping pair, so (a + b) * c and
+    # (a, b) keep their meaning. Never start at a call's own opening.
+    redundant: set[int] = set()
+    for start, end in closes.items():
+        if (
+            start > 0
+            and tokens[start - 1] in ("(", ",")
+            and closes.get(start + 1) == end - 1
+        ):
+            redundant.update((start, end))
+    if not redundant:
+        return tokens[pairs : len(tokens) - pairs]
+    return [tokens[i] for i in range(pairs, len(tokens) - pairs) if i not in redundant]
 
 
 def _formula_inputs(
@@ -1065,9 +1078,12 @@ class _FormulaParser:
     def parse_call(self, function: str) -> _Call:
         arguments: list[_Expr] = []
         if not self.take(")"):
-            arguments.append(self.parse_expr())
-            while self.take(","):
+            try:
                 arguments.append(self.parse_expr())
+                while self.take(","):
+                    arguments.append(self.parse_expr())
+            except RecursionError as error:
+                raise ValueError("Formula argument exceeds parser depth") from error
             self.expect(")")
         if function == "exists" and arguments and isinstance(arguments[0], _Call):
             self.variables.update(
@@ -1122,12 +1138,16 @@ def _read_inputs(
         case _Op(operands, is_judgment):
             for operand in operands:
                 _read_inputs(operand, scope, inputs, is_judgment)
-        case _Call(function, arguments):
-            _read_call(function, arguments, scope, inputs)
-        case _MethodCall(arguments):
-            # The value looked up, then column names as literals.
-            for argument in arguments:
-                _read_inputs(argument, scope, inputs)
+        case _Call() | _MethodCall():
+            try:
+                if isinstance(expr, _Call):
+                    _read_call(expr.function, expr.arguments, scope, inputs)
+                else:
+                    # The value looked up, then column names as literals.
+                    for argument in expr.arguments:
+                        _read_inputs(argument, scope, inputs)
+            except RecursionError as error:
+                raise ValueError("Formula argument exceeds input discovery depth") from error
         case _Cond(branches, else_expr):
             for condition, then_expr in branches:
                 _read_inputs(condition, scope, inputs, True)

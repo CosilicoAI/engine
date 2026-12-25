@@ -63,7 +63,7 @@ rules:
     indexed_by: n
     versions:
       - effective_from: 2026-01-01
-        values: { 1: '1E2', 2: '10E1', 3: '1A2' }
+        values: { 1: '1E2', 2: '10E1', 3: '1A2', 4: '007', 5: '2025-01-01' }
   - name: code
     kind: derived
     entity: Person
@@ -104,5 +104,5 @@ def test_text_round_trips_value_for_value(tmp_path, as_list, mode) -> None:
 @pytest.mark.parametrize("mode", ["execute", "execute_f64"])
 def test_a_code_that_looks_like_a_number_stays_text(tmp_path, mode) -> None:
     program = _compile(tmp_path, CODE_MODULE)
-    result = getattr(program, mode)(**MONTH, inputs={"n": np.array([3, 1, 2])})
-    assert result["outputs"]["code"] == ["1A2", "1E2", "10E1"]
+    result = getattr(program, mode)(**MONTH, inputs={"n": np.array([3, 1, 2, 4, 5])})
+    assert result["outputs"]["code"] == ["1A2", "1E2", "10E1", "007", "2025-01-01"]

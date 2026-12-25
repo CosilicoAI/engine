@@ -20,6 +20,7 @@ use rust_decimal::Decimal;
 
 use crate::api::{
     ExecutionMetadata, ExecutionMode, ExecutionQuery, ExecutionResponse, OutputValue, QueryResult,
+    RelationBinding,
 };
 use crate::engine::{
     ArithmeticError, Engine, EvalError, compare_scalar_values,
@@ -306,6 +307,8 @@ pub fn try_execute(
     program: &Program,
     data: &DataSet,
     queries: &[ExecutionQuery],
+    binding: RelationBinding,
+    read: Option<&HashSet<String>>,
 ) -> Result<FastPathResult, EvalError> {
     let Some(first_period) = queries.first().map(|query| &query.period) else {
         return Ok(FastPathResult::Executed(empty_response()));
@@ -360,6 +363,8 @@ pub fn try_execute(
     // not support or fails, sends the whole request to explain, which then
     // reports its own first error. Bulk never returns an evaluation error.
     let mut evaluator = BulkEvaluator::new(program, data, period, entity_ids);
+    evaluator.binding = binding;
+    evaluator.read = read;
     let mut evaluated = HashMap::with_capacity(requested.len());
     for (output_name, rows) in requested {
         let mask = RowMask::from_bits(rows);
@@ -428,8 +433,12 @@ pub fn try_execute(
         });
     }
 
+    let mut metadata = fast_mode_metadata();
+    if let Some(engine) = evaluator.engine {
+        metadata.empty_relation_matches = engine.empty_relation_matches;
+    }
     Ok(FastPathResult::Executed(ExecutionResponse {
-        metadata: fast_mode_metadata(),
+        metadata,
         results,
     }))
 }
@@ -452,6 +461,8 @@ fn fast_mode_metadata() -> ExecutionMetadata {
         requested_mode: ExecutionMode::Fast,
         actual_mode: ExecutionMode::Fast,
         fallback_reason: None,
+        unread_relations: Vec::new(),
+        empty_relation_matches: BTreeMap::new(),
     }
 }
 
@@ -529,6 +540,8 @@ struct BulkEvaluator<'a> {
     /// The reference interpreter, built on first use, for per-entity relation
     /// aggregation.
     engine: Option<Engine<'a>>,
+    read: Option<&'a HashSet<String>>,
+    binding: RelationBinding,
     /// Expression levels on the stack since the driver's current task began.
     depth: usize,
     /// The level at which a rule's pending rows are deferred to the driver
@@ -598,6 +611,8 @@ impl<'a> BulkEvaluator<'a> {
             scalar_cache: HashMap::new(),
             judgment_cache: HashMap::new(),
             engine: None,
+            read: None,
+            binding: RelationBinding::Strict,
             depth: 0,
             suspend_depth: crate::depth::suspend_depth(),
             visits: 0,
@@ -616,9 +631,12 @@ impl<'a> BulkEvaluator<'a> {
     }
 
     fn engine(&mut self) -> &mut Engine<'a> {
-        let (program, data) = (self.program, self.data);
-        self.engine
-            .get_or_insert_with(|| Engine::new_untraced(program, data))
+        let (program, data, binding) = (self.program, self.data, self.binding);
+        self.engine.get_or_insert_with(|| {
+            let mut engine = Engine::new_untraced(program, data).with_relation_binding(binding);
+            engine.reached_relations = self.read;
+            engine
+        })
     }
 
     /// Evaluate a requested output for the rows in `mask`. When the

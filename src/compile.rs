@@ -2263,7 +2263,7 @@ fn reject_relation_routed_cycles(
         }
         // The frozen relation-member collector treats `only_related` as a
         // leaf. New atom programs use every relation read in their graph;
-        // retain those extra edges without changing legacy cycle verdicts.
+        // keep those extra ordering edges out of the legacy rule order.
         let (_, aggregated_relations) = derived_dependencies(derived);
         for relation in aggregated_relations.difference(&relations) {
             if let Some(dependency) = relation_index(relation) {
@@ -2697,7 +2697,33 @@ fn validate_relation_derivation_graph(program: &ProgramSpec) -> Result<(), Compi
         graph.insert(relation.name.clone(), dependencies);
     }
 
-    detect_relation_cycle(&graph)
+    detect_relation_cycle(&graph)?;
+
+    // The membership walk skips only_related. Check those reads separately
+    // so existing cycle diagnostics and the published rule order stay intact.
+    let mut added_read = false;
+    for relation in &program.relations {
+        let Some(derivation) = &relation.derivation else {
+            continue;
+        };
+        let mut reads = HashSet::new();
+        collect_judgment_dependencies(&derivation.predicate, &mut HashSet::new(), &mut reads);
+        let dependencies = graph.get_mut(&relation.name).expect("derived relation");
+        for read in reads {
+            added_read |= dependencies.insert(read);
+        }
+    }
+    if added_read {
+        detect_relation_cycle(&graph).map_err(|error| match error {
+            CompileError::CyclicRelationDependency { cycle } => {
+                CompileError::CyclicRelationDependency {
+                    cycle: format!("{cycle} (via only_related)"),
+                }
+            }
+            other => other,
+        })?;
+    }
+    Ok(())
 }
 
 /// Depth-first search of the derived-relation graph for a cycle, with an
@@ -2819,6 +2845,42 @@ fn derived_dependencies(derived: &crate::spec::DerivedSpec) -> (HashSet<String>,
         }
     }
     (dependencies, aggregated_relations)
+}
+
+/// Every relation that evaluating `rules` could read, in any version and on any
+/// branch: one that a rule they reach reads, or that the source or predicate of
+/// such a derived relation reads.
+pub(crate) fn relations_reached(program: &ProgramSpec, mut rules: Vec<String>) -> HashSet<String> {
+    let derived = program.derived.iter();
+    let mut unvisited = derived
+        .map(|rule| (rule.name.as_str(), rule))
+        .collect::<HashMap<_, _>>();
+    let mut derivations = program
+        .relations
+        .iter()
+        .filter_map(|relation| Some((relation.name.as_str(), relation.derivation.as_ref()?)))
+        .collect::<HashMap<_, _>>();
+    let mut reached = HashSet::new();
+    while let Some(rule) = rules.pop() {
+        let Some(rule) = unvisited.remove(rule.as_str()) else {
+            continue;
+        };
+        let (dependencies, relations) = derived_dependencies(rule);
+        rules.extend(dependencies);
+        let mut relations = relations.into_iter().collect::<Vec<_>>();
+        while let Some(relation) = relations.pop() {
+            if let Some(derivation) = derivations.remove(relation.as_str()) {
+                let (mut dependencies, mut read) = (HashSet::new(), HashSet::new());
+                collect_judgment_dependencies(&derivation.predicate, &mut dependencies, &mut read);
+                collect_relation_members_from_judgment(&derivation.predicate, &mut read);
+                rules.extend(dependencies);
+                relations.extend(read);
+                relations.extend(derivation.source_relations().map(str::to_string));
+            }
+            reached.insert(relation);
+        }
+    }
+    reached
 }
 
 fn collect_scalar_dependencies(

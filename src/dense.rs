@@ -23,8 +23,9 @@ use crate::lazy::{
 };
 use crate::model::{
     ComparisonOp, DType, Derived, DerivedSemantics, Extreme, Gate, IndexedParameter, JudgmentExpr,
-    JudgmentOutcome, OverPeriodsKind, Period, Program, RelatedValueRef, Rounding, RoundingMode,
-    SCALAR_ENTITY, ScalarExpr, ScalarValue, Term,
+    JudgmentOutcome, OverPeriodsKind, Period, Program, Reads, RelatedValueRef, Rounding,
+    RoundingMode, SCALAR_ENTITY, ScalarExpr, ScalarValue, Term, judgment_reduction,
+    scalar_reduction,
 };
 pub use crate::number::ExactColumn;
 use crate::number::{Fraction, Number, RelatedSum};
@@ -673,11 +674,15 @@ pub enum DenseCompileError {
     #[error("dense compilation does not yet support {0}")]
     Unsupported(String),
     #[error(
-        "over-periods reductions cannot be nested: `{outer}` contains `{inner}` in its argument — reduce over the period axis once"
+        "over-periods reductions cannot be nested: `{outer}` contains `{inner}` in its argument{} — reduce over the period axis once",
+        .through.as_ref().map(|name| format!(", through `{name}`")).unwrap_or_default()
     )]
     NestedOverPeriods {
         outer: &'static str,
         inner: &'static str,
+        /// The rule or derived relation that holds `inner`, when the argument
+        /// reaches it by name.
+        through: Option<String>,
     },
     /// A rule dense evaluates on root rows (a rule of the root entity, a
     /// `Scalar` rule one reaches, or a rule a derived relation's predicate
@@ -1154,6 +1159,20 @@ impl RuleCommencement {
     }
 }
 
+/// Ordinary dense plans enforce commencement at execution (#84), but cannot
+/// switch formulas or enforce an end date. Calculation plans select at start.
+fn dense_version<'a>(
+    rule: &'a Derived,
+    period: Option<&Period>,
+) -> Result<Option<(usize, &'a crate::model::DerivedVersion)>, ()> {
+    match (period, rule.versions.as_slice()) {
+        (_, []) => Ok(None),
+        (Some(period), _) => rule.version_at(period.start).map(Some).ok_or(()),
+        (None, [only]) if only.effective_to.is_none() => Ok(Some((0, only))),
+        (None, _) => Err(()),
+    }
+}
+
 /// Inlined rules obey the same supported version shape as root rules: one
 /// unbounded version, evaluated only after its commencement. A related rule
 /// can change independently of the aggregate that reads it.
@@ -1211,6 +1230,12 @@ struct CompiledDerived {
     /// many periods, so the date cannot be resolved at compile time; it is
     /// enforced per execution instead. `None` for unversioned rules.
     effective_from: Option<NaiveDate>,
+}
+
+/// A single-period replacement for a scalar parameter or an entire indexed table.
+pub enum DenseParameterPin {
+    Scalar(ScalarValue),
+    Table(BTreeMap<i64, ScalarValue>),
 }
 
 #[derive(Clone, Debug)]
@@ -1718,7 +1743,7 @@ impl DenseCompiledProgram {
         batch: DenseBatchSpec,
         outputs: &[String],
     ) -> Result<DenseExecutionResult, EvalError> {
-        self.execute_with::<Number>(period, batch, outputs)
+        self.execute_with::<Number>(period, batch, outputs, HashMap::new())
     }
 
     /// Execute in `f64` arithmetic. Numeric outputs come back as
@@ -1731,7 +1756,50 @@ impl DenseCompiledProgram {
         batch: DenseBatchSpec,
         outputs: &[String],
     ) -> Result<DenseExecutionResult, EvalError> {
-        self.execute_with::<f64>(period, batch, outputs)
+        self.execute_with::<f64>(period, batch, outputs, HashMap::new())
+    }
+
+    /// Execute with call-local replacements for parameter cells. Each replacement
+    /// covers the original windows only. Scalars occupy key zero.
+    pub fn execute_with_pins(
+        &self,
+        period: &Period,
+        batch: DenseBatchSpec,
+        outputs: &[String],
+        mut pins: BTreeMap<String, DenseParameterPin>,
+        use_f64: bool,
+    ) -> Result<DenseExecutionResult, EvalError> {
+        let mut replacements = HashMap::new();
+        for (index, compiled) in self.parameters.iter().enumerate() {
+            let parameter = &compiled.parameter;
+            let id = parameter.id.as_ref().unwrap_or(&parameter.name);
+            let Some(pin) = pins.remove(id) else {
+                continue;
+            };
+            let values = match (parameter.indexed_by.is_some(), pin) {
+                (false, DenseParameterPin::Scalar(value)) => BTreeMap::from([(0, value)]),
+                (true, DenseParameterPin::Table(values)) => values,
+                _ => {
+                    return Err(EvalError::TypeMismatch(format!(
+                        "pin for `{id}` must be {}",
+                        if parameter.indexed_by.is_some() {
+                            "a table"
+                        } else {
+                            "a scalar"
+                        }
+                    )));
+                }
+            };
+            replacements.insert(index, values);
+        }
+        if let Some((id, _)) = pins.pop_first() {
+            return Err(EvalError::UnknownParameter(id));
+        }
+        if use_f64 {
+            self.execute_with::<f64>(period, batch, outputs, replacements)
+        } else {
+            self.execute_with::<Number>(period, batch, outputs, replacements)
+        }
     }
 
     /// Evaluate `outputs` for every row, lazily per row: each node only for the
@@ -1745,11 +1813,13 @@ impl DenseCompiledProgram {
         period: &Period,
         batch: DenseBatchSpec,
         outputs: &[String],
+        pins: HashMap<usize, BTreeMap<i64, ScalarValue>>,
     ) -> Result<DenseExecutionResult, EvalError> {
         let requested = self.resolve_outputs(outputs)?;
         let batch = self.bind_batch(batch)?;
         let row_count = batch.row_count;
         let mut executor: DenseExecutor<'_, N> = DenseExecutor::new(self, period, batch);
+        executor.pins = pins;
         let all = RowMask::all(row_count);
         let mut evaluated = Vec::with_capacity(requested.len());
         for (output, derived_index) in requested {
@@ -2597,9 +2667,14 @@ struct DenseCompiler<'a> {
     pending_fallback_reads: Vec<usize>,
     #[cfg(test)]
     fallback_scans: usize,
+    #[cfg(test)]
+    reduction_visits: (usize, usize),
     /// Expression levels evaluated since compiling last reported them (see
     /// [`crate::depth::count_visits`]).
     visits: usize,
+    /// The rules and derived relations that hold no over-periods reduction and
+    /// read nothing that does (see [`Self::refuse_nested_reduction`]).
+    without_reduction: (HashSet<&'a str>, HashSet<&'a str>),
 }
 
 /// How deep an expression inlined into a relation aggregation may nest.
@@ -2667,7 +2742,72 @@ impl<'a> DenseCompiler<'a> {
             pending_fallback_reads: Vec::new(),
             #[cfg(test)]
             fallback_scans: 0,
+            #[cfg(test)]
+            reduction_visits: (0, 0),
             visits: 0,
+            without_reduction: Default::default(),
+        })
+    }
+
+    /// Refuse a reduction whose argument reaches another: in a condition, in a
+    /// related expression, or through the rules and relations it reads (#71). An
+    /// argument is evaluated in each period alone, where a reduction has no
+    /// periods to reduce. A walk that finds none leaves every rule and relation
+    /// it passed in `without_reduction`, so a program is walked once.
+    fn refuse_nested_reduction(
+        &mut self,
+        outer: OverPeriodsKind,
+        argument: &ScalarExpr,
+    ) -> Result<(), DenseCompileError> {
+        let program = self.program;
+        let mut reads = Reads::default();
+        let mut found = scalar_reduction(argument, &mut reads);
+        let mut through = None;
+        while found.is_none() {
+            if let Some(name) = reads.rules.pop() {
+                let Some((name, rule)) = program.derived.get_key_value(name) else {
+                    continue;
+                };
+                if !self.without_reduction.0.insert(name) {
+                    continue;
+                }
+                #[cfg(test)]
+                {
+                    self.reduction_visits.0 += 1;
+                }
+                // Leave version errors to the compiler in requested output order.
+                let Ok(version) = dense_version(rule, self.calculation_period.as_ref()) else {
+                    continue;
+                };
+                let formula = version.map_or(&rule.semantics, |(_, v)| &v.semantics);
+                through = Some(rule.id.as_deref().unwrap_or(name));
+                found = match formula {
+                    DerivedSemantics::Scalar(expr) => scalar_reduction(expr, &mut reads),
+                    DerivedSemantics::Judgment(expr) => judgment_reduction(expr, &mut reads),
+                };
+            } else if let Some(name) = reads.relations.pop() {
+                let Some((name, relation)) = program.relations.get_key_value(name) else {
+                    continue;
+                };
+                if let Some(derivation) = &relation.derivation
+                    && self.without_reduction.1.insert(name)
+                {
+                    #[cfg(test)]
+                    {
+                        self.reduction_visits.1 += 1;
+                    }
+                    reads.relations.extend(derivation.source_relations());
+                    through = Some(name);
+                    found = judgment_reduction(&derivation.predicate, &mut reads);
+                }
+            } else {
+                return Ok(());
+            }
+        }
+        Err(DenseCompileError::NestedOverPeriods {
+            outer: outer.as_call_name(),
+            inner: found.map_or("", OverPeriodsKind::as_call_name),
+            through: through.map(str::to_string),
         })
     }
 
@@ -2873,61 +3013,39 @@ impl<'a> DenseCompiler<'a> {
             self.program.derived.get(name).ok_or_else(|| {
                 DenseCompileError::Unsupported(format!("unknown derived `{name}`"))
             })?;
-        // Since #84 stopped discarding commencement dates, every declared derived rule carries
-        // at least one version, so rejecting all versioned rules here would reject the whole
-        // corpus. The single unbounded version — the shape #84 restored — is compiled directly
-        // and its commencement enforced at execution time. Genuinely multi-version or
-        // end-bounded rules still need per-period selection the dense plan cannot express, and
-        // are still routed to the generic API.
-        // A calculation plan instead selects the version in force at the
-        // calculation start, whatever the rule's version count, and records it.
-        let versioned_semantics = if let Some(period) = &self.calculation_period {
-            if derived.versions.is_empty() {
-                self.selected_versions
-                    .push(SelectedVersion::UnversionedDerived {
-                        name: derived.name.clone(),
-                        id: derived.id.clone(),
-                    });
-                None
-            } else {
-                let (version_index, version) =
-                    derived.version_at(period.start).ok_or_else(|| {
-                        DenseCompileError::from(EvalError::MissingDerivedFormulaVersion {
-                            derived: name.to_string(),
-                            at: period.start,
-                        })
-                    })?;
-                self.selected_versions.push(SelectedVersion::Derived {
+        let period = self.calculation_period.as_ref();
+        let version = dense_version(derived, period).map_err(|()| match period {
+            Some(period) => DenseCompileError::from(EvalError::MissingDerivedFormulaVersion {
+                derived: name.to_string(),
+                at: period.start,
+            }),
+            None => DenseCompileError::Unsupported(format!(
+                "versioned derived formulas in `{name}`; use generic API execution"
+            )),
+        })?;
+        if period.is_some() {
+            self.selected_versions.push(match version {
+                None => SelectedVersion::UnversionedDerived {
+                    name: derived.name.clone(),
+                    id: derived.id.clone(),
+                },
+                Some((version_index, version)) => SelectedVersion::Derived {
                     name: derived.name.clone(),
                     id: derived.id.clone(),
                     version_index,
                     effective_from: version.effective_from,
                     effective_to: version.effective_to,
-                });
-                Some((&version.semantics, version.effective_from))
-            }
-        } else {
-            match derived.versions.as_slice() {
-                [] => None,
-                [only] if only.effective_to.is_none() => {
-                    Some((&only.semantics, only.effective_from))
-                }
-                _ => {
-                    return Err(DenseCompileError::Unsupported(format!(
-                        "versioned derived formulas in `{name}`; use generic API execution"
-                    ))
-                    .into());
-                }
-            }
-        };
+                },
+            });
+        }
         if derived.entity != self.root_entity && derived.entity != SCALAR_ENTITY {
             return Err(self
                 .cross_entity_dependency(name, name, &derived.entity)
                 .into());
         }
 
-        let (source_semantics, effective_from) = match versioned_semantics {
-            Some((semantics, from)) => (semantics, Some(from)),
+        let (source_semantics, effective_from) = match version {
+            Some((_, version)) => (&version.semantics, Some(version.effective_from)),
             None => (&derived.semantics, None),
         };
 
@@ -3444,6 +3562,7 @@ impl<'a> DenseCompiler<'a> {
                 Err(DenseCompileError::Unsupported(NO_MATCH_OUTSIDE_IF.to_string()).into())
             }
             ScalarExpr::OverPeriods { kind, value, n } => {
+                self.refuse_nested_reduction(*kind, value)?;
                 let value = self.compile_scalar_expr(derived_name, value)?;
                 let n = n
                     .as_ref()
@@ -3456,6 +3575,7 @@ impl<'a> DenseCompiler<'a> {
                     return Err(DenseCompileError::NestedOverPeriods {
                         outer: kind.as_call_name(),
                         inner: inner.as_call_name(),
+                        through: None,
                     }
                     .into());
                 }
@@ -3889,10 +4009,13 @@ impl<'a> DenseCompiler<'a> {
             ScalarExpr::SingleRelated { relation, .. } => Err(DenseCompileError::Unsupported(
                 format!("only over relation `{relation}` nested inside a related expression"),
             )),
-            ScalarExpr::OverPeriods { kind, .. } => Err(DenseCompileError::Unsupported(format!(
-                "over-periods reduction `{}` nested inside a related expression",
-                kind.as_call_name()
-            ))),
+            ScalarExpr::OverPeriods { kind, value, .. } => {
+                self.refuse_nested_reduction(*kind, value)?;
+                Err(DenseCompileError::Unsupported(format!(
+                    "over-periods reduction `{}` nested inside a related expression",
+                    kind.as_call_name()
+                )))
+            }
         }
     }
 
@@ -4108,10 +4231,13 @@ impl<'a> DenseCompiler<'a> {
                     "current-entity derived relation predicates cannot use only over relation `{relation}`"
                 )))
             }
-            ScalarExpr::OverPeriods { kind, .. } => Err(DenseCompileError::Unsupported(format!(
-                "over-periods reduction `{}` nested inside a current-entity related expression",
-                kind.as_call_name()
-            ))),
+            ScalarExpr::OverPeriods { kind, value, .. } => {
+                self.refuse_nested_reduction(*kind, value)?;
+                Err(DenseCompileError::Unsupported(format!(
+                    "over-periods reduction `{}` nested inside a current-entity related expression",
+                    kind.as_call_name()
+                )))
+            }
         }
     }
 
@@ -5238,6 +5364,7 @@ fn negate(mut values: Vec<JudgmentOutcome>) -> Vec<JudgmentOutcome> {
 
 struct DenseExecutor<'a, N: DenseNum> {
     program: &'a DenseCompiledProgram,
+    pins: HashMap<usize, BTreeMap<i64, ScalarValue>>,
     period: &'a Period,
     batch: DenseBoundBatch,
     scalar_cache: Vec<Option<DerivedColumn<DenseColumn>>>,
@@ -5329,6 +5456,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
     fn new(program: &'a DenseCompiledProgram, period: &'a Period, batch: DenseBoundBatch) -> Self {
         Self {
             program,
+            pins: HashMap::new(),
             period,
             scalar_cache: (0..program.derived.len()).map(|_| None).collect(),
             judgment_cache: (0..program.derived.len()).map(|_| None).collect(),
@@ -5665,6 +5793,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
                 let live = mask.without(&errors)?;
                 let column = lookup_parameter_dense::<N>(
                     &self.program.parameters[*parameter],
+                    self.pins.get(parameter),
                     &keys,
                     &live,
                     self.program.law_period(self.period),
@@ -6429,6 +6558,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
                 let live = mask.without(&errors)?;
                 let column = lookup_parameter_dense::<N>(
                     &self.program.parameters[*parameter],
+                    self.pins.get(parameter),
                     &keys,
                     &live,
                     self.program.law_period(self.period),
@@ -7042,6 +7172,7 @@ impl<'a, N: DenseNum> LifetimeExecutor<'a, N> {
                 if !self.invariant_count_context {
                     let column = lookup_parameter_dense::<N>(
                         parameter,
+                        None,
                         &keys,
                         &live,
                         self.program
@@ -7057,6 +7188,7 @@ impl<'a, N: DenseNum> LifetimeExecutor<'a, N> {
                     let mut lookup = RowErrors::new();
                     per_period.push(lookup_parameter_dense::<N>(
                         parameter,
+                        None,
                         &keys,
                         &live,
                         self.program.law_period(executor.period),
@@ -7724,7 +7856,7 @@ fn dense_value_label(column: &DenseColumn, row: usize) -> String {
 /// `sum_over_periods(max_over_periods(x))` and similar: a reduction consumes the
 /// period axis, so nesting another in its argument is meaningless. This walks
 /// the compiled tree structurally; a reduction reached only through a `Derived`
-/// reference is not flagged here (it still errors safely at run time), because
+/// reference is not flagged here (`refuse_nested_reduction` refused it), because
 /// that transitive check needs the whole compiled program, not one expression.
 fn nested_over_periods_kind(expr: &CompiledScalarExpr) -> Option<OverPeriodsKind> {
     match expr {
@@ -8100,6 +8232,7 @@ fn table_kind(values: &std::collections::BTreeMap<i64, ScalarValue>) -> TableKin
 /// key and a missing cell fail their row, as on the explain path.
 fn lookup_parameter_dense<N: DenseNum>(
     compiled: &CompiledParameter,
+    pin: Option<&BTreeMap<i64, ScalarValue>>,
     keys: &DenseColumn,
     live: &RowMask,
     period: &Period,
@@ -8108,7 +8241,8 @@ fn lookup_parameter_dense<N: DenseNum>(
     let parameter = &compiled.parameter;
     let len = keys.len();
     let selected = parameter.version_at(period.start);
-    let version = selected.map(|(_, version)| version);
+    // A pin changes cells only where a version already exists.
+    let cells = selected.map(|(_, version)| pin.unwrap_or(&version.values));
     let texts = selected.map(|(index, _)| &compiled.texts[index]);
     let lookup = |row: usize| -> Result<&ScalarValue, EvalError> {
         let Some(key) = index_at(keys, row) else {
@@ -8117,18 +8251,17 @@ fn lookup_parameter_dense<N: DenseNum>(
                 parameter.name
             )));
         };
-        version
-            .and_then(|version| version.values.get(&key))
+        cells
+            .and_then(|cells| cells.get(&key))
             .ok_or_else(|| EvalError::MissingParameterValue {
                 parameter: parameter.name.clone(),
                 key,
                 at: period.start,
             })
     };
-    // Each row records its own failure: a lookup's, or a value of the wrong
-    // kind for the table.
     Ok(
-        match version.map_or(TableKind::Numeric, |version| table_kind(&version.values)) {
+        // Each row records its own failure: a lookup or a value of the wrong kind.
+        match cells.map_or(TableKind::Numeric, table_kind) {
             TableKind::Integer => {
                 let mut values = filled_rows(len, 0)?;
                 for row in live.rows() {
@@ -8155,6 +8288,9 @@ fn lookup_parameter_dense<N: DenseNum>(
                 let mut values = filled_rows(len, empty_text())?;
                 for row in live.rows() {
                     match lookup(row) {
+                        Ok(ScalarValue::Text(text)) if pin.is_some() => {
+                            values[row] = Arc::from(text.as_str());
+                        }
                         // The compiled table's shared text for the same key.
                         Ok(ScalarValue::Text(_)) => {
                             if let Some(text) = index_at(keys, row)
@@ -8511,6 +8647,111 @@ fn compare_dense<N: DenseNum>(
         }
     }
     Ok(outcomes)
+}
+
+#[cfg(test)]
+#[test]
+fn lifetime_judgment_propagates_unknown() {
+    use JudgmentOutcome::{NotHolds, Undetermined};
+
+    let artifact = CompiledProgramArtifact::from_rulespec_str(
+        r#"
+format: rulespec/v1
+rules:
+  - name: eligible
+    kind: derived
+    entity: Worker
+    dtype: Judgment
+    period: Month
+    versions:
+      - effective_from: '2000-01-01'
+        formula: sum_over_periods(earnings) > 0
+  - name: qualifies
+    kind: derived
+    entity: Worker
+    dtype: Judgment
+    period: Month
+    versions:
+      - effective_from: '2000-01-01'
+        formula: eligible and sum_over_periods(earnings) > 10
+"#,
+    )
+    .unwrap();
+    let program = DenseCompiledProgram::from_artifact(&artifact, Some("Worker")).unwrap();
+    let periods = [Period::month(2001, 1), Period::month(2001, 2)];
+    let bound = periods
+        .iter()
+        .map(|_| {
+            program
+                .bind_batch(DenseBatchSpec {
+                    row_count: 2,
+                    inputs: HashMap::from([("earnings".into(), DenseColumn::Integer(vec![6, 5]))]),
+                    relations: HashMap::new(),
+                })
+                .unwrap()
+        })
+        .collect();
+    let mut executor = LifetimeExecutor::<Number>::new(&program, &periods, bound, 2);
+    let all = RowMask::all(2);
+    // Dense comparisons only yield yes or no. Supply unknown at the derived
+    // judgment boundary so the real lifetime gate must resolve both cases.
+    executor.judgment_cache[program.derived_index["eligible"]] = Some(DerivedColumn {
+        values: vec![Undetermined; 2],
+        computed: all.clone(),
+        errors: RowErrors::new(),
+    });
+    let (values, errors) = executor
+        .evaluate_judgment(program.derived_index["qualifies"], &all)
+        .unwrap();
+    assert!(errors.is_empty());
+    assert_eq!(values, [Undetermined, NotHolds]);
+}
+
+#[cfg(test)]
+#[test]
+fn shared_reduction_arguments_visit_each_rule_and_relation_once() {
+    for length in [16, 64, 256] {
+        let mut text = String::from(
+            "format: rulespec/v1
+rules:
+  - {name: members, kind: data_relation, data_relation: {arity: 2, arguments: [Person, Household]}}
+",
+        );
+        let mut source = String::from("members");
+        let mut value = String::from("pay");
+        for i in 1..=length {
+            text += &format!(
+                "  - {{name: group{i}, kind: derived_relation, derived_relation: {{arity: 2,
+     source_relation: {source}, entity: Group{i}, member_relation: member{i},
+     slot_entities: [Person, Household]}},
+     versions: [{{effective_from: 1960-01-01, formula: age >= 18}}]}}
+  - {{name: r{i}, kind: derived, entity: Household, dtype: Money, period: Year,
+     effective_from: 1960-01-01, formula: {value}}}
+"
+            );
+            source = format!("group{i}");
+            value = format!("r{i}");
+        }
+        let artifact = CompiledProgramArtifact::from_rulespec_str(&text).unwrap();
+        let program = artifact.program.to_program().unwrap();
+        let mut compiler = DenseCompiler::new(&program, "Household".into()).unwrap();
+        let argument = ScalarExpr::Derived(value);
+        let count = ScalarExpr::CountRelated {
+            relation: source,
+            current_slot: 1,
+            related_slot: 0,
+            where_clause: None,
+        };
+        for _ in 0..length {
+            compiler
+                .refuse_nested_reduction(OverPeriodsKind::Sum, &count)
+                .unwrap();
+            compiler
+                .refuse_nested_reduction(OverPeriodsKind::Sum, &argument)
+                .unwrap();
+        }
+        assert_eq!(compiler.reduction_visits, (length, length));
+    }
 }
 
 #[cfg(test)]

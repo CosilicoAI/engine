@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterable, Literal
 
@@ -67,6 +68,10 @@ class DenseRelationBatch:
     offsets: np.ndarray
     inputs: dict[str, np.ndarray]
     related_row_count: int | None = None
+
+
+PinNumber = int | Decimal | str
+ParameterPins = dict[str, PinNumber | dict[int, PinNumber]]
 
 
 LifetimeBatch = (
@@ -324,8 +329,20 @@ class CompiledDenseProgram:
         relations: dict[str, DenseRelationBatch] | None = None,
         outputs: list[str] | None = None,
         row_count: int | None = None,
+        pins: ParameterPins | None = None,
     ) -> dict[str, Any]:
         """Execute one period's batch in exact Decimal arithmetic.
+
+        ``pins`` maps parameter IDs to integers, Decimals, decimal strings
+        or whole replacement tables keyed by integer. For example,
+        ``pins={"us:policies/example#rate": Decimal("0.2")}``. Each pin
+        applies only to this call and preserves the parameter's effective
+        dates. Use the name for a parameter without an ID.
+        An ID that no rule of this compiled program reads raises
+        ``ValueError``, even if the module declares it. Only a parameter
+        written as literals or as a table can be pinned, not one with a
+        computed formula. Pin values are numbers, so a text, date or
+        true/false parameter can't be pinned to a value of its own kind.
 
         ``row_count`` states how many root rows the batch has. It must agree
         with every supplied root column and with each relation's offsets, and
@@ -345,6 +362,7 @@ class CompiledDenseProgram:
             relations,
             outputs,
             row_count,
+            pins,
         )
 
     def execute_f64(
@@ -357,11 +375,12 @@ class CompiledDenseProgram:
         relations: dict[str, DenseRelationBatch] | None = None,
         outputs: list[str] | None = None,
         row_count: int | None = None,
+        pins: ParameterPins | None = None,
     ) -> dict[str, Any]:
         """Execute in f64 arithmetic (faster; floating-point rounding).
 
         Intended for microsimulation-style batch workloads; exact legal
-        determinations should use :meth:`execute`. ``row_count`` is as for
+        determinations should use :meth:`execute`. ``row_count`` and ``pins`` are as for
         :meth:`execute`.
         """
         return self._run(
@@ -373,6 +392,7 @@ class CompiledDenseProgram:
             relations,
             outputs,
             row_count,
+            pins,
         )
 
     def execute_lifetime_f64(
@@ -441,6 +461,7 @@ class CompiledDenseProgram:
         relations: dict[str, DenseRelationBatch] | None,
         outputs: list[str] | None,
         row_count: int | None,
+        pins: ParameterPins | None,
     ) -> dict[str, Any]:
         prepared_inputs = {name: np.asarray(values) for name, values in inputs.items()}
         prepared_relations = None
@@ -454,4 +475,5 @@ class CompiledDenseProgram:
             prepared_relations,
             outputs,
             row_count=row_count,
+            **({"pins": pins} if pins else {}),
         )

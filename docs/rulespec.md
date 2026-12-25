@@ -260,12 +260,45 @@ The [self-contained request](../schemas/execution-request.v1.schema.json),
 [response](../schemas/execution-response.v1.schema.json) schemas describe this
 wire contract.
 
+Two modules can each declare a separate `member_of_household`. Strict binding
+checks an empty read wherever the program accepts direct records, after
+combining direct and derived tuples. **Any record under the name being read
+exempts that relation**, even a record for another
+household in another year. A derived relation is also exempt if any record
+names a source at any depth, since a filter can reject every candidate.
+Each source read still has its own name check.
+
+For a nonexempt read the engine looks for a record covering
+the period and matching every bound ID under another relation with the same
+short name and arity. It pairs slots by entity kind in occurrence order, or
+by position when kinds are undeclared. It strips `<target>#relation.` only
+for a valid RuleSpec module target. Targets can be in different jurisdictions.
+
+- If no formula reachable from the requested outputs reads the other relation,
+  the request fails and names both relations.
+- If both relations are reachable, each keeps its own answer.
+  `metadata.empty_relation_matches` maps the name read as empty to a sorted
+  list of matching namesakes. The CLI warns on stderr for each pair
+  (`empty_relation_match`).
+
+Only reads that actually run trigger this check. Reachability considers every
+branch and version, including those that did not run. For example, if a rule
+counts A on the taken branch and B on the other, matching records only in B
+give a count of zero for A and a warning.
+
+`metadata.unread_relations` lists supplied names that no formula reachable
+from the requested outputs reads. The CLI warns on stderr for each name
+(`unread_relation_records`). These tuples can still determine which member
+instances receive an output. Both metadata fields are omitted when empty.
+
 New served responses always echo the binding policy. When reading a historical
 response without `metadata.relation_binding`, the policy remains unknown; the
 reader must not infer that strict validation occurred. Lower-level bulk execution
 that bypasses dataset binding likewise omits the policy.
 
-Callers migrating an existing dataset can explicitly select lenient binding:
+Programs using relation atoms, `exists` or path sources require strict binding.
+Other programs can use lenient binding during migration. Lenient binding skips
+the empty-read check and can run in fast mode without forcing a fallback.
 
 ```sh
 axiom-rules-engine run --relation-binding lenient < request.json
