@@ -2912,14 +2912,29 @@ impl<'a> Engine<'a> {
             JudgmentExpr::ExactlyOne(items) => {
                 self.gate(Gate::ExactlyOne, items, entity_id, period, relation_context)
             }
-            JudgmentExpr::Not(item) => Ok(
-                match self.eval_judgment_expr_inner(item, entity_id, period, relation_context)? {
-                    JudgmentOutcome::Holds => JudgmentOutcome::NotHolds,
-                    JudgmentOutcome::NotHolds => JudgmentOutcome::Holds,
-                    JudgmentOutcome::Undetermined => JudgmentOutcome::Undetermined,
-                },
-            ),
+            JudgmentExpr::Not(item) => {
+                self.negated_judgment(item, entity_id, period, relation_context)
+            }
         }
+    }
+
+    /// Evaluate `not item`. A rule read under `not` admits nobody, so it stays
+    /// an ordinary dependency only. The local stays outside `judgment_node`.
+    fn negated_judgment(
+        &mut self,
+        item: &'a JudgmentExpr,
+        entity_id: &str,
+        period: &Period,
+        relation_context: Option<RelationEvalContext<'_>>,
+    ) -> Eval<JudgmentOutcome> {
+        let start = self.predicate_reads.len();
+        let outcome = self.eval_judgment_expr_inner(item, entity_id, period, relation_context)?;
+        self.predicate_reads.truncate(start);
+        Ok(match outcome {
+            JudgmentOutcome::Holds => JudgmentOutcome::NotHolds,
+            JudgmentOutcome::NotHolds => JudgmentOutcome::Holds,
+            JudgmentOutcome::Undetermined => JudgmentOutcome::Undetermined,
+        })
     }
 
     fn gate(
@@ -3607,11 +3622,43 @@ impl<'a> Engine<'a> {
                 .derived_members(relation, current_id, period)?
                 .binary_search_by(|candidate| candidate.as_str().cmp(related_id))
                 .is_ok();
+        if derived {
+            self.read_admitting_rules(relation, current_id, related_id, period);
+        }
         if !direct && !derived {
             let bound = [(current_slot, current_id), (related_slot, related_id)];
             self.check_name(relation, current_id, &bound, period)?;
         }
         Ok(direct || derived)
+    }
+
+    /// A predicate that finds `member_id` in the derived relation `relation`
+    /// reads the rules that admitted it there. Without a derived member there
+    /// is no row, and nothing is added.
+    fn read_admitting_rules(
+        &mut self,
+        relation: &str,
+        anchor_id: &str,
+        member_id: &str,
+        period: &Period,
+    ) {
+        let depth = self.active_evaluations.len();
+        if !self.tracing
+            || self
+                .member_captures
+                .last()
+                .is_none_or(|(_, capture_depth, _)| *capture_depth != depth)
+        {
+            return;
+        }
+        // Members are admitted in the sorted order of their candidates.
+        if let Some(rows) = self
+            .admissions
+            .get(&members_key(relation, anchor_id, period))
+            && let Ok(row) = rows.binary_search_by(|row| row.member_id.as_str().cmp(member_id))
+        {
+            self.predicate_reads.extend_from_slice(&rows[row].rules);
+        }
     }
 
     /// An atom fixes every slot, rather than selecting only the two slots
@@ -3657,7 +3704,7 @@ impl<'a> Engine<'a> {
                     derivation.related_slot
                 ))
             })?;
-            return Ok(self
+            let contains = self
                 .related_entity_ids(
                     relation,
                     derivation.current_slot,
@@ -3666,7 +3713,9 @@ impl<'a> Engine<'a> {
                     period,
                 )?
                 .binary_search_by(|candidate| candidate.as_str().cmp(related_id))
-                .is_ok());
+                .is_ok();
+            self.read_admitting_rules(relation, current_id, related_id, period);
+            return Ok(contains);
         }
         let Some(first_id) = ids.first() else {
             return Err(EvalError::TypeMismatch(format!(

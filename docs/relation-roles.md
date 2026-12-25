@@ -482,9 +482,14 @@ over determined ids, which #215 section 7 shows sound.
     list gives the public rule key, evaluated entity id and any available
     `source`, `source_url` and `corpus_citation_path`. Only the successful
     alternative of an `or` or the successful witness of an `exists` contributes
-    rules. A predicate using only inline facts has an empty list. Ordinary
-    dependencies still include failed attempts. Direct tuples do not create
-    admissions. The field is omitted when empty.
+    rules. An atom or a membership test that finds the member in another
+    derived relation contributes the rules that admitted it there. An empty
+    list means that no named rule admitted the member by holding or by being
+    read for a value. Rules read under `not` or inside an aggregate are only in
+    the ordinary dependencies, which also include failed attempts. The rules
+    that admitted a member to a derived source relation, a path step or the
+    relation an `exists` searches are not repeated here. Direct tuples do not
+    create admissions. `relation_members` is omitted when empty.
   - **Evaluated path.** Recorded as it is evaluated.
   - **Skipped path** (`record_skipped_*`).
     - A skipped read of `anchor` or `candidate` is recorded at that term's id.

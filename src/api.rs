@@ -210,7 +210,9 @@ pub struct TraceRelationMember {
     pub relation: String,
     pub anchor_id: String,
     pub member_id: String,
-    /// Named rules read by the admitting predicate. Empty for inline facts.
+    /// Named rules that admitted the member, by holding or by being read for a
+    /// value. Empty when no named rule did. Rules read under `not` or inside an
+    /// aggregate are only in the ordinary dependencies.
     pub rules: Vec<TraceAdmissionRule>,
 }
 

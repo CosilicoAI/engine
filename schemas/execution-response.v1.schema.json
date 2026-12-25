@@ -967,7 +967,7 @@
           "type": "string"
         },
         "rules": {
-          "description": "Named rules read by the admitting predicate. Empty for inline facts.",
+          "description": "Named rules that admitted the member, by holding or by being read for a\nvalue. Empty when no named rule did. Rules read under `not` or inside an\naggregate are only in the ordinary dependencies.",
           "items": {
             "$ref": "#/$defs/TraceAdmissionRule"
           },

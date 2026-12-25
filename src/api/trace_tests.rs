@@ -251,7 +251,7 @@ fn household_members_cite_only_the_admitting_provision() {
     // Even-numbered people live in h. p0 qualifies under both provisions,
     // p2 only under the second, and p4 under neither.
     let mut batch = request(&[2, 0, 1, 0, 0], &[&["size"], &["has_members"]]);
-    for (name, threshold, section) in [("first", 1, "a"), ("second", 0, "b")] {
+    for (name, threshold, section) in [("first", 1, "a"), ("second", 0, "b"), ("third", 2, "c")] {
         batch.program.derived.push(
             serde_json::from_value(json!({
                 "name": name, "entity": "Person", "dtype": "judgment", "unit": null,
@@ -316,6 +316,77 @@ fn household_members_cite_only_the_admitting_provision() {
                         "corpus_citation_path": format!("us/statute/{section}")}]})
                 });
             assert_eq!(node["relation_members"], json!(expected), "{node}");
+        }
+    }
+
+    // Each predicate filters the same people. An atom and a membership test
+    // over `eligible` take over the rules that admitted the member there. A
+    // rule under `not` and a failed alternative of `exactly_one` admit nobody.
+    let named = |name: &str| json!({"kind": "derived", "name": name});
+    let not = |item: Value| json!({"kind": "not", "item": item});
+    let through_eligible = json!({"p0": ["first"], "p2": ["second"]});
+    let second_only = json!({"p2": ["second"]});
+    for (predicate, expected) in [
+        (
+            json!({"kind": "relation_atom", "relation": "eligible",
+                "terms": ["candidate", "anchor"]}),
+            &through_eligible,
+        ),
+        (
+            json!({"kind": "relation_member", "relation": "eligible",
+                "current_slot": 1, "related_slot": 0}),
+            &through_eligible,
+        ),
+        (
+            json!({"kind": "and", "items": [named("second"), not(named("first"))]}),
+            &second_only,
+        ),
+        (
+            json!({"kind": "and", "items": [named("second"),
+                not(json!({"kind": "or", "items": [named("first"), named("third")]}))]}),
+            &second_only,
+        ),
+        (
+            json!({"kind": "exactly_one", "items": [named("first"), named("second")]}),
+            &second_only,
+        ),
+    ] {
+        let mut filtered = batch.clone();
+        filtered.program.relations.push(
+            serde_json::from_value(json!({
+                "name": "filtered", "arity": 2, "slot_entities": ["Person", "Household"],
+                "derivation": {"source_relation": "member", "current_slot": 1, "related_slot": 0,
+                    "slot_entities": ["Person", "Household"], "predicate": predicate}
+            }))
+            .unwrap(),
+        );
+        let size = filtered
+            .program
+            .derived
+            .iter_mut()
+            .find(|rule| rule.name == "size")
+            .unwrap();
+        *size = serde_json::from_value(json!({
+            "name": "size", "entity": "Household", "dtype": "integer", "unit": null,
+            "semantics": "scalar", "expr": {"kind": "count_related", "relation": "filtered",
+                "current_slot": 1, "related_slot": 0}
+        }))
+        .unwrap();
+        for depth in [usize::MAX, 1] {
+            let response =
+                crate::depth::with_suspend_depth(depth, || execute_request(filtered.clone()))
+                    .unwrap();
+            let trace = json!(response.results[0].trace);
+            let mut admitted = BTreeMap::new();
+            for row in trace["size"]["relation_members"].as_array().unwrap() {
+                assert_eq!(row["relation"], "filtered");
+                let rules = row["rules"].as_array().unwrap();
+                admitted.insert(
+                    row["member_id"].as_str().unwrap(),
+                    rules.iter().map(|rule| &rule["rule"]).collect::<Vec<_>>(),
+                );
+            }
+            assert_eq!(&json!(admitted), expected, "{predicate} at depth {depth}");
         }
     }
 
