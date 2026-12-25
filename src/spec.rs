@@ -2314,7 +2314,7 @@ impl ScalarExprSpec {
                 Self::DaysBetween { from, to } => from.measure(names) + to.measure(names),
                 Self::OnlyRelated {
                     relation, value, ..
-                } => names.relation(relation) + related(value, names),
+                } => Size::text(relation) + related(value, names),
                 Self::CountRelated {
                     relation,
                     where_clause,
@@ -2692,7 +2692,7 @@ impl JudgmentExprSpec {
             Self::RelationMember { relation, .. } => one + names.relation(relation),
             Self::SameEntity { .. } => one,
             Self::RelationAtom { relation, terms } => {
-                names.relation(relation) + Size::atom_terms(terms.len())
+                Size::text(relation) + Size::atom_terms(terms.len())
             }
             Self::Exists {
                 relation,
