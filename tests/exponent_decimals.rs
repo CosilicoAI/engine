@@ -317,22 +317,64 @@ fn a_quoted_cell_with_an_exponent_follows_the_dtype() {
     assert_eq!(cells(&parameter("", quoted)).unwrap(), read("decimal"));
 }
 
-/// Without quotes there is no text to keep: YAML has read a number. It spells
-/// `1e3` as `1000.0`, which a `Text` table takes as it takes a bare `1000`.
-/// One that it spells with an exponent was refused before the engine read
-/// exponents, and still is.
 #[test]
-fn a_text_cell_without_quotes_is_the_number_that_yaml_reads() {
+fn text_cells_keep_the_yaml_string() {
+    let values = "values: { 1: '100', 2: '007', 3: \"1.50\", 4: '2025-01-01', 5: A1, 6: 'true' }";
+    for dtype in ["Text", "text", "String", "string"] {
+        let map = cells(&parameter(&format!("    dtype: {dtype}\n"), values)).unwrap();
+        for (key, value) in [
+            ("1", "100"),
+            ("2", "007"),
+            ("3", "1.50"),
+            ("4", "2025-01-01"),
+            ("5", "A1"),
+            ("6", "true"),
+        ] {
+            assert_eq!(map[key], json!({"kind": "text", "value": value}), "{dtype}");
+        }
+    }
+}
+
+#[test]
+fn other_tables_and_standalone_versions_keep_their_inference() {
+    let values = "values: { 1: '007', 2: '1.50', 3: '2025-01-01', 4: '1E2', 5: true }";
+    let mut expected = json!({
+        "1": {"kind": "integer", "value": 7},
+        "2": {"kind": "decimal", "value": "1.50"},
+        "3": {"kind": "date", "value": "2025-01-01"},
+        "4": {"kind": "decimal", "value": "1E2"},
+        "5": {"kind": "bool", "value": true},
+    });
+    for dtype in ["", "    dtype: Rate\n"] {
+        assert_eq!(cells(&parameter(dtype, values)).unwrap(), expected);
+    }
+    // The enclosing rule resolves exponents, so a standalone version keeps them as text.
+    let version: axiom_rules_engine::rulespec::RuleVersion = serde_yaml::from_str(values).unwrap();
+    expected["4"]["kind"] = json!("text");
+    assert_eq!(serde_json::to_value(version.values).unwrap(), expected);
+}
+
+#[test]
+fn leading_zeroes_distinguish_codes() {
+    let module = CODES.replace("'1E2', 2: '10E1'", "'007', 2: '7'");
+    for mode in ["explain", "fast"] {
+        let inputs = json!({"district": {"kind": "text", "value": "007"}});
+        let result = outputs(mode, &module, inputs, &["same_code", "in_first"]).unwrap();
+        assert_eq!(result["same_code"]["outcome"], "not_holds");
+        assert_eq!(result["in_first"]["outcome"], "holds");
+    }
+}
+
+#[test]
+fn a_text_cell_must_be_a_yaml_string() {
     let text = |values: &str| cells(&parameter("    dtype: Text\n", values));
-    assert_eq!(
-        text("values: { 1: 1E2, 2: 1e3, 3: 1000, 4: '1e3' }").unwrap(),
-        json!({
-            "1": {"kind": "decimal", "value": "100.0"},
-            "2": {"kind": "decimal", "value": "1000.0"},
-            "3": {"kind": "integer", "value": 1000},
-            "4": {"kind": "text", "value": "1e3"},
-        })
-    );
+    for bare in ["100", "1.5", "1e3", "true", "null", "[]", "{}"] {
+        let error = text(&format!("values: {{ 1: 'A1', 2: {bare} }}")).unwrap_err();
+        assert!(
+            error.contains("cell 2") && error.contains("quotes"),
+            "{error}"
+        );
+    }
     for (bare, spelled) in [("1e-7", "1e-7"), ("0.0000001", "1e-7"), ("1E+20", "1e20")] {
         let values = format!("values: {{ 1: 'A1', 2: {bare} }}");
         let error = text(&values).unwrap_err();

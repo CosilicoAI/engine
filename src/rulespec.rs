@@ -1507,7 +1507,7 @@ pub struct RuleDefinition {
     pub effective_to: Option<NaiveDate>,
     #[serde(default, deserialize_with = "deserialize_optional_string_like")]
     pub formula: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_versions")]
     pub versions: Vec<RuleVersion>,
     /// `input`, `boundary_dtype`, `rows`, `columns` and `allow_gaps` belong to
     /// `kind: interval_table`. On every other kind they are keys the reader
@@ -1545,7 +1545,8 @@ impl<'de> Deserialize<'de> for RuleDefinition {
         rule.keys = keys;
         rule.read_interval_table()
             .map_err(serde::de::Error::custom)?;
-        rule.read_exponents().map_err(serde::de::Error::custom)?;
+        rule.read_cells_and_exponents()
+            .map_err(serde::de::Error::custom)?;
         Ok(rule)
     }
 }
@@ -1570,32 +1571,26 @@ impl RuleDefinition {
         Ok(())
     }
 
-    /// Read a number with an exponent (#42) by the rule's `dtype`, which its
-    /// cells and formulas were read without. In a `Text` rule the cell
-    /// `'1E2'` is a code and stays text. In any other rule it is the number
-    /// 100, as `'100'` is, and so is a formula that is only that number.
-    fn read_exponents(&mut self) -> Result<(), String> {
+    /// The dtype may follow the versions. Keep YAML strings intact until here.
+    fn read_cells_and_exponents(&mut self) -> Result<(), String> {
         let text = self.dtype.as_deref().and_then(dtype_named) == Some(DTypeSpec::Text);
         for version in &mut self.versions {
-            for (key, cell) in &mut version.values {
-                match cell {
-                    ScalarValueSpec::Text { value }
-                        if !text && read_decimal(value.as_str()).is_some() =>
-                    {
-                        let value = std::mem::take(value);
-                        *cell = ScalarValueSpec::Decimal { value };
-                    }
-                    // Only a cell without quotes gets here. YAML read it as a
-                    // number and spelled that its own way, so what the author
-                    // wrote is lost.
-                    ScalarValueSpec::Decimal { value } if text && value.contains('e') => {
-                        return Err(format!(
-                            "rule `{}` is `Text`, but YAML reads its cell {key} as the number {value}; put the cell in quotes",
-                            bounded_for_error(&self.name)
-                        ));
-                    }
-                    _ => {}
-                }
+            if !text {
+                version.infer_cells(true);
+                continue;
+            }
+            for (key, cell) in &version.values {
+                let found = match cell {
+                    ScalarValueSpec::Text { .. } => continue,
+                    ScalarValueSpec::Integer { value } => format!("the number {value}"),
+                    ScalarValueSpec::Decimal { value } => format!("the number {value}"),
+                    ScalarValueSpec::Bool { value } => format!("the boolean {value}"),
+                    ScalarValueSpec::Date { value } => format!("the date {value}"),
+                };
+                return Err(format!(
+                    "rule `{}` is `Text`, but YAML reads its cell {key} as {found}; put the cell in quotes",
+                    bounded_for_error(&self.name)
+                ));
             }
         }
         if !text {
@@ -1630,7 +1625,39 @@ pub struct RuleVersion {
     pub keys: Vec<String>,
 }
 
+impl RuleVersion {
+    fn infer_cells(&mut self, exponents: bool) {
+        for cell in self.values.values_mut() {
+            if let ScalarValueSpec::Text { value } = cell
+                && (exponents || !value.contains(['e', 'E']))
+            {
+                *cell = infer_string_cell(std::mem::take(value));
+            }
+        }
+    }
+}
+
+// A standalone version has no enclosing dtype. Preserve its original inference.
 impl<'de> Deserialize<'de> for RuleVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let PendingVersion(mut version) = PendingVersion::deserialize(deserializer)?;
+        version.infer_cells(false);
+        Ok(version)
+    }
+}
+
+fn deserialize_versions<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<RuleVersion>, D::Error> {
+    Ok(Vec::<PendingVersion>::deserialize(deserializer)?
+        .into_iter()
+        .map(|v| v.0)
+        .collect())
+}
+
+struct PendingVersion(RuleVersion);
+
+impl<'de> Deserialize<'de> for PendingVersion {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -1652,14 +1679,14 @@ impl<'de> Deserialize<'de> for RuleVersion {
             inner: deserializer,
             keys: &mut keys,
         })?;
-        Ok(Self {
+        Ok(Self(RuleVersion {
             effective_from: fields.effective_from,
             effective_to: fields.effective_to,
             formula: fields.formula,
             values: fields.values.map,
             rows: fields.values.rows,
             keys,
-        })
+        }))
     }
 }
 
@@ -6678,11 +6705,12 @@ where
 {
     let raw = BTreeMap::<i64, serde_yaml::Value>::deserialize(deserializer)?;
     raw.into_iter()
-        .map(|(key, value)| Ok((key, scalar_value_from_yaml(value)?)))
+        .map(|(key, value)| Ok((key, scalar_value_from_yaml(key, value)?)))
         .collect()
 }
 
 fn scalar_value_from_yaml<E: serde::de::Error>(
+    key: i64,
     value: serde_yaml::Value,
 ) -> Result<ScalarValueSpec, E> {
     match value {
@@ -6696,22 +6724,22 @@ fn scalar_value_from_yaml<E: serde::de::Error>(
                 })
             }
         }
-        serde_yaml::Value::String(value) => {
-            if let Ok(parsed) = value.parse::<i64>() {
-                Ok(ScalarValueSpec::Integer { value: parsed })
-            } else if !value.contains(['e', 'E']) && read_decimal(&value).is_some() {
-                // One with an exponent stays text until the rule's `dtype` is
-                // known (`RuleDefinition::read_exponents`).
-                Ok(ScalarValueSpec::Decimal { value })
-            } else if let Ok(parsed) = NaiveDate::parse_from_str(&value, "%Y-%m-%d") {
-                Ok(ScalarValueSpec::Date { value: parsed })
-            } else {
-                Ok(ScalarValueSpec::Text { value })
-            }
-        }
+        serde_yaml::Value::String(value) => Ok(ScalarValueSpec::Text { value }),
         other => Err(serde::de::Error::custom(format!(
-            "expected scalar parameter value, got {other:?}"
+            "expected scalar parameter value in cell {key}, got {other:?}; put text in quotes"
         ))),
+    }
+}
+
+fn infer_string_cell(value: String) -> ScalarValueSpec {
+    if let Ok(parsed) = value.parse::<i64>() {
+        ScalarValueSpec::Integer { value: parsed }
+    } else if read_decimal(&value).is_some() {
+        ScalarValueSpec::Decimal { value }
+    } else if let Ok(parsed) = NaiveDate::parse_from_str(&value, "%Y-%m-%d") {
+        ScalarValueSpec::Date { value: parsed }
+    } else {
+        ScalarValueSpec::Text { value }
     }
 }
 
