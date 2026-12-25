@@ -320,6 +320,20 @@ fn tags_cannot_supply_digits() {
 }
 
 #[test]
+fn decimal_precision_limits_and_yaml_printing() {
+    for (input, expected) in [
+        ("600000000000000.25", "600000000000000.25"),
+        (
+            "1234567890123456789012345678.91",
+            "1234567890123456789012345678.9",
+        ),
+    ] {
+        let artifact = Artifact::from_rulespec_str(&module(input)).unwrap();
+        assert_eq!(held(&artifact), vec![json!(expected); 6]);
+    }
+}
+
+#[test]
 fn integer_cells_stay_integers_and_overflow_is_an_error() {
     let artifact = Artifact::from_rulespec_str(&module("9007199254740993")).unwrap();
     assert_eq!(held(&artifact)[0], json!(9007199254740993_i64));

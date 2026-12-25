@@ -351,6 +351,22 @@ refused there. Quoted digits without an exponent (`'100'`) are still a number in
 a `Text` table
 ([#341](https://github.com/TheAxiomFoundation/axiom-rules-engine/issues/341)).
 
+### Precision of bare numbers
+
+The loader rereads every module to check bare floats in parameter cells,
+interval bounds and cells, and formulas consisting of one number. It
+parses the source digits and YAML's printed number as decimals.
+If the source parses and the values differ, it uses the source decimal.
+For example, `600000000000000.25` survives even though YAML prints
+`600000000000000.2`. Equal values keep the existing artifact spelling, so
+`0.10` still becomes `0.1`.
+
+Quoted and bare decimals share the same limits. The unsigned coefficient
+can be at most `79228162514264337593543950335`, with 0 to 28 fractional
+places and a separate sign. Extra digits can round even with only two
+fractional places. For example, `1234567890123456789012345678.91` becomes
+`1234567890123456789012345678.9`.
+
 ## Interval tables
 
 An `interval_table` rule holds a table whose rows are ranges of a number: a
@@ -437,9 +453,7 @@ The rule's own keys are:
   number `key`, `lower`, `upper`, and one value for each column under
   `values`. `lower: null` or `upper: null` is an open end; leaving the key
   out is an error. `lower_inclusive` and `upper_inclusive` on a row replace
-  the table's setting for that row. A number keeps the digits it is written
-  with, in quotes or not, here as under a parameter's `values` and in a
-  `formula` that is only a number.
+  the table's setting for that row.
 
 The rule also takes the descriptive keys every kind has: `entity`, `period`,
 `label`, `description`, `status`, `source`, `source_url`, `sources`,

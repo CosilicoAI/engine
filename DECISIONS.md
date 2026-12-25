@@ -4,12 +4,14 @@ Short decision log for architecture choices. Publicly and internally, this is
 the Axiom Rules Engine; the Rust crate and executable are `axiom-rules-engine`. One
 entry per decision, most recent first.
 
-## 2026-12-24 — A bare number in a module keeps the digits it is written with
+## 2026-12-24 — Read bare numbers within decimal precision
 
-**Decision.** A number without quotes under `values`, or alone in a `formula`,
-is the decimal its text spells. When YAML's `f64` holds another number, the
-loader reads the module's text again and puts the written digits in the artifact.
-A number the `f64` holds keeps the text its artifacts already have.
+**Decision.** Reread every module alongside YAML's tree. For bare floats in
+parameter cells, interval bounds and cells, and single-number formulas,
+compare the decimal parsed from the source with the decimal parsed from
+YAML's printed number. When the source parses and the results differ, apply
+the correction to that location in the typed rules. Equal values retain
+their artifact spelling. No YAML tag identifies a correction.
 
 **Why.** YAML reads a number with a point or an exponent as an `f64`, so
 `1234567890123456.75` compiled to `1234567890123456.8` without a word (#80), where
@@ -17,9 +19,10 @@ a program supplied directly refuses such a number. Refusing would stop modules
 whose numbers are exact, and storing every number as written would change
 artifacts for spelling alone (`0.10` for `0.1`).
 
-**Consequences.** Digits past the 28th decimal place still round, as they do in
-quotes. A module that no loader reads, as when a Rust caller deserializes a
-`RulesDocument` itself, still gets YAML's number.
+**Consequences.** As with quoted decimals, the coefficient fits in 96 bits
+(up to `79228162514264337593543950335`) and the scale is at most 28.
+Excess digits can round even before the 28th fractional place. A Rust caller
+that deserializes a `RulesDocument` directly still gets YAML's number.
 
 ## 2026-12-24 — A compile lists the inputs nothing declares
 
