@@ -52,6 +52,16 @@ impl Period {
             end: start + Duration::days(6),
         }
     }
+
+    /// Whether `end` is the first day after the period. A dataset can write
+    /// January as `2026-01-01..2026-01-31` or, as the README does,
+    /// `2026-01-01..2026-02-01`, which ends on the day of the month it starts on.
+    fn end_is_the_next_start(&self) -> bool {
+        match self.kind {
+            PeriodKind::BenefitWeek => self.end - self.start == Duration::days(7),
+            _ => self.end > self.start && self.end.day() == self.start.day(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -70,6 +80,36 @@ impl Interval {
 
     pub fn contains_period(&self, period: &Period) -> bool {
         self.start <= period.start && self.end >= period.end
+    }
+}
+
+/// The days that some interval covers, in the order of the starts, so that one
+/// search finds an overlap. Each start stands with the latest last day so far:
+/// first with every end read as a day of its interval, then with every end read
+/// as the first day after it. An interval that starts and ends on one day holds
+/// that day both ways, and one that ends before it starts holds none.
+pub(crate) struct Spans(Vec<(NaiveDate, [NaiveDate; 2])>);
+
+impl Spans {
+    pub(crate) fn new(mut intervals: Vec<Interval>) -> Self {
+        intervals.retain(|interval| interval.start <= interval.end);
+        intervals.sort_by_key(|interval| interval.start);
+        let mut latest = [NaiveDate::MIN; 2];
+        let spans = intervals.into_iter().map(|Interval { start, end }| {
+            let before = end - Duration::days((start < end).into());
+            latest = [latest[0].max(end), latest[1].max(before)];
+            (start, latest)
+        });
+        Self(spans.collect())
+    }
+
+    /// Whether some interval shares a day with `period`, reading its ends the
+    /// way `period` is written.
+    pub(crate) fn overlap(&self, period: &Period) -> bool {
+        let next = period.end_is_the_next_start();
+        let last = period.end - Duration::days(next.into());
+        let started = self.0.partition_point(|(start, _)| *start <= last);
+        started > 0 && self.0[started - 1].1[usize::from(next)] >= period.start
     }
 }
 
@@ -1513,6 +1553,113 @@ pub fn year_start(year: i32) -> NaiveDate {
 
 pub fn year_of(period: &Period) -> i32 {
     period.start.year()
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::{Duration, Interval, NaiveDate, Period, PeriodKind, Spans};
+
+    fn date(text: &str) -> NaiveDate {
+        text.parse().expect("a date")
+    }
+
+    fn overlap(records: &[(NaiveDate, NaiveDate)], period: &Period) -> bool {
+        let intervals = records.iter().map(|&(start, end)| Interval { start, end });
+        Spans::new(intervals.collect()).overlap(period)
+    }
+
+    /// Each period as both conventions write it: a month, a tax year that
+    /// starts on April 6, a benefit week and a single day.
+    #[test]
+    fn a_record_counts_on_every_day_of_the_period_and_on_no_other() {
+        let day = || PeriodKind::Custom("day".into());
+        for (kind, start, last, end) in [
+            (PeriodKind::Month, "2026-01-01", "2026-01-31", "2026-01-31"),
+            (PeriodKind::Month, "2026-01-01", "2026-01-31", "2026-02-01"),
+            (PeriodKind::Month, "2028-02-01", "2028-02-29", "2028-02-29"),
+            (PeriodKind::Month, "2028-02-01", "2028-02-29", "2028-03-01"),
+            (
+                PeriodKind::TaxYear,
+                "2026-04-06",
+                "2027-04-05",
+                "2027-04-05",
+            ),
+            (
+                PeriodKind::TaxYear,
+                "2026-04-06",
+                "2027-04-05",
+                "2027-04-06",
+            ),
+            (
+                PeriodKind::BenefitWeek,
+                "2026-01-05",
+                "2026-01-11",
+                "2026-01-11",
+            ),
+            (
+                PeriodKind::BenefitWeek,
+                "2026-01-05",
+                "2026-01-11",
+                "2026-01-12",
+            ),
+            (day(), "2026-01-05", "2026-01-05", "2026-01-05"),
+        ] {
+            let (first, last, end) = (date(start), date(last), date(end));
+            let period = Period {
+                kind,
+                start: first,
+                end,
+            };
+            let one = Duration::days(1);
+            let next = last + one;
+            for day in first.iter_days().take_while(|day| *day <= last) {
+                assert!(overlap(&[(day, day)], &period), "{day} {period:?}");
+            }
+            for day in [first - one, next] {
+                assert!(!overlap(&[(day, day)], &period), "{day} {period:?}");
+            }
+            // The neighbours, written as the period is.
+            let written = if end == last { one } else { Duration::zero() };
+            let neighbours = [
+                (first - Duration::days(30), first - written),
+                (next, next + Duration::days(30)),
+            ];
+            assert!(!overlap(&neighbours, &period), "{period:?}");
+            // A record that ends before it starts holds no day.
+            if first < last {
+                assert!(!overlap(&[(last, first)], &period), "{period:?}");
+            }
+            assert!(!overlap(&[], &period));
+        }
+    }
+
+    /// Every pair of records within a few days of a week, against the days
+    /// that each one holds.
+    #[test]
+    fn two_records_overlap_a_week_when_one_of_them_holds_a_day_of_it() {
+        let day = |offset| date("2026-01-01") + Duration::days(offset);
+        let records = (0..15).flat_map(|start| (0..15).map(move |end| (start, end)));
+        let records = records.collect::<Vec<(i64, i64)>>();
+        // The week is days 4 to 10.
+        for (end, ends_after) in [(10, false), (11, true)] {
+            let period = Period {
+                kind: PeriodKind::BenefitWeek,
+                start: day(4),
+                end: day(end),
+            };
+            let holds = |(start, end): (i64, i64)| {
+                let last = end - i64::from(ends_after && start < end);
+                (4..=10).any(|day| start <= day && day <= last)
+            };
+            for &one in &records {
+                for &other in &records {
+                    let pair = [one, other].map(|(start, end)| (day(start), day(end)));
+                    let expected = holds(one) || holds(other);
+                    assert_eq!(overlap(&pair, &period), expected, "{one:?} {other:?} {end}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

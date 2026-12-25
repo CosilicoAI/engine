@@ -286,3 +286,39 @@ rules:
             .unwrap_err();
     assert!(error.to_string().contains("runtime slot"), "{error}");
 }
+
+/// A member can be known by nothing but the annual fact its rule reads.
+#[test]
+fn a_member_known_by_an_annual_fact_alone_is_answered() {
+    let source = SOURCE.replace(
+        "rules:\n",
+        "rules:\n- {name: rooms, kind: derived, entity: Household, dtype: Integer, period: Month, effective_from: '2026-07-01', formula: bedrooms}\n",
+    );
+    let person = |id: &str, year, amount| {
+        let mut record = fact(year, amount);
+        record["entity_id"] = json!(id);
+        record
+    };
+    let bedrooms = json!({"name":"bedrooms","entity":"Household","entity_id":"h",
+        "interval":{"start":"2026-07-01","end":"2026-07-31"},"value":{"kind":"integer","value":2}});
+    // A record that ends before it starts holds no day of any year.
+    let mut reversed = person("r", 2025, "40");
+    reversed["interval"] = json!({"start":"2025-12-31","end":"2025-01-01"});
+    for recent in [vec![person("q", 2026, "30"), reversed], vec![]] {
+        let mut inputs = vec![
+            bedrooms.clone(),
+            person("p", 2025, "10"),
+            person("q", 2025, "20"),
+        ];
+        inputs.extend(recent);
+        let mut request = request("explain", json!(inputs));
+        request.program = lower_rulespec_str(&source).unwrap();
+        request.queries[0].entity_id = "h".into();
+        let response = serde_json::to_value(execute_request(request).unwrap()).unwrap();
+        let result = &response["results"][0];
+        let members = &result["instance_trace"]["out"];
+        assert_eq!(members["p"]["value"]["value"], "10", "{response}");
+        assert_eq!(members["q"]["value"]["value"], "20", "{response}");
+        assert!(result.get("undetermined_instances").is_none(), "{response}");
+    }
+}

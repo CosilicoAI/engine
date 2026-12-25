@@ -457,6 +457,71 @@
       ],
       "type": "string"
     },
+    "MissingFact": {
+      "description": "The first fact an evaluation reached that no record gives: an `input`, or\na tuple of the `relation` in which the rule needs exactly one entity.\nExactly one of the two is set. The evaluation stops there, so others can be\nmissing too.",
+      "oneOf": [
+        {
+          "properties": {
+            "input": {
+              "type": "string"
+            },
+            "relation": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "input"
+          ]
+        },
+        {
+          "properties": {
+            "input": {
+              "type": "null"
+            },
+            "relation": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "relation"
+          ]
+        }
+      ],
+      "properties": {
+        "end": {
+          "format": "date",
+          "type": "string"
+        },
+        "entity_id": {
+          "description": "The entity the fact is about, which can be another than the member.",
+          "type": "string"
+        },
+        "input": {
+          "description": "The name a dataset gives the input.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relation": {
+          "description": "The relation of which no record gives the entity a tuple.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "start": {
+          "format": "date",
+          "type": "string"
+        }
+      },
+      "required": [
+        "entity_id",
+        "start",
+        "end"
+      ],
+      "type": "object"
+    },
     "NotEvaluatedDependency": {
       "properties": {
         "dependency": {
@@ -659,6 +724,16 @@
             "$ref": "#/$defs/DerivedTraceNode"
           },
           "default": {},
+          "type": "object"
+        },
+        "undetermined_instances": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "$ref": "#/$defs/MissingFact"
+            },
+            "type": "object"
+          },
+          "description": "The members a member output cannot be decided for, because its\nevaluation there reached a fact the dataset does not give: public rule\nkey -> entity id -> that fact. A judgment lists such a member in\n`instance_trace` too, as `undetermined`. These facts remain when no\nmember answers and the ordinary output succeeds. Omitted when empty.",
           "type": "object"
         }
       },

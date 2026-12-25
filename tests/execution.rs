@@ -5973,10 +5973,10 @@ fn missing_input_at_the_query_kind_still_fails() {
     );
 }
 
-/// A member without the facts its rule reads is left out of the
-/// per-instance view; the other members still answer.
+/// A member without the facts its rule reads has no value in the per-instance
+/// view, and the result names it and the fact; the other members still answer.
 #[test]
-fn member_output_leaves_out_a_member_without_facts() {
+fn member_output_names_a_member_without_facts() {
     let (program, mut dataset, queries) = member_household_case(&["person_income"]);
     dataset.inputs.retain(|input| input.entity_id != "person-2");
     let response = explain(program, dataset, queries).expect("household query succeeds");
@@ -5984,6 +5984,9 @@ fn member_output_leaves_out_a_member_without_facts() {
     assert!(result.outputs.is_empty());
     assert_eq!(instance_value(result, "person_income", "person-1"), "100");
     assert!(!result.instance_trace["person_income"].contains_key("person-2"));
+    let lacks = &result.undetermined_instances["person_income"]["person-2"];
+    assert_eq!(lacks.input.as_deref(), Some("income"));
+    assert_eq!(lacks.entity_id, "person-2");
 }
 
 /// An id the dataset never names has no known kind, so a rule asked at it

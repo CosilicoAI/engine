@@ -430,6 +430,7 @@ pub fn try_execute(
             trace: BTreeMap::new(),
             // Fast mode keeps no trace; member outputs run in explain mode.
             instance_trace: BTreeMap::new(),
+            undetermined_instances: BTreeMap::new(),
         });
     }
 

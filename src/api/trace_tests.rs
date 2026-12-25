@@ -144,6 +144,7 @@ fn fresh_result(request: &ExecutionRequest, query: &ExecutionQuery) -> Value {
         outputs,
         trace,
         instance_trace,
+        undetermined_instances: BTreeMap::new(),
     })
 }
 
@@ -200,12 +201,30 @@ fn member_results_match_fresh_entity_traces_alone_and_in_either_order() {
 
 #[test]
 fn a_missing_member_keeps_only_completed_household_nodes_even_when_deferred() {
+    // Household h lacks the input, or the child that gives it.
+    let input = json!({"kind": "input", "name": "extra"});
+    missing_member_trace(input.clone());
+    missing_member_trace(json!({"kind": "single_related", "relation": "child_of",
+        "current_slot": 1, "related_slot": 0, "value": input}));
+}
+
+fn missing_member_trace(lacking: Value) {
     let mut batch = request(&[3, 4], &[&["total"], &["eligible_count"]]);
     // Only k has the extra input. The predicate for p0 finishes amount(h)
     // before checked(h) fails. The predicate for p1 succeeds at k.
     let mut extra = batch.dataset.inputs[1].clone();
     extra.name = "extra".into();
+    batch.dataset.inputs.push(extra.clone());
+    extra.entity = "Child".into();
+    extra.entity_id = "c".into();
     batch.dataset.inputs.push(extra);
+    let mut child = batch.dataset.relations[1].clone();
+    child.name = "child_of".into();
+    child.tuple = vec!["c".into(), "k".into()];
+    batch.dataset.relations.push(child);
+    let kinds = json!({"name": "child_of", "arity": 2, "slot_entities": ["Child", "Household"]});
+    let child_of = serde_json::from_value(kinds).unwrap();
+    batch.program.relations.push(child_of);
     batch.program.relations.push(serde_json::from_value(json!({
         "name": "eligible", "arity": 2, "slot_entities": ["Person", "Household"],
         "derivation": {"source_relation": "member", "current_slot": 0, "related_slot": 1,
@@ -217,7 +236,7 @@ fn a_missing_member_keeps_only_completed_household_nodes_even_when_deferred() {
     for rule in [
         json!({"name": "checked", "entity": "Household", "dtype": "decimal", "unit": null,
             "semantics": "scalar", "expr": {"kind": "add", "items": [
-                {"kind": "derived", "name": "amount"}, {"kind": "input", "name": "extra"}]}}),
+                {"kind": "derived", "name": "amount"}, lacking]}}),
         json!({"name": "eligible_count", "entity": "Person", "dtype": "integer", "unit": null,
             "semantics": "scalar", "expr": {"kind": "count_related", "relation": "eligible",
                 "current_slot": 0, "related_slot": 1}}),

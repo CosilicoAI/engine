@@ -16,6 +16,7 @@ from pydantic import (
     StrictBool,
     field_validator,
     model_serializer,
+    model_validator,
 )
 
 
@@ -671,6 +672,25 @@ DerivedTraceNode = Annotated[
 ]
 
 
+class MissingFact(BaseModel):
+    """The first fact an evaluation reached that no record gives.
+
+    Exactly one of ``input`` and ``relation`` is set.
+    """
+
+    input: str | None = None
+    relation: str | None = None
+    entity_id: str
+    start: date
+    end: date
+
+    @model_validator(mode="after")
+    def _is_an_input_or_a_relation(self) -> MissingFact:
+        if (self.input is None) == (self.relation is None):
+            raise ValueError("exactly one of input and relation must be set")
+        return self
+
+
 class QueryResult(BaseModel):
     entity_id: str
     period: Period
@@ -681,6 +701,9 @@ class QueryResult(BaseModel):
     # Rule values at other entity instances: rule key -> entity id -> node.
     # Explain mode only; the engine omits it when empty.
     instance_trace: dict[str, dict[str, DerivedTraceNode]] = Field(default_factory=dict)
+    # Members a member output cannot be decided for: rule key -> entity id ->
+    # the fact it lacks. A judgment is in `instance_trace` too, undetermined.
+    undetermined_instances: dict[str, dict[str, MissingFact]] = Field(default_factory=dict)
 
 
 class ExecutionMetadata(BaseModel):

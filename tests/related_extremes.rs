@@ -793,7 +793,9 @@ fn a_child_in_no_family_fails_rather_than_reading_zero() {
     assert!(
         matches!(
             &error,
-            EvalError::MissingRelation { relation, entity_id, period_start, period_end }
+            EvalError::MissingRelation {
+                relation, current_slot: 0, entity_id, period_start, period_end
+            }
                 if relation == RELATION
                     && entity_id == "p03"
                     && *period_start == month().start
@@ -860,7 +862,7 @@ fn dense_errors_name_the_root_kind_or_the_row() {
     assert!(
         matches!(
             &missing,
-            EvalError::MissingRelation { relation, entity_id, .. }
+            EvalError::MissingRelation { relation, current_slot: 0, entity_id, .. }
                 if relation == RELATION && entity_id == "1"
         ),
         "{missing:?}"
