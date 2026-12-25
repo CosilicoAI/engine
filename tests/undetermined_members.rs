@@ -69,6 +69,15 @@ fn decision(person: &str, household: &str) -> Value {
 }
 
 fn run(facts: &[Value], relations: &[Value], outputs: &[&str]) -> Result<Value, String> {
+    run_with_binding(facts, relations, outputs, "strict")
+}
+
+fn run_with_binding(
+    facts: &[Value],
+    relations: &[Value],
+    outputs: &[&str],
+    binding: &str,
+) -> Result<Value, String> {
     let mut inputs = vec![fact(
         "bedrooms",
         "Household",
@@ -82,7 +91,7 @@ fn run(facts: &[Value], relations: &[Value], outputs: &[&str]) -> Result<Value, 
         .collect::<Vec<_>>();
     let [explain, fast] = ["explain", "fast"].map(|mode| {
         let artifact = Artifact::from_rulespec_with_source(MODULE, &Module).unwrap();
-        let request = json!({"mode": mode, "dataset": {"inputs": inputs, "relations": relations},
+        let request = json!({"relation_binding":binding, "mode": mode, "dataset": {"inputs": inputs, "relations": relations},
             "queries": [{"entity_id": "h1", "outputs": outputs, "period":
                 {"period_kind": "month", "start": "2026-01-01", "end": "2026-02-01"}}]});
         let request: CompiledExecutionRequest = serde_json::from_value(request).unwrap();
@@ -243,4 +252,62 @@ fn ordinary_judgment_keeps_all_unanswered_members() {
             "undetermined"
         );
     }
+}
+
+#[test]
+fn a_missing_fact_names_the_related_household() {
+    let base = fact(
+        "base",
+        "Household",
+        "h1",
+        json!({"kind":"integer","value":8}),
+    );
+    let result = run(
+        &[base],
+        &[decision("p1", "h1"), decision("p2", "k")],
+        &["total"],
+    )
+    .unwrap();
+    let id = format!("{MODULE}#total");
+    assert_eq!(result["instance_trace"][&id]["p1"]["value"]["value"], "8");
+    assert_eq!(
+        result["undetermined_instances"][&id]["p2"]["entity_id"],
+        "k"
+    );
+}
+
+#[test]
+fn a_lenient_relation_does_not_make_the_query_id_a_member() {
+    let result = run_with_binding(
+        &[answer("p", true)],
+        &[decision("h1", "k")],
+        &["in_unit"],
+        "lenient",
+    )
+    .unwrap();
+    assert!(result.get("undetermined_instances").is_none());
+    assert_eq!(
+        result["instance_trace"][format!("{MODULE}#in_unit")]["p"]["outcome"],
+        "holds"
+    );
+}
+
+#[test]
+fn a_missing_relation_still_fails_the_request() {
+    let refused = fact(
+        "refused",
+        "Household",
+        "h1",
+        json!({"kind":"bool","value":true}),
+    );
+    let error = run(
+        &[refused, answer("p2", true)],
+        &[decision("p1", "h1")],
+        &["projected"],
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("missing related entity") && error.contains("p2"),
+        "{error}"
+    );
 }
