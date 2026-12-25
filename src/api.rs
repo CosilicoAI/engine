@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -80,7 +80,10 @@ pub struct RulePin {
 pub enum RelationBinding {
     #[default]
     Strict,
-    /// Retain mismatched tuples without reordering; results may be incomplete.
+    /// Retain mismatched tuples without reordering, and read a relation that no
+    /// record names as empty even when the tuple is under another relation of
+    /// the same short name. Results may be incomplete. Unavailable with
+    /// relation atoms, exists or path sources.
     Lenient,
 }
 
@@ -136,6 +139,14 @@ pub struct ExecutionMetadata {
     pub requested_mode: ExecutionMode,
     pub actual_mode: ExecutionMode,
     pub fallback_reason: Option<String>,
+    /// Dataset relations that no formula reachable from the requested outputs
+    /// reads in any branch or version. Records may still identify members.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread_relations: Vec<String>,
+    /// Empty reads mapped to reachable relations with the same short name
+    /// and matching records. Each relation keeps its own result.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub empty_relation_matches: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -447,6 +458,10 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
         .map(|input| input.name.as_str())
         .collect::<Vec<_>>();
     crate::engine::validate_input_spells(&dataset, &request_names)?;
+    let outputs = request.queries.iter().flat_map(|query| &query.outputs);
+    let rules = outputs.filter_map(|output| program.resolve_derived_name(output));
+    let read = crate::compile::relations_reached(&request.program, rules.collect());
+    let unread = unread_relations(&read, &program, &request.dataset);
 
     let result = match requested_mode {
         ExecutionMode::Explain => execute_explain(
@@ -454,11 +469,14 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
             &dataset,
             request.queries,
             &members,
+            &read,
             ExecutionMetadata {
                 relation_binding: Some(relation_binding),
                 requested_mode: ExecutionMode::Explain,
                 actual_mode: ExecutionMode::Explain,
                 fallback_reason: None,
+                unread_relations: Vec::new(),
+                empty_relation_matches: BTreeMap::new(),
             },
         ),
         ExecutionMode::Fast => {
@@ -490,16 +508,21 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
                         "output `{output}` is a member rule, evaluated at each member instance, which only explain mode does"
                     ),
                 },
-                None => crate::bulk::try_execute(&program, fast_dataset, &request.queries)?,
+                None => {
+                    let queries = &request.queries;
+                    crate::bulk::try_execute(
+                        &program,
+                        fast_dataset,
+                        queries,
+                        relation_binding,
+                        Some(&read),
+                    )?
+                }
             };
             match fast {
-                crate::bulk::FastPathResult::Executed(response) => {
-                    Ok(response.with_metadata(ExecutionMetadata {
-                        relation_binding: Some(relation_binding),
-                        requested_mode: ExecutionMode::Fast,
-                        actual_mode: ExecutionMode::Fast,
-                        fallback_reason: None,
-                    }))
+                crate::bulk::FastPathResult::Executed(mut response) => {
+                    response.metadata.relation_binding = Some(relation_binding);
+                    Ok(response)
                 }
                 crate::bulk::FastPathResult::Unsupported { reason } => execute_explain(
                     &program,
@@ -508,17 +531,48 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
                     &dataset,
                     request.queries,
                     &members,
+                    &read,
                     ExecutionMetadata {
                         relation_binding: Some(relation_binding),
                         requested_mode: ExecutionMode::Fast,
                         actual_mode: ExecutionMode::Explain,
                         fallback_reason: Some(reason),
+                        unread_relations: Vec::new(),
+                        empty_relation_matches: BTreeMap::new(),
                     },
                 ),
             }
         }
     };
-    result.map_err(|error| with_request_input_name(error, &program))
+    let mut response = result.map_err(|error| with_request_input_name(error, &program))?;
+    for relation in &unread {
+        eprintln!(
+            "warning[unread_relation_records]: the dataset has records of relation `{relation}`, but no formula reachable from the requested outputs reads it"
+        );
+    }
+    for (empty, matches) in &response.metadata.empty_relation_matches {
+        for supplied in matches {
+            eprintln!(
+                "warning[empty_relation_match]: a read of `{empty}` was empty while `{supplied}`, a separate relation with the same short name, held matching records"
+            );
+        }
+    }
+    response.metadata.unread_relations = unread;
+    Ok(response)
+}
+
+fn unread_relations(
+    read: &HashSet<String>,
+    program: &crate::model::Program,
+    dataset: &DatasetSpec,
+) -> Vec<String> {
+    let records = dataset.relations.iter().map(|record| &record.name);
+    let mut names = records.collect::<BTreeSet<_>>();
+    names.retain(|name| {
+        let relation = program.resolve_relation_name(name);
+        relation.is_some_and(|relation| !read.contains(&relation))
+    });
+    names.into_iter().cloned().collect()
 }
 
 /// Name a missing input the way a dataset must spell it (#120). Evaluators
@@ -895,9 +949,12 @@ fn execute_explain(
     dataset: &crate::model::DataSet,
     queries: Vec<ExecutionQuery>,
     members: &MemberOutputs,
-    metadata: ExecutionMetadata,
+    read: &HashSet<String>,
+    mut metadata: ExecutionMetadata,
 ) -> Result<ExecutionResponse, ApiError> {
-    let mut engine = Engine::new(&program, &dataset);
+    let binding = metadata.relation_binding.unwrap_or_default();
+    let mut engine = Engine::new(&program, &dataset).with_relation_binding(binding);
+    engine.reached_relations = Some(read);
     let mut results = Vec::with_capacity(queries.len());
 
     for (position, query) in queries.into_iter().enumerate() {
@@ -1042,6 +1099,7 @@ fn execute_explain(
         });
     }
 
+    metadata.empty_relation_matches = engine.empty_relation_matches;
     Ok(ExecutionResponse { metadata, results })
 }
 

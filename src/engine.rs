@@ -2,7 +2,7 @@
 // uses the checked helpers in engine.rs instead (see clippy.toml).
 #![deny(clippy::arithmetic_side_effects)]
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use rust_decimal::Decimal;
@@ -158,6 +158,20 @@ pub enum EvalError {
         period_start: chrono::NaiveDate,
         period_end: chrono::NaiveDate,
         count: usize,
+    },
+    /// A rule read a relation that no record names, and the dataset has the
+    /// tuple under another relation of the same short name. An empty read
+    /// would pass the wrong name off as a zero or a denial (#118).
+    #[error(
+        "a rule reads relation `{relation}` for `{entity_id}` over {period_start}..{period_end}, but the dataset has no record under that name; it has a matching one under `{supplied}`, a separate relation; supply the records under the name the rule reads{advice}"
+    )]
+    MisnamedRelation {
+        advice: &'static str,
+        relation: String,
+        supplied: String,
+        entity_id: String,
+        period_start: chrono::NaiveDate,
+        period_end: chrono::NaiveDate,
     },
     #[error("missing input `{name}` for entity `{entity_id}` over {period_start}..{period_end}")]
     MissingInput {
@@ -863,6 +877,14 @@ pub struct Engine<'a> {
     input_index: HashMap<(String, String), Vec<&'a crate::model::InputRecord>>,
     relation_index: HashMap<(String, usize, String), Vec<&'a crate::model::RelationRecord>>,
     relation_records: HashMap<String, Vec<&'a crate::model::RelationRecord>>,
+    /// The relations some record names. Empty under lenient relation binding,
+    /// which turns [`Engine::check_name`] off.
+    supplied_relations: BTreeSet<&'a str>,
+    unsupplied_chains: Option<BTreeMap<&'a str, bool>>,
+    uses_relation_roles: bool,
+    namesakes: HashMap<String, Vec<(&'a str, Vec<usize>)>>,
+    pub(crate) reached_relations: Option<&'a HashSet<String>>,
+    pub(crate) empty_relation_matches: BTreeMap<String, BTreeSet<String>>,
     scalar_cache: HashMap<CacheKey, ScalarValue>,
     /// Pre-rounding value of a currency rule whose declared rounding changed it,
     /// keyed like `scalar_cache`. Only populated when rounding actually moved
@@ -1174,7 +1196,8 @@ impl<'a> Engine<'a> {
     /// performs no relation entity typing or dataset binding checks: callers
     /// that build a `Program` themselves must run
     /// [`crate::relation_typing::check_program`] first, or go through
-    /// `execute_request`, which does.
+    /// `execute_request`, which does. An evaluation can still fail with
+    /// [`EvalError::MisnamedRelation`].
     pub fn new(program: &'a Program, data: &'a DataSet) -> Self {
         Self::with_tracing(program, data, true)
     }
@@ -1185,6 +1208,16 @@ impl<'a> Engine<'a> {
     /// by construction.
     pub(crate) fn new_untraced(program: &'a Program, data: &'a DataSet) -> Self {
         Self::with_tracing(program, data, false)
+    }
+
+    /// Lenient binding disables the wrong-name check on empty reads.
+    /// [`Engine::new`] binds strictly: it refuses a read that finds nothing while
+    /// records stand under a namesake (#118).
+    pub fn with_relation_binding(mut self, binding: crate::api::RelationBinding) -> Self {
+        if binding == crate::api::RelationBinding::Lenient {
+            self.supplied_relations.clear();
+        }
+        self
     }
 
     fn with_tracing(program: &'a Program, data: &'a DataSet, tracing: bool) -> Self {
@@ -1242,6 +1275,12 @@ impl<'a> Engine<'a> {
             input_index,
             relation_index,
             relation_records,
+            uses_relation_roles,
+            unsupplied_chains: None,
+            namesakes: HashMap::new(),
+            reached_relations: None,
+            empty_relation_matches: BTreeMap::new(),
+            supplied_relations: data.relations.iter().map(|r| r.name.as_str()).collect(),
             scalar_cache: HashMap::new(),
             pre_rounding_cache: HashMap::new(),
             judgment_cache: HashMap::new(),
@@ -2004,6 +2043,9 @@ impl<'a> Engine<'a> {
             })
             .map(|record| record.tuple[variable_slot].clone())
             .collect::<Vec<_>>();
+        if domain.is_empty() {
+            self.check_name(relation, context.current_id, &bound, period)?;
+        }
         domain.sort();
         domain.dedup();
         Ok(domain)
@@ -3256,6 +3298,9 @@ impl<'a> Engine<'a> {
             if let Some(derived) = derived {
                 ids.extend(derived.iter().cloned());
             }
+            if ids.is_empty() {
+                engine.check_name(relation, entity_id, &[(current_slot, entity_id)], period)?;
+            }
             ids.sort();
             ids.dedup();
             Ok(ids)
@@ -3431,6 +3476,102 @@ impl<'a> Engine<'a> {
             .collect()
     }
 
+    /// Check an empty read against matching records under other names.
+    /// Cache the compatible pairs once per missing relation in this dataset.
+    fn check_name(
+        &mut self,
+        relation: &str,
+        entity_id: &str,
+        bound: &[(usize, &str)],
+        period: &Period,
+    ) -> Result<(), EvalError> {
+        if self.supplied_relations.is_empty() || self.supplied_relations.contains(relation) {
+            return Ok(());
+        }
+        if self.program.relations[relation].derivation.is_some() {
+            // A role program forbids direct records on every derived relation.
+            if self.uses_relation_roles {
+                return Ok(());
+            }
+            // A supplied source can legitimately filter down to no members.
+            // Resolve shared chains and paths once, on the first empty read.
+            let unsupplied = self.unsupplied_chains.get_or_insert_with(|| {
+                let relations = &self.program.relations;
+                crate::relation_typing::all_source_edges(
+                    relations.keys().map(String::as_str),
+                    |name| {
+                        if self.supplied_relations.contains(name) {
+                            return None;
+                        }
+                        let derivation = relations.get(name)?.derivation.as_ref();
+                        Some(
+                            derivation
+                                .into_iter()
+                                .flat_map(|d| d.source_relations())
+                                .collect(),
+                        )
+                    },
+                )
+            });
+            if !unsupplied[relation] {
+                return Ok(());
+            }
+        }
+        let namesakes = self
+            .namesakes
+            .entry(relation.to_owned())
+            .or_insert_with(|| {
+                self.supplied_relations
+                    .iter()
+                    .filter_map(|&other| {
+                        let slots =
+                            crate::relation_typing::namesake_slots(self.program, relation, other)?;
+                        Some((other, slots))
+                    })
+                    .collect()
+            });
+        for (supplied, slots) in namesakes.iter() {
+            let records = match bound.first() {
+                Some((slot, id)) => {
+                    let key = (supplied.to_string(), slots[*slot], id.to_string());
+                    self.relation_index.get(&key)
+                }
+                None => self.relation_records.get(*supplied),
+            };
+            let mut records = records.into_iter().flatten();
+            if records.any(|record| {
+                let holds = |(slot, id): &(usize, &str)| {
+                    record.tuple.get(slots[*slot]).is_some_and(|at| at == id)
+                };
+                record.interval.contains_period(period) && bound.iter().all(holds)
+            }) {
+                if self
+                    .reached_relations
+                    .is_some_and(|read| read.contains(*supplied))
+                {
+                    self.empty_relation_matches
+                        .entry(relation.to_owned())
+                        .or_default()
+                        .insert(supplied.to_string());
+                    continue;
+                }
+                return Err(EvalError::MisnamedRelation {
+                    advice: if self.program.uses_relation_atoms() {
+                        ""
+                    } else {
+                        ", or, if it has none, use lenient relation binding"
+                    },
+                    relation: relation.to_string(),
+                    supplied: supplied.to_string(),
+                    entity_id: entity_id.to_string(),
+                    period_start: period.start,
+                    period_end: period.end,
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn relation_contains(
         &mut self,
         relation: &str,
@@ -3460,16 +3601,17 @@ impl<'a> Engine<'a> {
                     .get(related_slot)
                     .is_some_and(|candidate| candidate == related_id)
         });
-        if schema.derivation.is_none() {
-            return Ok(direct);
-        }
-        // Resolve the derived members even when a tuple already answers, so
-        // the trace records the predicates as it always has.
-        let derived = self.derived_members(relation, current_id, period)?;
-        Ok(direct
-            || derived
+        // Resolve derived members even on a direct hit to preserve the trace.
+        let derived = schema.derivation.is_some()
+            && self
+                .derived_members(relation, current_id, period)?
                 .binary_search_by(|candidate| candidate.as_str().cmp(related_id))
-                .is_ok())
+                .is_ok();
+        if !direct && !derived {
+            let bound = [(current_slot, current_id), (related_slot, related_id)];
+            self.check_name(relation, current_id, &bound, period)?;
+        }
+        Ok(direct || derived)
     }
 
     /// An atom fixes every slot, rather than selecting only the two slots
@@ -3537,14 +3679,19 @@ impl<'a> Engine<'a> {
             .get(&(relation.to_string(), 0, (*first_id).to_string()))
             .map_or(&[][..], Vec::as_slice);
         self.visits += records.len();
-        Ok(records.iter().any(|record| {
+        let found = records.iter().any(|record| {
             record.interval.contains_period(period)
                 && record
                     .tuple
                     .iter()
                     .map(String::as_str)
                     .eq(ids.iter().copied())
-        }))
+        });
+        if !found {
+            let bound = ids.iter().copied().enumerate().collect::<Vec<_>>();
+            self.check_name(relation, first_id, &bound, period)?;
+        }
+        Ok(found)
     }
 
     /// `relation`'s schema, when it exists and has both slots.
@@ -3846,6 +3993,11 @@ impl<'a> Engine<'a> {
                 Ok(ids) => candidates.extend(ids.iter().cloned()),
                 Err(error) => return Err((error, effects)),
             }
+        }
+        if candidates.is_empty() {
+            let bound = [(derivation.current_slot, entity_id)];
+            self.check_name(source, entity_id, &bound, period)
+                .map_err(|error| (error, Vec::new()))?;
         }
         candidates.sort();
         candidates.dedup();
@@ -4980,6 +5132,32 @@ mod relation_resolution_tests {
         );
     }
 
+    #[test]
+    fn namesake_slots_are_cached_across_empty_reads() {
+        let mut program = Program::default();
+        let supplied = "us:policies/b#relation.member";
+        typed_relation(&mut program, "member", 300, None);
+        typed_relation(&mut program, supplied, 300, None);
+        let period = Period::month(2026, 1);
+        let mut data = DataSet::default();
+        data.relations.push(crate::model::RelationRecord {
+            name: supplied.into(),
+            tuple: vec!["other".into(); 300],
+            interval: Interval::covering(&period),
+        });
+        let mut engine = Engine::new(&program, &data);
+        for id in ["a", "b"] {
+            engine
+                .check_name("member", id, &[(299, id)], &period)
+                .unwrap();
+        }
+        assert_eq!(
+            engine.namesakes["member"],
+            vec![(supplied, (0..300).collect())]
+        );
+        assert!(crate::relation_typing::namesake_slots(&program, supplied, supplied).is_none());
+    }
+
     fn derivation(source: &str, predicate: JudgmentExpr) -> RelationDerivation {
         RelationDerivation {
             source_relation: Some(source.to_string()),
@@ -5269,7 +5447,7 @@ mod relation_resolution_tests {
                 end: Period::month(2026, 1).end,
             },
         };
-        match crate::bulk::try_execute(program, data, &[query])
+        match crate::bulk::try_execute(program, data, &[query], Default::default(), None)
             .map_err(|error| error.to_string())?
         {
             crate::bulk::FastPathResult::Executed(response) => {
