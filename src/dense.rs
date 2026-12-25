@@ -8651,6 +8651,64 @@ fn compare_dense<N: DenseNum>(
 
 #[cfg(test)]
 #[test]
+fn lifetime_judgment_propagates_unknown() {
+    use JudgmentOutcome::{NotHolds, Undetermined};
+
+    let artifact = CompiledProgramArtifact::from_rulespec_str(
+        r#"
+format: rulespec/v1
+rules:
+  - name: eligible
+    kind: derived
+    entity: Worker
+    dtype: Judgment
+    period: Month
+    versions:
+      - effective_from: '2000-01-01'
+        formula: sum_over_periods(earnings) > 0
+  - name: qualifies
+    kind: derived
+    entity: Worker
+    dtype: Judgment
+    period: Month
+    versions:
+      - effective_from: '2000-01-01'
+        formula: eligible and sum_over_periods(earnings) > 10
+"#,
+    )
+    .unwrap();
+    let program = DenseCompiledProgram::from_artifact(&artifact, Some("Worker")).unwrap();
+    let periods = [Period::month(2001, 1), Period::month(2001, 2)];
+    let bound = periods
+        .iter()
+        .map(|_| {
+            program
+                .bind_batch(DenseBatchSpec {
+                    row_count: 2,
+                    inputs: HashMap::from([("earnings".into(), DenseColumn::Integer(vec![6, 5]))]),
+                    relations: HashMap::new(),
+                })
+                .unwrap()
+        })
+        .collect();
+    let mut executor = LifetimeExecutor::<Number>::new(&program, &periods, bound, 2);
+    let all = RowMask::all(2);
+    // Dense comparisons only yield yes or no. Supply unknown at the derived
+    // judgment boundary so the real lifetime gate must resolve both cases.
+    executor.judgment_cache[program.derived_index["eligible"]] = Some(DerivedColumn {
+        values: vec![Undetermined; 2],
+        computed: all.clone(),
+        errors: RowErrors::new(),
+    });
+    let (values, errors) = executor
+        .evaluate_judgment(program.derived_index["qualifies"], &all)
+        .unwrap();
+    assert!(errors.is_empty());
+    assert_eq!(values, [Undetermined, NotHolds]);
+}
+
+#[cfg(test)]
+#[test]
 fn shared_reduction_arguments_visit_each_rule_and_relation_once() {
     for length in [16, 64, 256] {
         let mut text = String::from(
