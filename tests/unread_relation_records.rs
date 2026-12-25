@@ -196,6 +196,35 @@ fn every_read_of_a_relation_is_checked() {
     }
 }
 
+fn filter(source: &str, predicate: Value) -> Value {
+    json!({"name":"selected","arity":2,"derivation":{"source_relation":source,"current_slot":1,"related_slot":0,"slot_entities":["Person","Household"],"predicate":predicate}})
+}
+
+fn atom_program() -> Value {
+    let atom = json!({"kind":"relation_atom","relation":READ,"terms":["candidate","anchor"]});
+    program(vec![filter("roster", atom)], count("selected"))
+}
+
+#[test]
+fn strict_only_programs_do_not_suggest_lenient_binding() {
+    let records = [record("roster", ["p1", "h1"]), record(OTHER, ["p1", "h1"])];
+    let error = run(&atom_program(), &records, "strict").unwrap_err();
+    assert!(
+        error.contains(OTHER) && !error.contains("lenient"),
+        "{error}"
+    );
+    assert!(
+        run(&atom_program(), &records, "lenient")
+            .unwrap_err()
+            .contains("lenient_binding_with_relation_roles")
+    );
+    assert!(
+        run(&program(vec![], count(READ)), &records, "strict")
+            .unwrap_err()
+            .contains("lenient")
+    );
+}
+
 #[test]
 fn repeated_kinds_consume_distinct_positions() {
     let mut spec = program(vec![], count(READ));

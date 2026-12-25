@@ -82,7 +82,8 @@ pub enum RelationBinding {
     Strict,
     /// Retain mismatched tuples without reordering, and read a relation that no
     /// record names as empty even when the tuple is under another relation of
-    /// the same short name; results may be incomplete.
+    /// the same short name. Results may be incomplete. Unavailable with
+    /// relation atoms, exists or path sources.
     Lenient,
 }
 

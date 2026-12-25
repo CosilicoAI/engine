@@ -391,7 +391,7 @@
         },
         {
           "const": "lenient",
-          "description": "Retain mismatched tuples without reordering, and read a relation that no\nrecord names as empty even when the tuple is under another relation of\nthe same short name; results may be incomplete.",
+          "description": "Retain mismatched tuples without reordering, and read a relation that no\nrecord names as empty even when the tuple is under another relation of\nthe same short name. Results may be incomplete. Unavailable with\nrelation atoms, exists or path sources.",
           "type": "string"
         }
       ]

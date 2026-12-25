@@ -163,9 +163,10 @@ pub enum EvalError {
     /// tuple under another relation of the same short name. An empty read
     /// would pass the wrong name off as a zero or a denial (#118).
     #[error(
-        "a rule reads relation `{relation}` for `{entity_id}` over {period_start}..{period_end}, but the dataset has no record under that name; it has a matching one under `{supplied}`, a separate relation; supply the records under the name the rule reads, or, if it has none, use lenient relation binding"
+        "a rule reads relation `{relation}` for `{entity_id}` over {period_start}..{period_end}, but the dataset has no record under that name; it has a matching one under `{supplied}`, a separate relation; supply the records under the name the rule reads{advice}"
     )]
     MisnamedRelation {
+        advice: &'static str,
         relation: String,
         supplied: String,
         entity_id: String,
@@ -3473,6 +3474,11 @@ impl<'a> Engine<'a> {
                 record.interval.contains_period(period) && bound.iter().all(holds)
             }) {
                 return Err(EvalError::MisnamedRelation {
+                    advice: if self.program.uses_relation_atoms() {
+                        ""
+                    } else {
+                        ", or, if it has none, use lenient relation binding"
+                    },
                     relation: relation.to_string(),
                     supplied: supplied.to_string(),
                     entity_id: entity_id.to_string(),
