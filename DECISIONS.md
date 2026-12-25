@@ -12,7 +12,8 @@ the member in `instance_trace` with the outcome `undetermined`. An id that the
 dataset uses for two kinds is a member of each for which an input record or
 relation covers the query period. If no member answers, the rule runs at the
 query id. A successful ordinary answer keeps the members' missing facts and
-any undetermined judgment nodes.
+any undetermined judgment nodes. The two kinds share inputs because lookup
+uses the slot name and id regardless of the record's entity label.
 
 **Why.** Both members were left out, so a household with an unanswered
 purchase-and-prepare question read as a smaller household (#220). The wire format

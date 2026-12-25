@@ -55,6 +55,9 @@ processes queries and their outputs in request order.
   Explain tries each other id identified with the rule's kind by an input
   record or relation slot covering the entire query period.
   Entity-free rules are exempt. An id used for two kinds is a member of each.
+  Both kinds read inputs by slot name and id. If only TaxUnit `p2` supplies
+  `pay = 999`, a Person rule reading `pay` at `p2` also sees 999. Use distinct
+  ids for instances that need separate input values.
   Answers go in `instance_trace` under the rule's public key and member id. When
   a member's evaluation reaches an input the dataset does not give,
   `undetermined_instances` names the member and that input, and a judgment's

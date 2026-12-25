@@ -13,6 +13,10 @@ format: rulespec/v1
 inputs:
   - {name: refused, entity: Household, dtype: Boolean}
 rules:
+  - {name: person_income, kind: derived, entity: Person, dtype: Integer, period: Month,
+     effective_from: 2026-01-01, formula: pay}
+  - {name: tax_income, kind: derived, entity: TaxUnit, dtype: Integer, period: Month,
+     effective_from: 2026-01-01, formula: pay}
   - {name: total, kind: derived, entity: Person, dtype: Integer, period: Month,
      effective_from: 2026-01-01, formula: sum(decision.base)}
   - {name: decision, kind: data_relation,
@@ -310,4 +314,27 @@ fn a_missing_relation_still_fails_the_request() {
         error.contains("missing related entity") && error.contains("p2"),
         "{error}"
     );
+}
+
+#[test]
+fn two_kinds_with_one_id_read_the_same_input() {
+    let extra = fact(
+        "income",
+        "Person",
+        "p2",
+        json!({"kind":"integer","value":1}),
+    );
+    let pay = fact(
+        "pay",
+        "TaxUnit",
+        "p2",
+        json!({"kind":"integer","value":999}),
+    );
+    let result = run(&[extra, pay], &[], &["person_income", "tax_income"]).unwrap();
+    for rule in ["person_income", "tax_income"] {
+        assert_eq!(
+            result["instance_trace"][format!("{MODULE}#{rule}")]["p2"]["value"]["value"],
+            999
+        );
+    }
 }
