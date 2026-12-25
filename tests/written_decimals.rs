@@ -197,8 +197,8 @@ fn every_loader_keeps_the_digits() {
     let artifact = Artifact::from_rulespec_with_source(modules.0[0].0, &modules).unwrap();
     assert_eq!(held(&artifact), vec![json!(digits); 6]);
 
-    let directory = std::env::temp_dir().join(format!("written-decimals-{}", std::process::id()));
-    let directory = directory.canonicalize().unwrap_or(directory);
+    let directory = std::env::temp_dir().canonicalize().unwrap();
+    let directory = directory.join(format!("written-decimals-{}", std::process::id()));
     let checkout = directory.join("rulespec-us");
     std::fs::create_dir_all(checkout.join("us/policies/example")).unwrap();
     std::fs::write(
