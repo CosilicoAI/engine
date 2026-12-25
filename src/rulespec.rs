@@ -7182,7 +7182,8 @@ mod set_tests {
     }
 
     /// Each expression variant, by name, as a judgment. Every relation field
-    /// holds `read`, and every operand reads it too. Lists hold `reads` items.
+    /// holds `read`, and every operand reads it too. Lists of expressions hold
+    /// `reads` items; the lists of terms always hold two.
     fn every_expression(
         read: &str,
         reads: usize,
@@ -7281,7 +7282,7 @@ mod set_tests {
         scalars.chain(judgments).collect()
     }
 
-    /// A rule that costs what `condition` costs.
+    /// A rule with the payload bytes of `condition`. It has three nodes more.
     fn when(condition: JudgmentExprSpec) -> DerivedSemanticsSpec {
         DerivedSemanticsSpec::Scalar {
             expr: ScalarExprSpec::If {
@@ -7316,6 +7317,34 @@ mod set_tests {
             panic!("expected size error")
         };
         i64::try_from(measured - MAX_EXPRESSION_BYTES - 1).unwrap()
+    }
+
+    /// An `exists` and its body can read two relations. The size error charges
+    /// each name once, at its own id, whichever of the two is outside.
+    #[test]
+    fn exists_and_its_body_are_charged_their_own_relations() {
+        let root = "us:policies/root";
+        let rules = ["r", "longer"].map(|name| RuleDefinition {
+            name: name.into(),
+            origin_target: Some(root.into()),
+            kind: Some(RuleKind::DataRelation),
+            ..Default::default()
+        });
+        let mut declarations = [declaration(&rules[0]), declaration(&rules[1])];
+        let doc = RulesDocument::default();
+        let scope = RelationScope::new(&doc, &declarations);
+        let mut program = set_program(root, 0);
+        for (outer, inner) in [("r", "longer"), ("longer", "r")] {
+            program.derived[2].semantics = when(over_limit(JudgmentExprSpec::Exists {
+                relation: outer.into(),
+                terms: vec![TermSpec::Anchor, TermSpec::Candidate],
+                variable_slot: 0,
+                body: Box::new(member(inner)),
+            }));
+            let charge = refused_charge(&mut program, &scope, &mut declarations);
+            // The ids have 27 and 32 bytes, and each of the two terms counts 16.
+            assert_eq!(charge, 27 + 32 + 2 * 16, "`{outer}` is outside");
+        }
     }
 
     #[cfg(feature = "fs")]
@@ -7452,15 +7481,19 @@ mod set_tests {
                 let in_body = refused_charge(&mut program, &scope, &mut declarations);
 
                 let bytes = |expr: &JudgmentExprSpec| expr.runtime_size().bytes as i64;
-                for ((id, bound), charge) in ids.iter().zip(&bound).zip([in_rule, in_body]) {
+                for (place, id, bound, charge) in [
+                    ("rule", &ids[0], &bound[0], in_rule),
+                    ("predicate", &ids[1], &bound[1], in_body),
+                ] {
                     let (renamed, count) = with_ids(&expr, &read, id);
                     let counted = bytes(&expr) + count * (id.len() as i64 - read.len() as i64);
                     if json(bound) != renamed {
-                        wrong.push(format!("{name} is not bound"));
+                        wrong.push(format!("{name} in the {place} is not bound"));
                     }
                     if [bytes(bound), counted] != [charge; 2] {
                         wrong.push(format!(
-                            "{name} is charged {charge}, holds {}, counted {counted}", bytes(bound)
+                            "{name} in the {place} is charged {charge}, holds {}, counted {counted}",
+                            bytes(bound)
                         ));
                     }
                 }
