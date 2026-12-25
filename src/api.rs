@@ -143,6 +143,10 @@ pub struct ExecutionMetadata {
     /// reads in any branch or version. Records may still identify members.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unread_relations: Vec<String>,
+    /// Empty reads mapped to reachable relations with the same short name
+    /// and matching records. Each relation keeps its own result.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub empty_relation_matches: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -427,12 +431,10 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
         .map(|input| input.name.as_str())
         .collect::<Vec<_>>();
     crate::engine::validate_input_spells(&dataset, &request_names)?;
-    let unread = unread_relations(
-        &request.program,
-        &program,
-        &request.dataset,
-        &request.queries,
-    );
+    let outputs = request.queries.iter().flat_map(|query| &query.outputs);
+    let rules = outputs.filter_map(|output| program.resolve_derived_name(output));
+    let read = crate::compile::relations_reached(&request.program, rules.collect());
+    let unread = unread_relations(&read, &program, &request.dataset);
 
     let result = match requested_mode {
         ExecutionMode::Explain => execute_explain(
@@ -440,12 +442,14 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
             &dataset,
             request.queries,
             &members,
+            &read,
             ExecutionMetadata {
                 relation_binding: Some(relation_binding),
                 requested_mode: ExecutionMode::Explain,
                 actual_mode: ExecutionMode::Explain,
                 fallback_reason: None,
                 unread_relations: Vec::new(),
+                empty_relation_matches: BTreeMap::new(),
             },
         ),
         ExecutionMode::Fast => {
@@ -479,18 +483,19 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
                 },
                 None => {
                     let queries = &request.queries;
-                    crate::bulk::try_execute(&program, fast_dataset, queries, relation_binding)?
+                    crate::bulk::try_execute(
+                        &program,
+                        fast_dataset,
+                        queries,
+                        relation_binding,
+                        Some(&read),
+                    )?
                 }
             };
             match fast {
-                crate::bulk::FastPathResult::Executed(response) => {
-                    Ok(response.with_metadata(ExecutionMetadata {
-                        relation_binding: Some(relation_binding),
-                        requested_mode: ExecutionMode::Fast,
-                        actual_mode: ExecutionMode::Fast,
-                        fallback_reason: None,
-                        unread_relations: Vec::new(),
-                    }))
+                crate::bulk::FastPathResult::Executed(mut response) => {
+                    response.metadata.relation_binding = Some(relation_binding);
+                    Ok(response)
                 }
                 crate::bulk::FastPathResult::Unsupported { reason } => execute_explain(
                     &program,
@@ -499,12 +504,14 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
                     &dataset,
                     request.queries,
                     &members,
+                    &read,
                     ExecutionMetadata {
                         relation_binding: Some(relation_binding),
                         requested_mode: ExecutionMode::Fast,
                         actual_mode: ExecutionMode::Explain,
                         fallback_reason: Some(reason),
                         unread_relations: Vec::new(),
+                        empty_relation_matches: BTreeMap::new(),
                     },
                 ),
             }
@@ -516,22 +523,22 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
             "warning[unread_relation_records]: the dataset has records of relation `{relation}`, but no formula reachable from the requested outputs reads it"
         );
     }
+    for (empty, matches) in &response.metadata.empty_relation_matches {
+        for supplied in matches {
+            eprintln!(
+                "warning[empty_relation_match]: a read of `{empty}` was empty while `{supplied}`, a separate relation with the same short name, held matching records"
+            );
+        }
+    }
     response.metadata.unread_relations = unread;
     Ok(response)
 }
 
-/// The dataset's relations that no rule the queried outputs use reads (#118).
-/// Their records are legal: one dataset can serve more outputs than a request
-/// asks for.
 fn unread_relations(
-    spec: &ProgramSpec,
+    read: &HashSet<String>,
     program: &crate::model::Program,
     dataset: &DatasetSpec,
-    queries: &[ExecutionQuery],
 ) -> Vec<String> {
-    let outputs = queries.iter().flat_map(|query| &query.outputs);
-    let rules = outputs.filter_map(|output| program.resolve_derived_name(output));
-    let read = crate::compile::relations_reached(spec, rules.collect());
     let records = dataset.relations.iter().map(|record| &record.name);
     let mut names = records.collect::<BTreeSet<_>>();
     names.retain(|name| {
@@ -915,10 +922,12 @@ fn execute_explain(
     dataset: &crate::model::DataSet,
     queries: Vec<ExecutionQuery>,
     members: &MemberOutputs,
-    metadata: ExecutionMetadata,
+    read: &HashSet<String>,
+    mut metadata: ExecutionMetadata,
 ) -> Result<ExecutionResponse, ApiError> {
     let binding = metadata.relation_binding.unwrap_or_default();
     let mut engine = Engine::new(&program, &dataset).with_relation_binding(binding);
+    engine.reached_relations = Some(read);
     let mut results = Vec::with_capacity(queries.len());
 
     for (position, query) in queries.into_iter().enumerate() {
@@ -1063,6 +1072,7 @@ fn execute_explain(
         });
     }
 
+    metadata.empty_relation_matches = engine.empty_relation_matches;
     Ok(ExecutionResponse { metadata, results })
 }
 

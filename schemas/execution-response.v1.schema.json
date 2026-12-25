@@ -229,6 +229,17 @@
         "actual_mode": {
           "$ref": "#/$defs/ExecutionMode"
         },
+        "empty_relation_matches": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "description": "Empty reads mapped to reachable relations with the same short name\nand matching records. Each relation keeps its own result.",
+          "type": "object"
+        },
         "fallback_reason": {
           "type": [
             "string",

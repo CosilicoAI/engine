@@ -2,7 +2,7 @@
 // uses the checked helpers in engine.rs instead (see clippy.toml).
 #![deny(clippy::arithmetic_side_effects)]
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use rust_decimal::Decimal;
@@ -871,7 +871,10 @@ pub struct Engine<'a> {
     /// The relations some record names. Empty under lenient relation binding,
     /// which turns [`Engine::check_name`] off.
     supplied_relations: BTreeSet<&'a str>,
+    uses_relation_roles: bool,
     namesakes: HashMap<String, Vec<(&'a str, Vec<usize>)>>,
+    pub(crate) reached_relations: Option<&'a HashSet<String>>,
+    pub(crate) empty_relation_matches: BTreeMap<String, BTreeSet<String>>,
     scalar_cache: HashMap<CacheKey, ScalarValue>,
     /// Pre-rounding value of a currency rule whose declared rounding changed it,
     /// keyed like `scalar_cache`. Only populated when rounding actually moved
@@ -1191,7 +1194,7 @@ impl<'a> Engine<'a> {
         Self::with_tracing(program, data, false)
     }
 
-    /// Under lenient binding, a relation that no record names reads as empty.
+    /// Lenient binding disables the wrong-name check on empty reads.
     /// [`Engine::new`] binds strictly: it refuses a read that finds nothing while
     /// records stand under a namesake (#118).
     pub fn with_relation_binding(mut self, binding: crate::api::RelationBinding) -> Self {
@@ -1256,7 +1259,10 @@ impl<'a> Engine<'a> {
             input_index,
             relation_index,
             relation_records,
+            uses_relation_roles,
             namesakes: HashMap::new(),
+            reached_relations: None,
+            empty_relation_matches: BTreeMap::new(),
             supplied_relations: data.relations.iter().map(|r| r.name.as_str()).collect(),
             scalar_cache: HashMap::new(),
             pre_rounding_cache: HashMap::new(),
@@ -3250,13 +3256,11 @@ impl<'a> Engine<'a> {
             };
             let mut ids =
                 engine.direct_related_ids(relation, current_slot, related_slot, entity_id, period);
-            match derived {
-                Some(derived) => ids.extend(derived.iter().cloned()),
-                None if ids.is_empty() => {
-                    let bound = [(current_slot, entity_id)];
-                    engine.check_name(relation, entity_id, &bound, period)?;
-                }
-                None => {}
+            if let Some(derived) = derived {
+                ids.extend(derived.iter().cloned());
+            }
+            if ids.is_empty() {
+                engine.check_name(relation, entity_id, &[(current_slot, entity_id)], period)?;
             }
             ids.sort();
             ids.dedup();
@@ -3445,6 +3449,10 @@ impl<'a> Engine<'a> {
         if self.supplied_relations.is_empty() || self.supplied_relations.contains(relation) {
             return Ok(());
         }
+        // A role program forbids direct records on every derived relation.
+        if self.uses_relation_roles && self.program.relations[relation].derivation.is_some() {
+            return Ok(());
+        }
         let namesakes = self
             .namesakes
             .entry(relation.to_owned())
@@ -3473,6 +3481,16 @@ impl<'a> Engine<'a> {
                 };
                 record.interval.contains_period(period) && bound.iter().all(holds)
             }) {
+                if self
+                    .reached_relations
+                    .is_some_and(|read| read.contains(*supplied))
+                {
+                    self.empty_relation_matches
+                        .entry(relation.to_owned())
+                        .or_default()
+                        .insert(supplied.to_string());
+                    continue;
+                }
                 return Err(EvalError::MisnamedRelation {
                     advice: if self.program.uses_relation_atoms() {
                         ""
@@ -3519,20 +3537,17 @@ impl<'a> Engine<'a> {
                     .get(related_slot)
                     .is_some_and(|candidate| candidate == related_id)
         });
-        if schema.derivation.is_none() {
-            if !direct {
-                let bound = [(current_slot, current_id), (related_slot, related_id)];
-                self.check_name(relation, current_id, &bound, period)?;
-            }
-            return Ok(direct);
-        }
-        // Resolve the derived members even when a tuple already answers, so
-        // the trace records the predicates as it always has.
-        let derived = self.derived_members(relation, current_id, period)?;
-        Ok(direct
-            || derived
+        // Resolve derived members even on a direct hit to preserve the trace.
+        let derived = schema.derivation.is_some()
+            && self
+                .derived_members(relation, current_id, period)?
                 .binary_search_by(|candidate| candidate.as_str().cmp(related_id))
-                .is_ok())
+                .is_ok();
+        if !direct && !derived {
+            let bound = [(current_slot, current_id), (related_slot, related_id)];
+            self.check_name(relation, current_id, &bound, period)?;
+        }
+        Ok(direct || derived)
     }
 
     /// An atom fixes every slot, rather than selecting only the two slots
@@ -3883,7 +3898,8 @@ impl<'a> Engine<'a> {
                 Ok(ids) => candidates.extend(ids.iter().cloned()),
                 Err(error) => return Err((error, effects)),
             }
-        } else if candidates.is_empty() {
+        }
+        if candidates.is_empty() {
             let bound = [(derivation.current_slot, entity_id)];
             self.check_name(source, entity_id, &bound, period)
                 .map_err(|error| (error, Vec::new()))?;
@@ -5316,7 +5332,7 @@ mod relation_resolution_tests {
                 end: Period::month(2026, 1).end,
             },
         };
-        match crate::bulk::try_execute(program, data, &[query], Default::default())
+        match crate::bulk::try_execute(program, data, &[query], Default::default(), None)
             .map_err(|error| error.to_string())?
         {
             crate::bulk::FastPathResult::Executed(response) => {

@@ -207,6 +207,17 @@ fn filter(source: &str, predicate: Value) -> Value {
     json!({"name":"selected","arity":2,"derivation":{"source_relation":source,"current_slot":1,"related_slot":0,"slot_entities":["Person","Household"],"predicate":predicate}})
 }
 
+fn derive_first(mut spec: Value) -> Value {
+    let first = spec["relations"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r["name"] == READ)
+        .unwrap();
+    first["derivation"] = filter("roster", always())["derivation"].take();
+    spec
+}
+
 fn cli(request: &Value) -> (Value, String) {
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -229,9 +240,109 @@ fn cli(request: &Value) -> (Value, String) {
     (serde_json::from_slice(&output.stdout).unwrap(), stderr)
 }
 
+#[test]
+fn derived_count_with_a_reachable_namesake_warns_even_on_an_untaken_branch() {
+    let expr =
+        json!({"kind":"if","condition":always(),"then_expr":count(READ),"else_expr":count(OTHER)});
+    let spec = derive_first(program(vec![], expr));
+    for mode in ["explain", "fast"] {
+        let (response, stderr) = cli(&request(
+            &spec,
+            &[record(OTHER, ["p1", "h1"])],
+            "strict",
+            mode,
+        ));
+        assert_eq!(response["metadata"]["actual_mode"], mode);
+        assert!(response["metadata"]["fallback_reason"].is_null());
+        assert_eq!(
+            response["results"][0]["outputs"]["answer"]["value"]["value"],
+            0
+        );
+        assert_eq!(
+            response["metadata"]["empty_relation_matches"],
+            json!({(READ):[OTHER]})
+        );
+        assert!(
+            stderr.contains("warning[empty_relation_match]")
+                && stderr.contains(READ)
+                && stderr.contains(OTHER),
+            "{stderr}"
+        );
+    }
+    for name in [READ, "roster"] {
+        let (response, _) = cli(&request(
+            &spec,
+            &[record(name, ["p1", "h1"]), record(OTHER, ["p1", "h1"])],
+            "strict",
+            "fast",
+        ));
+        assert_eq!(
+            response["results"][0]["outputs"]["answer"]["value"]["value"],
+            1
+        );
+        assert!(response["metadata"].get("empty_relation_matches").is_none());
+    }
+}
+
+#[test]
+fn empty_combined_members_are_checked() {
+    let mut sum = count(READ);
+    sum["kind"] = json!("sum_related");
+    sum["value"] = json!({"kind":"derived","name":"age"});
+    let candidates = relation("candidates", &["Person", "Household"]);
+    let member =
+        json!({"kind":"relation_member","relation":READ,"current_slot":1,"related_slot":0});
+    for spec in [
+        program(vec![], count(READ)),
+        program(vec![], sum),
+        program(vec![filter(READ, always())], count("selected")),
+        program(
+            vec![filter("candidates", member), candidates],
+            count("selected"),
+        ),
+    ] {
+        let mut records = vec![record(OTHER, ["p1", "h1"])];
+        if spec["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "candidates")
+        {
+            records.push(record("candidates", ["p1", "h1"]));
+        }
+        assert_refused(&derive_first(spec), &records, [READ, OTHER]);
+    }
+}
+
 fn atom_program() -> Value {
     let atom = json!({"kind":"relation_atom","relation":READ,"terms":["candidate","anchor"]});
     program(vec![filter("roster", atom)], count("selected"))
+}
+
+#[test]
+fn both_requested_relations_keep_their_own_answers() {
+    let mut spec = atom_program();
+    let mut other = spec["derived"][0].clone();
+    other["name"] = json!("other");
+    other["expr"] = count(OTHER);
+    spec["derived"].as_array_mut().unwrap().push(other);
+    for mode in ["explain", "fast"] {
+        let mut req = request(
+            &spec,
+            &[record("roster", ["p1", "h1"]), record(OTHER, ["p1", "h1"])],
+            "strict",
+            mode,
+        );
+        req["queries"][0]["outputs"] = json!(["answer", "other"]);
+        let (response, _) = cli(&req);
+        let outputs = &response["results"][0]["outputs"];
+        assert_eq!(outputs["answer"]["value"]["value"], 0);
+        assert_eq!(outputs["other"]["value"]["value"], 1);
+        assert_eq!(
+            response["metadata"]["empty_relation_matches"],
+            json!({(READ):[OTHER]})
+        );
+    }
 }
 
 #[test]
@@ -344,6 +455,47 @@ fn unread_records_can_still_select_member_instances() {
         cli(&req).0["results"][0]["outputs"]["age"]["value"]["value"],
         9
     );
+}
+
+#[test]
+fn derived_only_relations_cannot_have_misnamed_direct_records() {
+    let mut spec = derive_first(atom_program());
+    spec["relations"][0]["derivation"]["source_relation"] = json!("candidates");
+    spec["relations"]
+        .as_array_mut()
+        .unwrap()
+        .push(relation("candidates", &["Person", "Household"]));
+    let candidate = record("candidates", ["p1", "h1"]);
+    let direct = [candidate.clone(), record(READ, ["p1", "h1"])];
+    assert!(
+        run(&spec, &direct, "strict")
+            .unwrap_err()
+            .contains("supplied_tuples_for_derived_relation")
+    );
+    let other = [candidate, record(OTHER, ["p1", "h1"])];
+    assert_eq!(run(&spec, &other, "strict"), Ok((json!(0), json!([OTHER]))));
+}
+
+#[test]
+fn derived_membership_requires_both_ids() {
+    let membership =
+        json!({"kind":"relation_member","relation":READ,"current_slot":1,"related_slot":0});
+    let candidates = relation("candidates", &["Person", "Household"]);
+    let spec = derive_first(program(
+        vec![filter("candidates", membership), candidates],
+        count("selected"),
+    ));
+    let mut records = vec![
+        record("candidates", ["p1", "h1"]),
+        record(OTHER, ["p2", "h1"]),
+    ];
+    assert_eq!(
+        run(&spec, &records, "strict"),
+        Ok((json!(0), json!([OTHER])))
+    );
+    records[1] = record(OTHER, ["p1", "h1"]);
+    records.push(record("roster", ["p2", "h1"]));
+    assert_refused(&spec, &records, [READ, OTHER]);
 }
 
 #[test]
