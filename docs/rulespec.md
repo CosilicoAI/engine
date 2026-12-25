@@ -1294,7 +1294,9 @@ The bare-name checks have five exceptions:
   accepted;
 - `ProgramSpec` JSON: each of its reads names its kind (`parameter_lookup`,
   `derived`, `input`, `relation_member`, `period_start`), so no name chooses
-  between declarations.
+  between declarations. A `parameter_lookup` must name a declared parameter,
+  including in a nested index, a rule version or a relation predicate. The
+  compiler reports the missing name and the rule or relation that reads it.
 
 ## Currency rounding
 

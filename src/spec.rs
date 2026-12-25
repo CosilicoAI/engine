@@ -3,7 +3,7 @@
 //! `RulesDocument.key_diagnostics`. The latter holds loader diagnostics and
 //! is not part of the compiled program.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,8 @@ use crate::number::read_decimal;
 
 #[derive(Debug, Error)]
 pub enum SpecError {
+    #[error("unknown parameter `{parameter}` referenced by `{reader}`")]
+    UnknownParameter { reader: String, parameter: String },
     #[error("{kind} `{prefix}…` exceeds the limit of {} bytes", MAX_NAME_BYTES)]
     NameTooLong { kind: &'static str, prefix: String },
     #[error("invalid selected-year input: {0}")]
@@ -553,7 +555,8 @@ impl ProgramSpec {
     }
 
     /// Check `tables` as this program's interval tables: what each is called,
-    /// what it holds, and every formula that reads one.
+    /// what it holds, and every formula that reads one. Check parameter
+    /// references in the same walk, even when there are no interval tables.
     /// [`Self::to_program`] passes the program's own and an override passes
     /// the ones it would put in their place, so both meet the same checks.
     pub(crate) fn check_interval_tables(
@@ -565,8 +568,14 @@ impl ProgramSpec {
         for table in tables {
             checked.add_interval_table(table.to_model()?)?;
         }
-        for (name, id, expression) in self.expressions() {
-            expression.check_interval_tables(name, id, &checked.interval_tables)?;
+        let parameters = self.parameters.iter().map(|p| p.name.as_str()).collect();
+        for (reader, id, expression) in self.expressions() {
+            let lookups = Lookups {
+                reader,
+                tables: &checked.interval_tables,
+                parameters: &parameters,
+            };
+            expression.runtime_size(id, None, Some(lookups))?;
         }
         Ok(checked.interval_tables)
     }
@@ -1650,22 +1659,11 @@ impl Expression<'_> {
             .check(MAX_EXPRESSION_SIZE, || self.location(name))
     }
 
-    /// Check every interval table operation against the table it reads.
-    fn check_interval_tables(
-        &self,
-        name: &str,
-        id: Option<&str>,
-        tables: &HashMap<String, IntervalTable>,
-    ) -> Result<(), SpecError> {
-        self.runtime_size(id, None, Some((name, tables)))
-            .map(|_| ())
-    }
-
     fn runtime_size(
         &self,
         id: Option<&str>,
         bindings: Option<&HashMap<String, String>>,
-        tables: Option<(&str, &HashMap<String, IntervalTable>)>,
+        lookups: Option<Lookups<'_>>,
     ) -> Result<ExpressionSize, SpecError> {
         let mut names = Names {
             bindings,
@@ -1678,7 +1676,7 @@ impl Expression<'_> {
             },
             // A read declares an input even without an explicit inputs block.
             origin: id.and_then(crate::model::public_rule_target),
-            tables,
+            lookups,
             valid: Ok(()),
         };
         let size = match self {
@@ -1690,6 +1688,13 @@ impl Expression<'_> {
     }
 }
 
+/// Declarations visible to one expression during lookup validation.
+struct Lookups<'a> {
+    reader: &'a str,
+    tables: &'a HashMap<String, IntervalTable>,
+    parameters: &'a HashSet<&'a str>,
+}
+
 /// What resolution will do to the names an expression reads, so the count
 /// charges each name at the length it will have.
 struct Names<'a> {
@@ -1699,9 +1704,7 @@ struct Names<'a> {
     module: Option<&'a str>,
     /// The module whose input ids an input slot must fit.
     origin: Option<&'a str>,
-    /// This expression's owner and the program's tables, to check the
-    /// expression's table reads against.
-    tables: Option<(&'a str, &'a HashMap<String, IntervalTable>)>,
+    lookups: Option<Lookups<'a>>,
     valid: Result<(), SpecError>,
 }
 
@@ -1712,7 +1715,7 @@ impl Default for Names<'_> {
             bindings: None,
             module: None,
             origin: None,
-            tables: None,
+            lookups: None,
             valid: Ok(()),
         }
     }
@@ -1728,7 +1731,7 @@ impl Names<'_> {
 
     /// A name read as a value, which a table's is not.
     fn value(&mut self, name: &str) {
-        if let Some((reader, tables)) = self.tables
+        if let Some(Lookups { reader, tables, .. }) = &self.lookups
             && self.valid.is_ok()
             && tables.contains_key(name)
         {
@@ -1737,7 +1740,7 @@ impl Names<'_> {
     }
 
     fn table_operation(&mut self, table: &str, op: &IntervalTableOp) -> ExpressionSize {
-        if let Some((reader, tables)) = self.tables
+        if let Some(Lookups { reader, tables, .. }) = &self.lookups
             && self.valid.is_ok()
         {
             self.valid = check_operation(tables, reader, table, op).map_err(SpecError::from);
@@ -2295,6 +2298,15 @@ impl ScalarExprSpec {
                 Self::PeriodStart | Self::PeriodEnd => Size::default(),
                 Self::ParameterLookup { parameter, index } => {
                     names.value(parameter);
+                    if let Some(lookups) = &names.lookups
+                        && names.valid.is_ok()
+                        && !lookups.parameters.contains(parameter.as_str())
+                    {
+                        names.valid = Err(SpecError::UnknownParameter {
+                            reader: lookups.reader.to_string(),
+                            parameter: parameter.clone(),
+                        });
+                    }
                     Size::text(parameter) + index.measure(names)
                 }
                 Self::IntervalTable { table, op, input } => {

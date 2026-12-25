@@ -2348,6 +2348,11 @@ mod membership_context_tests {
                      "current_slot": 1, "related_slot": 0}
         }));
         let spec: ProgramSpec = serde_json::from_value(json!({
+            "parameters": [{"name": "rate", "unit": null, "indexed_by": "key",
+                "versions": [{"effective_from": "2026-01-01", "values": {
+                    "0": {"kind": "integer", "value": 0},
+                    "1": {"kind": "integer", "value": 1}
+                }}]}],
             "relations": [
                 {"name": "member", "arity": 2, "slot_entities": ["Person", "Household"]},
                 {"name": "head", "arity": 2, "slot_entities": ["Person", "Household"]},

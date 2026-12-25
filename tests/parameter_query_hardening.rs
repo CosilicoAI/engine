@@ -578,3 +578,37 @@ fn the_format_2_loader_refuses_a_non_indexed_parameter_with_another_key() {
         "{error}"
     );
 }
+
+#[test]
+fn compile_checks_parameter_lookup_targets() {
+    let raw = json!({
+        "parameters": [parameter("rate", Some("rank"), json!([version("2026-01-01", &[(1, 10)])]))],
+        "derived": [scalar_rule("amount", json!({
+            "kind": "parameter_lookup", "parameter": "rate", "index": lookup("rank", 0)
+        }))]
+    });
+    let mut twin = raw.clone();
+    twin["parameters"].as_array_mut().unwrap().push(parameter(
+        "rank",
+        None,
+        json!([version("2026-01-01", &[(0, 1)])]),
+    ));
+    assert_refused_everywhere(raw, twin, &["amount"], "unknown parameter `rank`");
+}
+
+#[test]
+fn compile_checks_parameter_lookups_in_relation_predicates() {
+    let raw = json!({"relations": [
+        {"name": "members", "arity": 2, "slot_entities": ["Household", "Person"]},
+        {"name": "selected", "arity": 2, "slot_entities": ["Household", "Person"],
+         "derivation": {"source_relation": "members", "current_slot": 0, "related_slot": 1,
+             "predicate": {"kind": "comparison", "op": "gt",
+                           "left": lookup("limit", 0), "right": literal(0)}}}
+    ]});
+    let error = CompiledProgramArtifact::compile(program(raw)).unwrap_err();
+    assert!(
+        error.to_string().contains("unknown parameter `limit`"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("selected"), "{error}");
+}
