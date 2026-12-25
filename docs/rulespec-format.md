@@ -342,14 +342,11 @@ rules:
         formula: eitc_phase_in_rates[eitc_capped_child_count]
 ```
 
-A quoted cell with an exponent follows the rule's `dtype`: in a `Text` table
-`'1E2'` is a code and stays text, and in any other table it is the number 100.
-Write every code in quotes. YAML reads a cell without them as a number before
-the engine sees it, so a bare `1E2` is the number 100 in a `Text` table too, and
-a bare number that YAML itself spells with an exponent, such as `1e-7`, is
-refused there. Quoted digits without an exponent (`'100'`) are still a number in
-a `Text` table
-([#341](https://github.com/TheAxiomFoundation/axiom-rules-engine/issues/341)).
+In a `Text` parameter table, each cell must be a YAML string. Quote codes such
+as `'007'`, `'1.50'`, `'1E2'` and `'2025-01-01'` to keep their spelling.
+`'007'` and `'7'` are distinct. A plain string such as `A1` also works.
+If YAML reads a cell as a number, boolean or null, the reader names its key
+and asks for quotes. Other parameter tables still read `'1E2'` as 100.
 
 ## Interval tables
 
