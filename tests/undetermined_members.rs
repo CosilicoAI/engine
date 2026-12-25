@@ -388,8 +388,13 @@ fn a_member_without_the_related_entity_is_listed() {
             .collect::<Vec<_>>()
     };
     for (relations, rule, message) in [
-        // Nobody answers, so the request fails as before.
-        (homes(&[]), "projected", "missing related entity"),
+        // Nobody answers, so the request fails as before. The error is the
+        // member's: the household has no such tuple either.
+        (
+            homes(&[]),
+            "projected",
+            "#relation.decision` from `p2` over 2026-01-01",
+        ),
         // These are errors of another sort. In the last, `h1` refused, so the
         // filter and not a missing record leaves `p1` without a home.
         (

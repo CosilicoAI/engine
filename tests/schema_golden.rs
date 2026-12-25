@@ -117,6 +117,40 @@ fn schemas_are_current() {
     );
 }
 
+/// A missing fact is an input or a tuple of a relation, never both or neither.
+/// A client may write the other one as null.
+#[test]
+fn a_missing_fact_names_an_input_or_a_relation() {
+    let validator = validator("execution-response.v1.schema.json");
+    let response = |names: serde_json::Value| {
+        let mut fact = serde_json::json!({"entity_id": "p", "start": "2026-01-01",
+            "end": "2026-01-31"});
+        let fields = names.as_object().unwrap().clone();
+        fact.as_object_mut().unwrap().extend(fields);
+        serde_json::json!({
+            "metadata": {"requested_mode": "explain", "actual_mode": "explain"},
+            "results": [{"entity_id": "h", "outputs": {},
+                "period": {"period_kind": "month", "start": "2026-01-01", "end": "2026-01-31"},
+                "undetermined_instances": {"rule": {"p": fact}}}]
+        })
+    };
+    for (names, valid) in [
+        (serde_json::json!({"input": "pay"}), true),
+        (serde_json::json!({"relation": "home"}), true),
+        (serde_json::json!({"input": "pay", "relation": null}), true),
+        (serde_json::json!({"input": null, "relation": "home"}), true),
+        (
+            serde_json::json!({"input": "pay", "relation": "home"}),
+            false,
+        ),
+        (serde_json::json!({"input": null, "relation": null}), false),
+        (serde_json::json!({}), false),
+    ] {
+        let errors = schema_errors(&validator, &response(names.clone()));
+        assert_eq!(errors.is_empty(), valid, "{names}: {errors:?}");
+    }
+}
+
 #[test]
 fn published_schemas_are_valid_draft07() {
     for named in all_schemas() {

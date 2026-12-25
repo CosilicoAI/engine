@@ -458,7 +458,35 @@
       "type": "string"
     },
     "MissingFact": {
-      "description": "The first fact an evaluation reached that no record gives: an `input`, or\na tuple of the `relation` in which the rule needs exactly one entity. The\nevaluation stops there, so others can be missing too.",
+      "description": "The first fact an evaluation reached that no record gives: an `input`, or\na tuple of the `relation` in which the rule needs exactly one entity.\nExactly one of the two is set. The evaluation stops there, so others can be\nmissing too.",
+      "oneOf": [
+        {
+          "properties": {
+            "input": {
+              "type": "string"
+            },
+            "relation": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "input"
+          ]
+        },
+        {
+          "properties": {
+            "input": {
+              "type": "null"
+            },
+            "relation": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "relation"
+          ]
+        }
+      ],
       "properties": {
         "end": {
           "format": "date",

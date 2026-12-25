@@ -16,6 +16,7 @@ from pydantic import (
     StrictBool,
     field_validator,
     model_serializer,
+    model_validator,
 )
 
 
@@ -674,7 +675,7 @@ DerivedTraceNode = Annotated[
 class MissingFact(BaseModel):
     """The first fact an evaluation reached that no record gives.
 
-    One of ``input`` and ``relation`` is set.
+    Exactly one of ``input`` and ``relation`` is set.
     """
 
     input: str | None = None
@@ -682,6 +683,12 @@ class MissingFact(BaseModel):
     entity_id: str
     start: date
     end: date
+
+    @model_validator(mode="after")
+    def _is_an_input_or_a_relation(self) -> MissingFact:
+        if (self.input is None) == (self.relation is None):
+            raise ValueError("exactly one of input and relation must be set")
+        return self
 
 
 class QueryResult(BaseModel):

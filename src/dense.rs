@@ -6111,6 +6111,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
             let error = match counts[row] {
                 0 => Some(EvalError::MissingRelation {
                     relation: relation_name.to_string(),
+                    current_slot: self.program.relations[relation].key.current_slot,
                     entity_id: row.to_string(),
                     period_start: self.period.start,
                     period_end: self.period.end,
@@ -6374,6 +6375,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
                 }
                 0 => EvalError::MissingRelation {
                     relation: relation_name.to_string(),
+                    current_slot: self.program.relations[relation].key.current_slot,
                     entity_id: row.to_string(),
                     period_start: self.period.start,
                     period_end: self.period.end,

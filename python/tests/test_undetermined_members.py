@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError
 
-from axiom_rules_engine.models import QueryResult
+from axiom_rules_engine.models import MissingFact, QueryResult
 
 MODULE = "us:policies/example/unit"
 
@@ -33,3 +34,16 @@ def test_a_result_names_the_fact_a_member_lacks(lacking: dict[str, str]) -> None
     assert read.instance_trace[rule]["p3"].outcome == "undetermined"
     lacks = read.undetermined_instances[rule]["p3"]
     assert lacks.model_dump(mode="json", exclude_none=True) == fact
+
+
+@pytest.mark.parametrize(
+    "names",
+    [{}, {"input": None, "relation": None}, {"input": "pay", "relation": "lives_in"}],
+)
+def test_a_missing_fact_is_an_input_or_a_relation(names: dict[str, str | None]) -> None:
+    fact = {"entity_id": "p3", "start": "2026-01-01", "end": "2026-02-01"}
+    with pytest.raises(ValidationError, match="exactly one of input and relation"):
+        MissingFact.model_validate({**fact, **names})
+    # Null stands for a name that is not set, as this model writes it.
+    read = MissingFact.model_validate({**fact, "input": "pay", "relation": None})
+    assert MissingFact.model_validate(read.model_dump()) == read

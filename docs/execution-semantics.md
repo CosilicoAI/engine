@@ -59,28 +59,39 @@ processes queries and their outputs in request order.
     identifies nobody. An id used for two kinds is a member of each.
   - The record or tuple must overlap the query period: a person who moves in on
     January 15 is tried for January. In a period that ends on the day of the
-    month it starts on, such as `2026-01-01..2026-02-01`, the end belongs to the
-    next period. A record of an input that a rule reads with `input_for_year`
-    counts in every period. An id with no such record is in neither list. A
-    count or a sum still reads only tuples that cover the whole period, so a
-    unit's size for January leaves out the person of January 15.
+    month it starts on, such as `2026-01-01..2026-02-01`, or a benefit week that
+    ends seven days after it starts, the end belongs to the next period, and so
+    does the end of each record. A record that starts and ends on one day holds
+    that day either way. One that ends before it starts holds no day: it is not
+    refused, and no lookup finds it. A record of an input that a rule reads with
+    `input_for_year` counts in every period. An id with no record that counts is
+    in neither list. A count or a sum still reads only tuples that cover the
+    whole period, so a unit's size for January leaves out the person of
+    January 15.
   - Two kinds with one id share its inputs. If only TaxUnit `p2` supplies
     `pay = 999`, a Person rule reading `pay` at `p2` also sees 999. Use distinct
     ids for instances that need separate values. `input_for_year` is stricter:
     the record it picks must be labelled with the kind the input declares.
   - Answers go in `instance_trace` under the rule's public key and member id.
     When an evaluation reaches an input the dataset does not give, or needs
-    exactly one related entity and no record gives a tuple,
-    `undetermined_instances` names the member and that input or relation, and a
-    judgment's node says `undetermined`. The evaluation stops there, so a later
-    condition that would settle a judgment is not looked at. Other errors fail
-    the request, such as a filter that leaves the rule nobody.
-  - If nobody has an answer, in the period or outside it, the request fails for
-    a missing related entity. Otherwise Explain evaluates the rule at the query
-    id as an ordinary output, and the missing facts stand beside it. If only an
-    id outside the period has an answer, `outputs` has none, and the rule's
-    entry in `instance_trace` holds none either. An id outside the period that
-    also has another kind does not count here.
+    exactly one related entity and no record gives it a tuple at the slot the
+    rule reads from, `undetermined_instances` names the member and that input or
+    relation, and a judgment's node says `undetermined`. The evaluation stops
+    there, so a later condition that would settle a judgment is not looked at.
+    Other errors fail the request, such as a filter that leaves the rule nobody.
+  - What happens at the query id depends on who answers:
+    1. A member answers. The rule is not evaluated at the query id, and
+       `outputs` has no value for it.
+    2. Nobody answers, and somebody lacks a related entity. The request fails
+       and names the relation and the id.
+    3. Nobody answers for want of an input, or there is nobody. Explain
+       evaluates the rule at the query id as an ordinary output. If that
+       succeeds, the missing facts stand beside its value.
+  - An id with no record in the period is tried only when no member answers, and
+    only if it has no other kind. If it answers, neither 2 nor 3 applies:
+    `outputs` has no value, and the rule's entry in `instance_trace` doesn't show
+    that id. If it fails for anything but a missing input, 2 applies with its
+    error.
 - **Each Explain result matches the query run alone.** Queries share a cache.
   The roots of `trace` are the completed rules at the query id reached by
   this query's evaluations. This includes a household rule a member reads,

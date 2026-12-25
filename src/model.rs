@@ -83,27 +83,33 @@ impl Interval {
     }
 }
 
-/// The days that some interval covers: the intervals in the order of their
-/// starts, each with the latest end so far, so that one search finds an overlap.
-pub(crate) struct Spans(Vec<Interval>);
+/// The days that some interval covers, in the order of the starts, so that one
+/// search finds an overlap. Each start stands with the latest last day so far:
+/// first with every end read as a day of its interval, then with every end read
+/// as the first day after it. An interval that starts and ends on one day holds
+/// that day both ways, and one that ends before it starts holds none.
+pub(crate) struct Spans(Vec<(NaiveDate, [NaiveDate; 2])>);
 
 impl Spans {
     pub(crate) fn new(mut intervals: Vec<Interval>) -> Self {
+        intervals.retain(|interval| interval.start <= interval.end);
         intervals.sort_by_key(|interval| interval.start);
-        let mut latest = NaiveDate::MIN;
-        for interval in &mut intervals {
-            latest = latest.max(interval.end);
-            interval.end = latest;
-        }
-        Self(intervals)
+        let mut latest = [NaiveDate::MIN; 2];
+        let spans = intervals.into_iter().map(|Interval { start, end }| {
+            let before = end - Duration::days((start < end).into());
+            latest = [latest[0].max(end), latest[1].max(before)];
+            (start, latest)
+        });
+        Self(spans.collect())
     }
 
     /// Whether some interval shares a day with `period`, reading its ends the
     /// way `period` is written.
     pub(crate) fn overlap(&self, period: &Period) -> bool {
-        let next = Duration::days(period.end_is_the_next_start().into());
-        let started = self.0.partition_point(|i| i.start <= period.end - next);
-        started > 0 && self.0[started - 1].end >= period.start + next
+        let next = period.end_is_the_next_start();
+        let last = period.end - Duration::days(next.into());
+        let started = self.0.partition_point(|(start, _)| *start <= last);
+        started > 0 && self.0[started - 1].1[usize::from(next)] >= period.start
     }
 }
 
@@ -1550,44 +1556,109 @@ pub fn year_of(period: &Period) -> i32 {
 }
 
 #[cfg(test)]
-#[test]
-fn an_overlap_reads_the_end_the_way_the_period_writes_it() {
-    let date = |text: &str| text.parse::<NaiveDate>().expect("a date");
-    let (month, week) = (PeriodKind::Month, PeriodKind::BenefitWeek);
-    for (kind, start, end, records) in [
-        // The last day is in January, or it is the first of February.
-        (&month, "2026-01-01", "2026-01-31", [true, true, true]),
-        (&month, "2026-01-01", "2026-02-01", [false, true, false]),
-        (&week, "2026-01-05", "2026-01-11", [true, true, true]),
-        (&week, "2026-01-05", "2026-01-12", [false, true, false]),
-    ] {
-        let period = Period {
-            kind: kind.clone(),
-            start: date(start),
-            end: date(end),
-        };
-        let mut spans = Vec::new();
-        for (record, expected) in [
-            ("2025-12-01", start),
-            ("2026-01-08", "2026-01-08"),
-            (end, "2026-12-31"),
-        ]
-        .into_iter()
-        .zip(records)
-        {
-            let (start, end) = (date(record.0), date(record.1));
-            let overlap = Spans::new(vec![Interval { start, end }]).overlap(&period);
-            assert_eq!(overlap, expected, "{record:?} {period:?}");
-            spans.insert(0, Interval { start, end });
+mod span_tests {
+    use super::{Duration, Interval, NaiveDate, Period, PeriodKind, Spans};
+
+    fn date(text: &str) -> NaiveDate {
+        text.parse().expect("a date")
+    }
+
+    fn overlap(records: &[(NaiveDate, NaiveDate)], period: &Period) -> bool {
+        let intervals = records.iter().map(|&(start, end)| Interval { start, end });
+        Spans::new(intervals.collect()).overlap(period)
+    }
+
+    /// Each period as both conventions write it: a month, a tax year that
+    /// starts on April 6, a benefit week and a single day.
+    #[test]
+    fn a_record_counts_on_every_day_of_the_period_and_on_no_other() {
+        let day = || PeriodKind::Custom("day".into());
+        for (kind, start, last, end) in [
+            (PeriodKind::Month, "2026-01-01", "2026-01-31", "2026-01-31"),
+            (PeriodKind::Month, "2026-01-01", "2026-01-31", "2026-02-01"),
+            (PeriodKind::Month, "2028-02-01", "2028-02-29", "2028-02-29"),
+            (PeriodKind::Month, "2028-02-01", "2028-02-29", "2028-03-01"),
+            (
+                PeriodKind::TaxYear,
+                "2026-04-06",
+                "2027-04-05",
+                "2027-04-05",
+            ),
+            (
+                PeriodKind::TaxYear,
+                "2026-04-06",
+                "2027-04-05",
+                "2027-04-06",
+            ),
+            (
+                PeriodKind::BenefitWeek,
+                "2026-01-05",
+                "2026-01-11",
+                "2026-01-11",
+            ),
+            (
+                PeriodKind::BenefitWeek,
+                "2026-01-05",
+                "2026-01-11",
+                "2026-01-12",
+            ),
+            (day(), "2026-01-05", "2026-01-05", "2026-01-05"),
+        ] {
+            let (first, last, end) = (date(start), date(last), date(end));
+            let period = Period {
+                kind,
+                start: first,
+                end,
+            };
+            let one = Duration::days(1);
+            let next = last + one;
+            for day in first.iter_days().take_while(|day| *day <= last) {
+                assert!(overlap(&[(day, day)], &period), "{day} {period:?}");
+            }
+            for day in [first - one, next] {
+                assert!(!overlap(&[(day, day)], &period), "{day} {period:?}");
+            }
+            // The neighbours, written as the period is.
+            let written = if end == last { one } else { Duration::zero() };
+            let neighbours = [
+                (first - Duration::days(30), first - written),
+                (next, next + Duration::days(30)),
+            ];
+            assert!(!overlap(&neighbours, &period), "{period:?}");
+            // A record that ends before it starts holds no day.
+            if first < last {
+                assert!(!overlap(&[(last, first)], &period), "{period:?}");
+            }
+            assert!(!overlap(&[], &period));
         }
-        // Together, whatever their order, and with a gap around the period.
-        assert!(Spans::new(spans.clone()).overlap(&period));
-        spans.remove(1);
-        assert_eq!(Spans::new(spans.clone()).overlap(&period), records[0]);
-        // The interval that started last need not be the one that ends last.
-        spans[0].start = date("2025-01-01");
-        spans[0].end = period.end;
-        assert!(Spans::new(spans).overlap(&period));
+    }
+
+    /// Every pair of records within a few days of a week, against the days
+    /// that each one holds.
+    #[test]
+    fn two_records_overlap_a_week_when_one_of_them_holds_a_day_of_it() {
+        let day = |offset| date("2026-01-01") + Duration::days(offset);
+        let records = (0..15).flat_map(|start| (0..15).map(move |end| (start, end)));
+        let records = records.collect::<Vec<(i64, i64)>>();
+        // The week is days 4 to 10.
+        for (end, ends_after) in [(10, false), (11, true)] {
+            let period = Period {
+                kind: PeriodKind::BenefitWeek,
+                start: day(4),
+                end: day(end),
+            };
+            let holds = |(start, end): (i64, i64)| {
+                let last = end - i64::from(ends_after && start < end);
+                (4..=10).any(|day| start <= day && day <= last)
+            };
+            for &one in &records {
+                for &other in &records {
+                    let pair = [one, other].map(|(start, end)| (day(start), day(end)));
+                    let expected = holds(one) || holds(other);
+                    assert_eq!(overlap(&pair, &period), expected, "{one:?} {other:?} {end}");
+                }
+            }
+        }
     }
 }
 

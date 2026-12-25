@@ -108,10 +108,13 @@ pub struct ExecutionQuery {
     /// kind. A record of an input that a rule reads by a named year counts in
     /// every period. Member values are in `instance_trace`, not in `outputs`.
     /// A member missing an input or a related entity is in
-    /// `undetermined_instances`, and any other error fails the request. When
-    /// nobody answers, in the period or outside it, the request fails for a
-    /// missing related entity. Otherwise the output keeps its ordinary meaning
-    /// and is evaluated at `entity_id`, beside what the members lack.
+    /// `undetermined_instances`, and any other error fails the request. If a
+    /// member answers, the rule is not evaluated at `entity_id`. If nobody
+    /// answers and somebody lacks a related entity, the request fails. If
+    /// nobody answers for want of an input, or there is nobody, the output keeps
+    /// its ordinary meaning: it is evaluated at `entity_id`, and what the members
+    /// lack stands beside the answer. An id with no record in the period is asked
+    /// only when no member answers. If it answers, `outputs` has no value either.
     pub outputs: Vec<String>,
     /// Decision/assessment time: the date the determination is made, as
     /// opposed to `period`, which is valid time — the benefit period the law
@@ -182,10 +185,12 @@ pub struct QueryResult {
 }
 
 /// The first fact an evaluation reached that no record gives: an `input`, or
-/// a tuple of the `relation` in which the rule needs exactly one entity. The
-/// evaluation stops there, so others can be missing too.
+/// a tuple of the `relation` in which the rule needs exactly one entity.
+/// Exactly one of the two is set. The evaluation stops there, so others can be
+/// missing too.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(transform = input_or_relation))]
 pub struct MissingFact {
     /// The name a dataset gives the input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,6 +202,22 @@ pub struct MissingFact {
     pub entity_id: String,
     pub start: NaiveDate,
     pub end: NaiveDate,
+}
+
+/// Let the schema refuse a [`MissingFact`] with both names or with neither. A
+/// null counts as no name, as it does for a client that writes every field.
+#[cfg(feature = "schema")]
+fn input_or_relation(schema: &mut schemars::Schema) {
+    let only = |set: &str, other: &str| {
+        serde_json::json!({
+            "properties": { set: { "type": "string" }, other: { "type": "null" } },
+            "required": [set],
+        })
+    };
+    schema.insert(
+        "oneOf".to_string(),
+        serde_json::json!([only("input", "relation"), only("relation", "input")]),
+    );
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -654,6 +675,7 @@ fn missing_fact(error: &EvalError, catalog: &BTreeMap<String, Vec<String>>) -> O
             entity_id,
             period_start,
             period_end,
+            ..
         } => {
             let relation = Some(relation.clone());
             (None, relation, entity_id, period_start, period_end)
@@ -717,11 +739,13 @@ fn query_entity_kinds(
 /// records and relation slots that overlap the query period, so a member who
 /// joins or leaves during it is found, and one of another year is not. A rule
 /// reads an annual fact by the year it names (`input_for_year`), so a record
-/// of one is evidence in every period. A member with no facts is still found
-/// (and undetermined when its rule needs one). An id used for two kinds is a
-/// member of each. When no id of the kind answers, `execute_explain`
-/// evaluates the output at the query's id after all, so a request that fails
-/// without member outputs still fails.
+/// of one is evidence in every period. A record that ends before it starts
+/// holds no day and is evidence in none: no lookup finds it either. A member
+/// with no facts is still found (and undetermined when its rule needs one). An
+/// id used for two kinds is a member of each. When nobody answers and nobody
+/// lacks a related entity, `execute_explain` evaluates the output at the
+/// query's id after all, so a request that fails without member outputs still
+/// fails.
 struct MemberOutputs {
     /// Per query position: output reference -> the rule's canonical kind.
     by_query: Vec<BTreeMap<String, String>>,
@@ -763,11 +787,10 @@ impl MemberOutputs {
         for input in &dataset.inputs {
             let kind = canonical(&input.entity);
             let ids = ids_by_kind.entry(kind.clone()).or_default();
-            let (start, end) = if program.selected_year_inputs.contains_key(&input.name) {
-                (NaiveDate::MIN, NaiveDate::MAX)
-            } else {
-                (input.interval.start, input.interval.end)
-            };
+            let (mut start, mut end) = (input.interval.start, input.interval.end);
+            if start <= end && program.selected_year_inputs.contains_key(&input.name) {
+                (start, end) = (NaiveDate::MIN, NaiveDate::MAX);
+            }
             ids.entry(input.entity_id.clone())
                 .or_default()
                 .push(Interval { start, end });
@@ -1153,9 +1176,14 @@ fn execute_explain(
                     // value, and the response says so; the other members
                     // still answer. A filter that leaves the rule nobody is
                     // no missing fact.
-                    let fact = missing_fact(&error, &input_catalog).filter(|fact| {
-                        let relation = fact.relation.as_deref();
-                        relation.is_none_or(|it| engine.lacks_tuples(it, &fact.entity_id, &period))
+                    let fact = missing_fact(&error, &input_catalog).filter(|_| match &error {
+                        EvalError::MissingRelation {
+                            relation,
+                            current_slot,
+                            entity_id,
+                            ..
+                        } => engine.lacks_tuples(relation, *current_slot, entity_id, &period),
+                        _ => true,
                     });
                     let Some(fact) = fact else {
                         return Err(error.into());
@@ -1281,6 +1309,7 @@ fn undetermined_node(derived: &crate::model::Derived, entity_id: &str) -> Derive
         parameter_reads: Vec::new(),
         interval_table_reads: Vec::new(),
         selected_year_reads: Vec::new(),
+        relation_members: Vec::new(),
         dependencies: Vec::new(),
         not_evaluated_dependencies: Vec::new(),
     }

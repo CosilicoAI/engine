@@ -51,14 +51,19 @@ Keep the compiled-expression check until #339 is settled.
 ## 2026-12-24 — A member that cannot be decided is shown, not left out
 
 **Decision.** When a member output reaches an input the dataset does not give, or
-needs exactly one related entity and no record gives a tuple,
-`undetermined_instances` names the member and the input or relation. A judgment also lists the member in
-`instance_trace` with the outcome `undetermined`. An id that the dataset uses for
-two kinds is a member of each. An input record or relation makes its id a member
-when it overlaps the query period, and in every period when a rule reads the input
-by a named year. If nobody answers in any period, the request fails for a missing
-related entity. Otherwise the rule runs at the query id. Both are as before, and
-the missing facts now stand beside that answer.
+needs exactly one related entity and no record gives it a tuple at the slot the
+rule reads from, `undetermined_instances` names the member and the input or
+relation. A judgment also lists the member in `instance_trace` with the outcome
+`undetermined`. An id that the dataset uses for two kinds is a member of each. An
+input record or relation makes its id a member when it overlaps the query period,
+and in every period when a rule reads the input by a named year. A record that
+starts and ends on one day holds that day, however the period writes its end. A
+record that ends before it starts holds no day.
+
+There are three outcomes. If a member answers, the rule does not run at the query
+id. If nobody answers and somebody lacks a related entity, the request fails. If
+nobody answers for want of an input, or there is nobody, the rule runs at the query
+id, and the missing facts now stand beside that answer. The last two are as before.
 
 **Why.** Both members were left out, so a household with an unanswered
 purchase-and-prepare question read as a smaller household (#220). The wire format
@@ -67,7 +72,10 @@ a caller that knows nothing new. An amount has no such value, and an invented no
 kind would break callers that read one, so only the new list names it.
 
 **Consequences.** `QueryResult` gains a field, so a Rust struct literal must add
-it. The list gives the first fact each evaluation reached; others can be missing.
+it. `EvalError::MissingRelation` gains `current_slot`, so a Rust pattern without
+`..` must add that. A record that ends before it starts is not refused: every
+lookup already passes over one, so a request that has one still gets its answer.
+The list gives the first fact each evaluation reached; others can be missing.
 Counting a unit at its own id still fails when a member lacks an input. It still
 reads only tuples that cover the whole period, so a person who moves in during it
 is shown but not counted. A count with bounds, a unit's members as an output of

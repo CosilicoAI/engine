@@ -145,6 +145,8 @@ pub enum EvalError {
     )]
     MissingRelation {
         relation: String,
+        /// The slot of `relation` at which `entity_id` was looked up.
+        current_slot: usize,
         entity_id: String,
         period_start: chrono::NaiveDate,
         period_end: chrono::NaiveDate,
@@ -2635,6 +2637,7 @@ impl<'a> Engine<'a> {
                     [] => {
                         return Err(EvalError::MissingRelation {
                             relation: relation.clone(),
+                            current_slot: *current_slot,
                             entity_id: entity_id.into(),
                             period_start: period.start,
                             period_end: period.end,
@@ -2769,6 +2772,7 @@ impl<'a> Engine<'a> {
                     [member] => self.eval_related_value(value, member, period),
                     [] => Err(EvalError::MissingRelation {
                         relation: relation.clone(),
+                        current_slot: *current_slot,
                         entity_id: entity_id.to_string(),
                         period_start: period.start,
                         period_end: period.end,
@@ -3495,17 +3499,21 @@ impl<'a> Engine<'a> {
     }
 
     /// Whether no record gives `entity_id` a tuple of the data relation
-    /// `relation` for `period`. A filter can also leave it without one.
-    pub(crate) fn lacks_tuples(&self, relation: &str, entity_id: &str, period: &Period) -> bool {
-        let covering = |slot| {
-            let key = (relation.to_string(), slot, entity_id.to_string());
-            let mut records = self.relation_index.get(&key).into_iter().flatten();
-            records.any(|record| record.interval.contains_period(period))
-        };
-        self.program
-            .relations
-            .get(relation)
-            .is_some_and(|schema| schema.derivation.is_none() && !(0..schema.arity).any(covering))
+    /// `relation` for `period` at `current_slot`. One at another slot, such as
+    /// a parent's own id in somebody else's tuple, gives it none. A filter can
+    /// also leave it without one.
+    pub(crate) fn lacks_tuples(
+        &self,
+        relation: &str,
+        current_slot: usize,
+        entity_id: &str,
+        period: &Period,
+    ) -> bool {
+        let key = (relation.to_string(), current_slot, entity_id.to_string());
+        let mut records = self.relation_index.get(&key).into_iter().flatten();
+        let schema = self.program.relations.get(relation);
+        schema.is_some_and(|schema| schema.derivation.is_none())
+            && !records.any(|record| record.interval.contains_period(period))
     }
 
     /// Check an empty read against matching records under other names.
