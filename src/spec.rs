@@ -3095,6 +3095,49 @@ mod namespace_tests {
 }
 
 #[cfg(test)]
+#[test]
+fn over_periods_json_round_trip() {
+    use OverPeriodsKindSpec as Spec;
+    use serde_json::json;
+
+    for (over, tag, expected) in [
+        (Spec::Sum, "sum", OverPeriodsKind::Sum),
+        (Spec::Max, "max", OverPeriodsKind::Max),
+        (Spec::Count, "count", OverPeriodsKind::Count),
+        (Spec::SumTopN, "sum_top_n", OverPeriodsKind::SumTopN),
+    ] {
+        let top_n = expected == OverPeriodsKind::SumTopN;
+        let input = |name: &str| Box::new(ScalarExprSpec::Input { name: name.into() });
+        let expr = ScalarExprSpec::OverPeriods {
+            over,
+            value: input("earnings"),
+            n: top_n.then(|| input("years")),
+        };
+        let mut wire = json!({
+            "kind": "over_periods",
+            "over": tag,
+            "value": {"kind": "input", "name": "earnings"}
+        });
+        if top_n {
+            wire["n"] = json!({"kind": "input", "name": "years"});
+        }
+        let encoded = serde_json::to_value(expr).unwrap();
+        assert_eq!(encoded, wire);
+        let decoded: ScalarExprSpec = serde_json::from_value(encoded).unwrap();
+        let ScalarExpr::OverPeriods { kind, value, n } = decoded.to_model().unwrap() else {
+            panic!("lost over_periods node for {tag}");
+        };
+        assert_eq!(kind, expected);
+        assert!(matches!(*value, ScalarExpr::Input(name) if name == "earnings"));
+        if top_n {
+            assert!(matches!(n.as_deref(), Some(ScalarExpr::Input(name)) if name == "years"));
+        } else {
+            assert!(n.is_none());
+        }
+    }
+}
+
+#[cfg(test)]
 mod expression_depth_tests {
     //! [`MAX_EXPRESSION_DEPTH`] and the walk that checks it.
 
