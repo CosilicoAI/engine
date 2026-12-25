@@ -6,25 +6,25 @@ entry per decision, most recent first.
 
 ## 2026-12-24 — A record under the wrong relation name is refused, and an unread one is reported
 
-**Decision.** When a rule finds no tuple in a relation that no record names, and
-the dataset has the tuple under another relation with the same short name and
-slot kinds, evaluation fails and names both. Lenient binding reads the relation
-as empty. `metadata.unread_relations` lists the relations whose records no rule
-the requested outputs use reads.
+**Decision.** Under strict binding, check an empty read after combining direct
+and derived tuples where direct records are legal. Any record under the
+requested name exempts it, even for another household in another year.
+Otherwise look for records matching every
+bound ID and the period under another name with the same short name and arity.
+Match slot kinds in occurrence order, or positions when kinds are undeclared.
 
-**Why.** Records under a name no evaluated rule read gave a confident zero with
-exit code 0 (#118), where a missing input fails. Two relations with one short
-name stay separate, so the engine names both and joins neither. The check runs
-where a rule reads the relation, not when the dataset binds: a dataset can
-rightly omit a relation that only an older version or an untaken branch reads.
-Unread records are reported and not refused, because one dataset can serve more
-outputs than a request asks for.
+**Why.** A wrong name can turn a count into a silent zero (#118). Refuse a
+match under a name that no formula reachable from the requested outputs reads.
+If both relations are reachable, keep their separate answers and report the
+empty read and its matching namesakes. Reachability includes untaken branches
+and all versions. Only a valid RuleSpec module target qualifies a short name.
 
-**Consequences.** `EvalError` gains `MisnamedRelation` and `ExecutionMetadata`
-gains `unread_relations`, so an exhaustive match or a struct literal in Rust
-needs them. A caller whose relation is rightly empty while a namesake holds the
-same tuple must bind leniently. Dense is unchanged: it already refuses a batch
-without a relation its plan reads.
+**Consequences.** `EvalError` gains `MisnamedRelation`. `ExecutionMetadata`
+gains `empty_relation_matches` and `unread_relations`. The latter reports
+formula reachability only, since records can still identify member instances.
+Lenient binding skips the name check and can run in fast mode. Atoms, `exists`
+and path sources require strict binding. Dense still refuses a batch missing a
+relation its plan reads.
 
 ## 2026-12-24 — A compile lists the inputs nothing declares
 
