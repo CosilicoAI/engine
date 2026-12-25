@@ -6022,6 +6022,9 @@ fn visit_derivation_relations(
     if let Some(source) = &mut derivation.source_relation {
         visit(source, RelationSite::Other);
     }
+    for step in derivation.source_path.iter_mut().flatten() {
+        visit(&mut step.relation, RelationSite::Other);
+    }
     visit_judgment_relations(&mut derivation.predicate, visit);
 }
 
@@ -6307,7 +6310,10 @@ fn visit_judgment_relations(
         | JudgmentExprSpec::SameEntity { .. } => {}
         JudgmentExprSpec::RelationMember { relation, .. }
         | JudgmentExprSpec::RelationAtom { relation, .. } => visit(relation, RelationSite::Other),
-        JudgmentExprSpec::Exists { body, .. } => visit_judgment_relations(body, visit),
+        JudgmentExprSpec::Exists { relation, body, .. } => {
+            visit(relation, RelationSite::Other);
+            visit_judgment_relations(body, visit);
+        }
         JudgmentExprSpec::And { items }
         | JudgmentExprSpec::Or { items }
         | JudgmentExprSpec::ExactlyOne { items } => {
