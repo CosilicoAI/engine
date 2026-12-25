@@ -1159,6 +1159,20 @@ impl RuleCommencement {
     }
 }
 
+/// Ordinary dense plans enforce commencement at execution (#84), but cannot
+/// switch formulas or enforce an end date. Calculation plans select at start.
+fn dense_version<'a>(
+    rule: &'a Derived,
+    period: Option<&Period>,
+) -> Result<Option<(usize, &'a crate::model::DerivedVersion)>, ()> {
+    match (period, rule.versions.as_slice()) {
+        (_, []) => Ok(None),
+        (Some(period), _) => rule.version_at(period.start).map(Some).ok_or(()),
+        (None, [only]) if only.effective_to.is_none() => Ok(Some((0, only))),
+        (None, _) => Err(()),
+    }
+}
+
 /// Inlined rules obey the same supported version shape as root rules: one
 /// unbounded version, evaluated only after its commencement. A related rule
 /// can change independently of the aggregate that reads it.
@@ -2710,19 +2724,16 @@ impl<'a> DenseCompiler<'a> {
                 {
                     self.reduction_visits.0 += 1;
                 }
-                // The formula dense compiles. It refuses a rule with several
-                // versions, unless a calculation period picks one.
-                let formula = match (&self.calculation_period, rule.versions.as_slice()) {
-                    (Some(period), _) => rule.semantics_at(period),
-                    (None, []) => Some(&rule.semantics),
-                    (None, [only]) => Some(&only.semantics),
-                    (None, _) => None,
+                // Leave version errors to the compiler in requested output order.
+                let Ok(version) = dense_version(rule, self.calculation_period.as_ref()) else {
+                    continue;
                 };
+                let formula = version.map_or(&rule.semantics, |(_, v)| &v.semantics);
                 through = Some(rule.id.as_deref().unwrap_or(name));
-                found = formula.and_then(|formula| match formula {
+                found = match formula {
                     DerivedSemantics::Scalar(expr) => scalar_reduction(expr, &mut reads),
                     DerivedSemantics::Judgment(expr) => judgment_reduction(expr, &mut reads),
-                });
+                };
             } else if let Some(name) = reads.relations.pop() {
                 let Some((name, relation)) = program.relations.get_key_value(name) else {
                     continue;
@@ -2951,61 +2962,39 @@ impl<'a> DenseCompiler<'a> {
             self.program.derived.get(name).ok_or_else(|| {
                 DenseCompileError::Unsupported(format!("unknown derived `{name}`"))
             })?;
-        // Since #84 stopped discarding commencement dates, every declared derived rule carries
-        // at least one version, so rejecting all versioned rules here would reject the whole
-        // corpus. The single unbounded version — the shape #84 restored — is compiled directly
-        // and its commencement enforced at execution time. Genuinely multi-version or
-        // end-bounded rules still need per-period selection the dense plan cannot express, and
-        // are still routed to the generic API.
-        // A calculation plan instead selects the version in force at the
-        // calculation start, whatever the rule's version count, and records it.
-        let versioned_semantics = if let Some(period) = &self.calculation_period {
-            if derived.versions.is_empty() {
-                self.selected_versions
-                    .push(SelectedVersion::UnversionedDerived {
-                        name: derived.name.clone(),
-                        id: derived.id.clone(),
-                    });
-                None
-            } else {
-                let (version_index, version) =
-                    derived.version_at(period.start).ok_or_else(|| {
-                        DenseCompileError::from(EvalError::MissingDerivedFormulaVersion {
-                            derived: name.to_string(),
-                            at: period.start,
-                        })
-                    })?;
-                self.selected_versions.push(SelectedVersion::Derived {
+        let period = self.calculation_period.as_ref();
+        let version = dense_version(derived, period).map_err(|()| match period {
+            Some(period) => DenseCompileError::from(EvalError::MissingDerivedFormulaVersion {
+                derived: name.to_string(),
+                at: period.start,
+            }),
+            None => DenseCompileError::Unsupported(format!(
+                "versioned derived formulas in `{name}`; use generic API execution"
+            )),
+        })?;
+        if period.is_some() {
+            self.selected_versions.push(match version {
+                None => SelectedVersion::UnversionedDerived {
+                    name: derived.name.clone(),
+                    id: derived.id.clone(),
+                },
+                Some((version_index, version)) => SelectedVersion::Derived {
                     name: derived.name.clone(),
                     id: derived.id.clone(),
                     version_index,
                     effective_from: version.effective_from,
                     effective_to: version.effective_to,
-                });
-                Some((&version.semantics, version.effective_from))
-            }
-        } else {
-            match derived.versions.as_slice() {
-                [] => None,
-                [only] if only.effective_to.is_none() => {
-                    Some((&only.semantics, only.effective_from))
-                }
-                _ => {
-                    return Err(DenseCompileError::Unsupported(format!(
-                        "versioned derived formulas in `{name}`; use generic API execution"
-                    ))
-                    .into());
-                }
-            }
-        };
+                },
+            });
+        }
         if derived.entity != self.root_entity && derived.entity != SCALAR_ENTITY {
             return Err(self
                 .cross_entity_dependency(name, name, &derived.entity)
                 .into());
         }
 
-        let (source_semantics, effective_from) = match versioned_semantics {
-            Some((semantics, from)) => (semantics, Some(from)),
+        let (source_semantics, effective_from) = match version {
+            Some((_, version)) => (&version.semantics, Some(version.effective_from)),
             None => (&derived.semantics, None),
         };
 

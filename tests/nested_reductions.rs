@@ -269,6 +269,31 @@ fn fallback_labels_are_inert_but_subjects_and_comparisons_are_reads() {
     }
 }
 
+#[test]
+fn bounded_version_needs_a_calculation_period_in_either_order() {
+    let mut source = artifact(&[PEAK, ("total", "sum_over_periods(peak)")]);
+    let peak = source
+        .program
+        .derived
+        .iter_mut()
+        .find(|r| r.name == "peak")
+        .unwrap();
+    peak.versions[0].effective_to = Some(year(2009).end);
+    let source = CompiledProgramArtifact::compile(source.program).unwrap();
+    for outputs in [["peak", "total"], ["total", "peak"]] {
+        let result = DenseCompiledProgram::from_artifact_for_outputs(
+            &source,
+            Some("Household"),
+            &outputs.map(String::from),
+        );
+        assert!(
+            matches!(result, Err(DenseCompileError::Unsupported(ref message)) if message.contains("versioned derived formulas in `peak`")),
+            "{outputs:?}: {:?}",
+            result.err()
+        );
+    }
+}
+
 fn relation_error(
     person: &str,
     household: &str,
