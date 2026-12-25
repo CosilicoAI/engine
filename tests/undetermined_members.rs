@@ -25,6 +25,11 @@ rules:
      effective_from: 2026-01-01, formula: 'only_related(decision, refused)'}
   - {name: most, kind: derived, entity: Person, dtype: Integer, period: Month,
      effective_from: 2026-01-01, formula: max(decision.base)}
+  - {name: willing_home, kind: derived_relation, derived_relation: {arity: 2,
+     source_relation: decision, slot_entities: [Person, Household], current_slot: 0,
+     related_slot: 1}, versions: [{effective_from: 2026-01-01, formula: not refused}]}
+  - {name: willing_base, kind: derived, entity: Person, dtype: Integer, period: Month,
+     effective_from: 2026-01-01, formula: only(willing_home.base)}
   - {name: member_of_household, kind: data_relation,
      data_relation: {arity: 2, arguments: [Person, Household]}}
   - {name: in_unit, kind: derived, entity: Person, dtype: Judgment, period: Month,
@@ -345,22 +350,16 @@ fn a_tuple_in_the_wrong_order_makes_no_household_a_person() {
     );
 }
 
-/// `p2` has no household, which these rules need, and is a tax unit's id too.
+/// `p2` has no household for the whole month, and the rule needs exactly one.
+/// The id is a tax unit's too, so main left it out.
 #[test]
 fn a_member_without_the_related_entity_is_listed() {
+    let household = |id: &str, name: &str, value| fact(name, "Household", id, value);
     let facts = [
-        fact(
-            "refused",
-            "Household",
-            "h1",
-            json!({"kind":"bool","value":true}),
-        ),
-        fact(
-            "base",
-            "Household",
-            "h1",
-            json!({"kind":"integer","value":8}),
-        ),
+        household("h1", "refused", json!({"kind":"bool","value":true})),
+        household("h1", "base", json!({"kind":"integer","value":8})),
+        household("k", "refused", json!({"kind":"bool","value":false})),
+        household("k", "base", json!({"kind":"integer","value":9})),
         answer("p2", true),
         fact(
             "filer_count",
@@ -369,23 +368,45 @@ fn a_member_without_the_related_entity_is_listed() {
             json!({"kind":"integer","value":1}),
         ),
     ];
-    for (rule, value) in [("projected", json!(true)), ("most", json!("8"))] {
-        let id = format!("{MODULE}#{rule}");
-        let result = run(&facts, &[decision("p1", "h1")], &[rule]).unwrap();
-        assert_eq!(result["instance_trace"][&id]["p1"]["value"]["value"], value);
+    let mut moves_in = decision("p2", "h1");
+    moves_in["interval"]["start"] = json!("2026-01-15");
+    let id = format!("{MODULE}#projected");
+    for relations in [vec![], vec![moves_in]] {
+        let relations = [relations, vec![decision("p1", "h1")]].concat();
+        let result = run(&facts, &relations, &["projected"]).unwrap();
+        assert_eq!(result["instance_trace"][&id]["p1"]["value"]["value"], true);
         assert_eq!(
             result["undetermined_instances"][&id],
             json!({"p2": {"relation": format!("{MODULE}#relation.decision"),
                 "entity_id": "p2", "start": "2026-01-01", "end": "2026-02-01"}})
         );
-        // Nobody answers, so the request fails as before.
-        let error = run(&facts, &[], &[rule]).unwrap_err();
-        assert!(error.contains("`p2`"), "{error}");
     }
-    // Another error still fails the request.
-    let homes = [("p1", "h1"), ("p2", "h1"), ("p2", "k")].map(|(p, h)| decision(p, h));
-    let error = run(&facts, &homes, &["projected"]).unwrap_err();
-    assert!(error.contains("ambiguous relation"), "{error}");
+    let homes = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(p, h)| decision(p, h))
+            .collect::<Vec<_>>()
+    };
+    for (relations, rule, message) in [
+        // Nobody answers, so the request fails as before.
+        (homes(&[]), "projected", "missing related entity"),
+        // These are errors of another sort. In the last, `h1` refused, so the
+        // filter and not a missing record leaves `p1` without a home.
+        (
+            homes(&[("p1", "h1"), ("p2", "h1"), ("p2", "k")]),
+            "projected",
+            "ambiguous relation",
+        ),
+        (homes(&[("p1", "h1")]), "most", "guard it with a count"),
+        (
+            homes(&[("p1", "h1"), ("p2", "k")]),
+            "willing_base",
+            "willing_home` from `p1`",
+        ),
+    ] {
+        let error = run(&facts, &relations, &[rule]).unwrap_err();
+        assert!(error.contains(message), "{error}");
+    }
 }
 
 /// Only `p0`, who left with 2025, has an answer. It is no longer shown, and the

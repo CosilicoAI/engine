@@ -1367,11 +1367,14 @@ impl<'a> Engine<'a> {
         self.folds.clear();
         self.exists.clear();
         // A deferred rule can fail before a relation resumes and replays
-        // its predicate reads. A missing member has no cached value, but
-        // its completed dependencies still belong to this query. Keep the
+        // its predicate reads. A member that lacks a fact has no cached value,
+        // but its completed dependencies still belong to this query. Keep the
         // pending edges on the failed root so the trace walk can find them.
         if self.tracing
-            && matches!(&result, Err(EvalError::MissingInput { .. }))
+            && matches!(
+                &result,
+                Err(EvalError::MissingInput { .. } | EvalError::MissingRelation { .. })
+            )
             && let Some((derived, entity_id, period)) = rule
             && (!self.pending_members.is_empty() || !self.pending_paths.is_empty())
         {
@@ -3437,6 +3440,20 @@ impl<'a> Engine<'a> {
             .filter(|record| record.interval.contains_period(period))
             .filter_map(|record| record.tuple.get(related_slot).cloned())
             .collect()
+    }
+
+    /// Whether no record gives `entity_id` a tuple of the data relation
+    /// `relation` for `period`. A filter can also leave it without one.
+    pub(crate) fn lacks_tuples(&self, relation: &str, entity_id: &str, period: &Period) -> bool {
+        let covering = |slot| {
+            let key = (relation.to_string(), slot, entity_id.to_string());
+            let mut records = self.relation_index.get(&key).into_iter().flatten();
+            records.any(|record| record.interval.contains_period(period))
+        };
+        self.program
+            .relations
+            .get(relation)
+            .is_some_and(|schema| schema.derivation.is_none() && !(0..schema.arity).any(covering))
     }
 
     /// Check an empty read against matching records under other names.

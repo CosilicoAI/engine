@@ -81,15 +81,29 @@ impl Interval {
     pub fn contains_period(&self, period: &Period) -> bool {
         self.start <= period.start && self.end >= period.end
     }
+}
 
-    /// Whether some day is in both, reading both ends the way `period` is
-    /// written.
-    pub fn overlaps_period(&self, period: &Period) -> bool {
-        if period.end_is_the_next_start() {
-            self.start < period.end && self.end > period.start
-        } else {
-            self.start <= period.end && self.end >= period.start
+/// The days that some interval covers: the intervals in the order of their
+/// starts, each with the latest end so far, so that one search finds an overlap.
+pub(crate) struct Spans(Vec<Interval>);
+
+impl Spans {
+    pub(crate) fn new(mut intervals: Vec<Interval>) -> Self {
+        intervals.sort_by_key(|interval| interval.start);
+        let mut latest = NaiveDate::MIN;
+        for interval in &mut intervals {
+            latest = latest.max(interval.end);
+            interval.end = latest;
         }
+        Self(intervals)
+    }
+
+    /// Whether some interval shares a day with `period`, reading its ends the
+    /// way `period` is written.
+    pub(crate) fn overlap(&self, period: &Period) -> bool {
+        let next = Duration::days(period.end_is_the_next_start().into());
+        let started = self.0.partition_point(|i| i.start <= period.end - next);
+        started > 0 && self.0[started - 1].end >= period.start + next
     }
 }
 
@@ -1552,6 +1566,7 @@ fn an_overlap_reads_the_end_the_way_the_period_writes_it() {
             start: date(start),
             end: date(end),
         };
+        let mut spans = Vec::new();
         for (record, expected) in [
             ("2025-12-01", start),
             ("2026-01-08", "2026-01-08"),
@@ -1561,9 +1576,18 @@ fn an_overlap_reads_the_end_the_way_the_period_writes_it() {
         .zip(records)
         {
             let (start, end) = (date(record.0), date(record.1));
-            let overlaps = Interval { start, end }.overlaps_period(&period);
-            assert_eq!(overlaps, expected, "{record:?} {period:?}");
+            let overlap = Spans::new(vec![Interval { start, end }]).overlap(&period);
+            assert_eq!(overlap, expected, "{record:?} {period:?}");
+            spans.insert(0, Interval { start, end });
         }
+        // Together, whatever their order, and with a gap around the period.
+        assert!(Spans::new(spans.clone()).overlap(&period));
+        spans.remove(1);
+        assert_eq!(Spans::new(spans.clone()).overlap(&period), records[0]);
+        // The interval that started last need not be the one that ends last.
+        spans[0].start = date("2025-01-01");
+        spans[0].end = period.end;
+        assert!(Spans::new(spans).overlap(&period));
     }
 }
 

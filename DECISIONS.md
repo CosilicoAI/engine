@@ -51,13 +51,14 @@ Keep the compiled-expression check until #339 is settled.
 ## 2026-12-24 — A member that cannot be decided is shown, not left out
 
 **Decision.** When a member output reaches an input the dataset does not give, or
-needs a related entity where there is none, `undetermined_instances` names the
-member and the input or relation. A judgment also lists the member in
+needs exactly one related entity and no record gives a tuple,
+`undetermined_instances` names the member and the input or relation. A judgment also lists the member in
 `instance_trace` with the outcome `undetermined`. An id that the dataset uses for
 two kinds is a member of each. An input record or relation makes its id a member
 when it overlaps the query period, and in every period when a rule reads the input
-by a named year. If no id of the kind answers in any period, the rule runs at the
-query id, as before, and the missing facts stand beside that answer.
+by a named year. If nobody answers in any period, the request fails for a missing
+related entity. Otherwise the rule runs at the query id. Both are as before, and
+the missing facts now stand beside that answer.
 
 **Why.** Both members were left out, so a household with an unanswered
 purchase-and-prepare question read as a smaller household (#220). The wire format
@@ -67,9 +68,10 @@ kind would break callers that read one, so only the new list names it.
 
 **Consequences.** `QueryResult` gains a field, so a Rust struct literal must add
 it. The list gives the first fact each evaluation reached; others can be missing.
-Counting a unit at its own id still fails when a fact is missing. A count with
-bounds, a unit's members as an output of their own, and lists limited to the
-query's household wait for #215.
+Counting a unit at its own id still fails when a member lacks an input. It still
+reads only tuples that cover the whole period, so a person who moves in during it
+is shown but not counted. A count with bounds, a unit's members as an output of
+their own, and lists limited to the query's household wait for #215.
 
 ## 2026-12-24 — A compile lists the inputs nothing declares
 

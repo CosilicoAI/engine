@@ -446,7 +446,7 @@
       "type": "string"
     },
     "MissingFact": {
-      "description": "The first fact an evaluation reached that no record gives: an `input`, or\nthe related entity through `relation` that `only`, a minimum or a maximum\nneeds. The evaluation stops there, so others can be missing too.",
+      "description": "The first fact an evaluation reached that no record gives: an `input`, or\na tuple of the `relation` in which the rule needs exactly one entity. The\nevaluation stops there, so others can be missing too.",
       "properties": {
         "end": {
           "format": "date",
@@ -464,7 +464,7 @@
           ]
         },
         "relation": {
-          "description": "The relation in which the entity has no related entity in the period.",
+          "description": "The relation of which no record gives the entity a tuple.",
           "type": [
             "string",
             "null"

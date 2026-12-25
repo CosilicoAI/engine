@@ -9,7 +9,7 @@ use crate::engine::{CacheKey, Engine, EvalError};
 use crate::interval_table::{
     IntervalRowSpec, IntervalTableOp, IntervalTableOverride, apply_overrides,
 };
-use crate::model::{DerivedSemantics, Interval, JudgmentOutcome};
+use crate::model::{DerivedSemantics, Interval, JudgmentOutcome, Spans};
 use crate::spec::{
     ComparisonOpSpec, DTypeSpec, DatasetBindingOptions, DatasetSpec, DerivedSemanticsSpec,
     JudgmentExprSpec, JudgmentOutcomeSpec, PeriodSpec, ProgramSpec, RoundingModeSpec,
@@ -109,9 +109,9 @@ pub struct ExecutionQuery {
     /// every period. Member values are in `instance_trace`, not in `outputs`.
     /// A member missing an input or a related entity is in
     /// `undetermined_instances`, and any other error fails the request. When
-    /// no id of the kind answers, in the period or outside it, the output
-    /// keeps its ordinary meaning and is evaluated at `entity_id`, beside
-    /// what the members lack.
+    /// nobody answers, in the period or outside it, the request fails for a
+    /// missing related entity. Otherwise the output keeps its ordinary meaning
+    /// and is evaluated at `entity_id`, beside what the members lack.
     pub outputs: Vec<String>,
     /// Decision/assessment time: the date the determination is made, as
     /// opposed to `period`, which is valid time — the benefit period the law
@@ -182,15 +182,15 @@ pub struct QueryResult {
 }
 
 /// The first fact an evaluation reached that no record gives: an `input`, or
-/// the related entity through `relation` that `only`, a minimum or a maximum
-/// needs. The evaluation stops there, so others can be missing too.
+/// a tuple of the `relation` in which the rule needs exactly one entity. The
+/// evaluation stops there, so others can be missing too.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MissingFact {
     /// The name a dataset gives the input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
-    /// The relation in which the entity has no related entity in the period.
+    /// The relation of which no record gives the entity a tuple.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relation: Option<String>,
     /// The entity the fact is about, which can be another than the member.
@@ -625,13 +625,6 @@ fn missing_fact(error: &EvalError, catalog: &BTreeMap<String, Vec<String>>) -> O
             entity_id,
             period_start,
             period_end,
-        }
-        | EvalError::EmptyRelatedAggregate {
-            relation,
-            entity_id,
-            period_start,
-            period_end,
-            ..
         } => {
             let relation = Some(relation.clone());
             (None, relation, entity_id, period_start, period_end)
@@ -703,8 +696,8 @@ fn query_entity_kinds(
 struct MemberOutputs {
     /// Per query position: output reference -> the rule's canonical kind.
     by_query: Vec<BTreeMap<String, String>>,
-    /// Canonical kind -> id -> intervals that establish membership.
-    ids_by_kind: BTreeMap<String, BTreeMap<String, Vec<Interval>>>,
+    /// Canonical kind -> id -> the days its records give it that kind.
+    ids_by_kind: BTreeMap<String, BTreeMap<String, Spans>>,
 }
 
 /// Record that the dataset gives `entity_id` the kind `entity`; an id given
@@ -796,9 +789,17 @@ impl MemberOutputs {
             })
             .collect();
 
+        let spans = |ids: BTreeMap<_, _>| {
+            ids.into_iter()
+                .map(|(id, intervals)| (id, Spans::new(intervals)))
+                .collect()
+        };
         Self {
             by_query,
-            ids_by_kind,
+            ids_by_kind: ids_by_kind
+                .into_iter()
+                .map(|(kind, ids)| (kind, spans(ids)))
+                .collect(),
         }
     }
 
@@ -819,7 +820,7 @@ impl MemberOutputs {
         period: &'a crate::model::Period,
     ) -> impl Iterator<Item = &'a String> {
         let ids = self.ids_by_kind.get(kind).into_iter().flatten();
-        ids.filter(|(_, intervals)| intervals.iter().any(|i| i.overlaps_period(period)))
+        ids.filter(|(_, spans)| spans.overlap(period))
             .map(|(id, _)| id)
     }
 
@@ -834,10 +835,8 @@ impl MemberOutputs {
             let mut kinds = self.ids_by_kind.iter();
             kinds.any(|(other, ids)| other != kind && ids.contains_key(id))
         };
-        ids.filter(move |(id, intervals)| {
-            !intervals.iter().any(|i| i.overlaps_period(period)) && !others(*id)
-        })
-        .map(|(id, _)| id)
+        ids.filter(move |(id, spans)| !spans.overlap(period) && !others(*id))
+            .map(|(id, _)| id)
     }
 
     fn first_member_output(&self) -> Option<&str> {
@@ -1102,7 +1101,7 @@ fn execute_explain(
                 period: period.clone(),
             };
             if let Some(kind) = members.entity_of(position, output_reference) {
-                let mut evaluate = |entity_id: &str| match semantics {
+                let evaluate = |engine: &mut Engine<'_>, entity_id: &str| match semantics {
                     DerivedSemantics::Scalar(_) => engine
                         .evaluate_scalar(&output_name, entity_id, &period)
                         .map(|_| ()),
@@ -1117,14 +1116,19 @@ fn execute_explain(
                     // Even an attempt that lacks an input can finish a rule
                     // at the query id before it fails.
                     member_instances.push(key(entity_id));
-                    let Err(error) = evaluate(entity_id) else {
+                    let Err(error) = evaluate(&mut engine, entity_id) else {
                         answered = true;
                         continue;
                     };
                     // A member without the facts its rule reads has no
                     // value, and the response says so; the other members
-                    // still answer.
-                    let Some(fact) = missing_fact(&error, &input_catalog) else {
+                    // still answer. A filter that leaves the rule nobody is
+                    // no missing fact.
+                    let fact = missing_fact(&error, &input_catalog).filter(|fact| {
+                        let relation = fact.relation.as_deref();
+                        relation.is_none_or(|it| engine.lacks_tuples(it, &fact.entity_id, &period))
+                    });
+                    let Some(fact) = fact else {
                         return Err(error.into());
                     };
                     if fact.relation.is_some() {
@@ -1141,7 +1145,7 @@ fn execute_explain(
                     if answered {
                         break;
                     }
-                    match evaluate(entity_id) {
+                    match evaluate(&mut engine, entity_id) {
                         Ok(()) => {
                             answered = true;
                             without_members.push(output_key.clone());
