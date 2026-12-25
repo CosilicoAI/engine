@@ -1650,3 +1650,12 @@ accept and preserve the typed optional record. Unknown or malformed nested
 fields remain errors. The additive inert metadata does not require an artifact
 version bump; axiom-encode continues to own allowed statuses, path authority,
 and rationale-quality policy.
+
+## Reject derived relation cycles through `only_related` (#340)
+
+**Decision.** Check predicate reads through `only_related` for cycles at
+compile time, separately from rule ordering. Keep the existing rule order.
+
+**Why.** A query that follows such a cycle fails while resolving members.
+The check is structural, so it also rejects cycles in unused relations or
+branches that a particular query would skip.

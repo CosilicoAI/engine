@@ -2263,7 +2263,7 @@ fn reject_relation_routed_cycles(
         }
         // The frozen relation-member collector treats `only_related` as a
         // leaf. New atom programs use every relation read in their graph;
-        // retain those extra edges without changing legacy cycle verdicts.
+        // keep those extra ordering edges out of the legacy rule order.
         let (_, aggregated_relations) = derived_dependencies(derived);
         for relation in aggregated_relations.difference(&relations) {
             if let Some(dependency) = relation_index(relation) {
@@ -2697,7 +2697,33 @@ fn validate_relation_derivation_graph(program: &ProgramSpec) -> Result<(), Compi
         graph.insert(relation.name.clone(), dependencies);
     }
 
-    detect_relation_cycle(&graph)
+    detect_relation_cycle(&graph)?;
+
+    // The membership walk skips only_related. Check those reads separately
+    // so existing cycle diagnostics and the published rule order stay intact.
+    let mut added_read = false;
+    for relation in &program.relations {
+        let Some(derivation) = &relation.derivation else {
+            continue;
+        };
+        let mut reads = HashSet::new();
+        collect_judgment_dependencies(&derivation.predicate, &mut HashSet::new(), &mut reads);
+        let dependencies = graph.get_mut(&relation.name).expect("derived relation");
+        for read in reads {
+            added_read |= dependencies.insert(read);
+        }
+    }
+    if added_read {
+        detect_relation_cycle(&graph).map_err(|error| match error {
+            CompileError::CyclicRelationDependency { cycle } => {
+                CompileError::CyclicRelationDependency {
+                    cycle: format!("{cycle} (via only_related)"),
+                }
+            }
+            other => other,
+        })?;
+    }
+    Ok(())
 }
 
 /// Depth-first search of the derived-relation graph for a cycle, with an
