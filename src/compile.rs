@@ -2821,6 +2821,42 @@ fn derived_dependencies(derived: &crate::spec::DerivedSpec) -> (HashSet<String>,
     (dependencies, aggregated_relations)
 }
 
+/// Every relation that evaluating `rules` could read, in any version and on any
+/// branch: one that a rule they reach reads, or that the source or predicate of
+/// such a derived relation reads.
+pub(crate) fn relations_reached(program: &ProgramSpec, mut rules: Vec<String>) -> HashSet<String> {
+    let derived = program.derived.iter();
+    let mut unvisited = derived
+        .map(|rule| (rule.name.as_str(), rule))
+        .collect::<HashMap<_, _>>();
+    let mut derivations = program
+        .relations
+        .iter()
+        .filter_map(|relation| Some((relation.name.as_str(), relation.derivation.as_ref()?)))
+        .collect::<HashMap<_, _>>();
+    let mut reached = HashSet::new();
+    while let Some(rule) = rules.pop() {
+        let Some(rule) = unvisited.remove(rule.as_str()) else {
+            continue;
+        };
+        let (dependencies, relations) = derived_dependencies(rule);
+        rules.extend(dependencies);
+        let mut relations = relations.into_iter().collect::<Vec<_>>();
+        while let Some(relation) = relations.pop() {
+            if let Some(derivation) = derivations.remove(relation.as_str()) {
+                let (mut dependencies, mut read) = (HashSet::new(), HashSet::new());
+                collect_judgment_dependencies(&derivation.predicate, &mut dependencies, &mut read);
+                collect_relation_members_from_judgment(&derivation.predicate, &mut read);
+                rules.extend(dependencies);
+                relations.extend(read);
+                relations.extend(derivation.source_relations().map(str::to_string));
+            }
+            reached.insert(relation);
+        }
+    }
+    reached
+}
+
 fn collect_scalar_dependencies(
     expr: &ScalarExprSpec,
     dependencies: &mut HashSet<String>,

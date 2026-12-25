@@ -40,6 +40,8 @@ def test_client_sends_relation_binding_and_retains_response_policy(
                         "requested_mode": "explain",
                         "actual_mode": "explain",
                         "relation_binding": expected_binding,
+                        "empty_relation_matches": {"a": ["b"]},
+                        "unread_relations": ["us:policies/b#relation.member"],
                     },
                     "results": [],
                 }
@@ -69,11 +71,15 @@ def test_client_sends_relation_binding_and_retains_response_policy(
 
     assert captured[0]["relation_binding"] == expected_binding
     assert response.metadata.relation_binding == expected_binding
+    assert response.metadata.empty_relation_matches == {"a": ["b"]}
+    assert response.metadata.unread_relations == ["us:policies/b#relation.member"]
 
 
 def test_response_without_relation_binding_keeps_policy_unknown() -> None:
     metadata = ExecutionMetadata(requested_mode="explain", actual_mode="explain")
     assert metadata.relation_binding is None
+    assert metadata.empty_relation_matches == {}
+    assert metadata.unread_relations == []
 
 
 @pytest.mark.parametrize("request_type", [ExecutionRequest, CompiledExecutionRequest])
