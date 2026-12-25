@@ -658,8 +658,10 @@ empty case a value guards it (`if len(member_of_family) > 0:
 min(member_of_family.age) else: ...`). See [RuleSpec](rulespec.md#minimum-maximum-and-exactly-one-over-related-entities). The `*_over_periods` reductions are meaningful only
 under the lifetime execution surface; per-period execution paths reject
 them, and an unrecognized `*_over_periods` name fails lowering with an error
-that lists the supported reductions. Any other unknown function name fails
-lowering.
+that lists the supported reductions. The value `x` cannot hold another
+reduction, in a condition or a related expression, or through a rule or a
+relation it reads: dense compilation refuses that and names both. The count `n`
+can. Any other unknown function name fails lowering.
 
 `calendar_years_to_months` accepts Integer and exactly integral Decimal values,
 including zero and negative values, and returns an Integer using checked

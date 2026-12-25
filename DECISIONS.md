@@ -4,6 +4,25 @@ Short decision log for architecture choices. Publicly and internally, this is
 the Axiom Rules Engine; the Rust crate and executable are `axiom-rules-engine`. One
 entry per decision, most recent first.
 
+## 2026-12-24 — A nested reduction is refused wherever it stands
+
+**Decision.** Dense refuses a reduction over periods whose argument reaches
+another: in a condition, a `where` clause or a related value, or through a rule or
+a derived relation it reads. `NestedOverPeriods` names both, and the rule or
+relation that holds the inner one.
+
+**Why.** The check looked at the branches of one formula (#71). Every other case
+failed only when evaluated, with an error that says a reduction needs lifetime
+execution, during lifetime execution. In a related expression the error said
+dense does not support it yet. An argument is evaluated in one period, so no case
+can have a value.
+
+**Consequences.** The entry of 2026-07-05 left a reduction behind a rule to fail
+when evaluated; dense now refuses it when it compiles, as it does a direct one,
+on branches no row takes too. So a program with such a rule no longer compiles
+whole. Compiling the requested outputs, as `run-lifetime` does, still works for
+the outputs that do not reach it. `NestedOverPeriods` gains a field.
+
 ## 2026-12-24 — A compile lists the inputs nothing declares
 
 **Decision.** `compile` and `compile-composed` list each input that no

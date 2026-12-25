@@ -1291,6 +1291,144 @@ fn scalar_has_relation_construct(expr: &ScalarExpr, atoms_only: bool) -> bool {
     }
 }
 
+/// The rules and relations an expression reads by name.
+#[derive(Default)]
+pub(crate) struct Reads<'a> {
+    pub(crate) rules: Vec<&'a str>,
+    pub(crate) relations: Vec<&'a str>,
+}
+
+/// An over-periods reduction in `expr` itself: on any branch, in a condition,
+/// a `where` clause or a top-N count. `reads` gains what the walk passed, all
+/// of `expr` when it holds none: a rule or a relation can hold one in turn.
+pub(crate) fn scalar_reduction<'a>(
+    expr: &'a ScalarExpr,
+    reads: &mut Reads<'a>,
+) -> Option<OverPeriodsKind> {
+    match expr {
+        ScalarExpr::OverPeriods { kind, .. } => Some(*kind),
+        ScalarExpr::Derived(name) | ScalarExpr::RoleDerived { name, .. } => {
+            reads.rules.push(name);
+            None
+        }
+        ScalarExpr::Literal(_)
+        | ScalarExpr::Input(_)
+        | ScalarExpr::InputOrElse { .. }
+        | ScalarExpr::InputForYear { .. }
+        | ScalarExpr::RoleInput { .. }
+        | ScalarExpr::PeriodStart
+        | ScalarExpr::PeriodEnd => None,
+        ScalarExpr::ParameterLookup { index: value, .. }
+        | ScalarExpr::IntervalTable { input: value, .. }
+        | ScalarExpr::Ceil(value)
+        | ScalarExpr::Floor(value)
+        | ScalarExpr::CalendarYearsToMonths { years: value } => scalar_reduction(value, reads),
+        ScalarExpr::Add(items) | ScalarExpr::Max(items) | ScalarExpr::Min(items) => {
+            items.iter().find_map(|item| scalar_reduction(item, reads))
+        }
+        ScalarExpr::Sub(left, right)
+        | ScalarExpr::Mul(left, right)
+        | ScalarExpr::Div(left, right)
+        | ScalarExpr::DateAddDays {
+            date: left,
+            days: right,
+        }
+        | ScalarExpr::DateAddMonths {
+            date: left,
+            months: right,
+        }
+        | ScalarExpr::DateAddYears {
+            date: left,
+            years: right,
+        }
+        | ScalarExpr::DaysBetween {
+            from: left,
+            to: right,
+        } => scalar_reduction(left, reads).or_else(|| scalar_reduction(right, reads)),
+        ScalarExpr::CountRelated {
+            relation,
+            where_clause,
+            ..
+        } => related_reduction(relation, None, where_clause.as_deref(), reads),
+        ScalarExpr::OnlyRelated {
+            relation, value, ..
+        } => related_reduction(relation, Some(value), None, reads),
+        ScalarExpr::SumRelated {
+            relation,
+            value,
+            where_clause,
+            ..
+        }
+        | ScalarExpr::ExtremeRelated {
+            relation,
+            value,
+            where_clause,
+            ..
+        }
+        | ScalarExpr::SingleRelated {
+            relation,
+            value,
+            where_clause,
+            ..
+        } => related_reduction(relation, Some(value), where_clause.as_deref(), reads),
+        ScalarExpr::If {
+            condition,
+            then_expr,
+            else_expr,
+        } => judgment_reduction(condition, reads)
+            .or_else(|| scalar_reduction(then_expr, reads))
+            .or_else(|| scalar_reduction(else_expr, reads)),
+        ScalarExpr::NoMatch { subject, patterns } => std::iter::once(&**subject)
+            .chain(patterns)
+            .find_map(|item| scalar_reduction(item, reads)),
+    }
+}
+
+fn related_reduction<'a>(
+    relation: &'a str,
+    value: Option<&'a RelatedValueRef>,
+    where_clause: Option<&'a JudgmentExpr>,
+    reads: &mut Reads<'a>,
+) -> Option<OverPeriodsKind> {
+    reads.relations.push(relation);
+    if let Some(RelatedValueRef::Derived(name)) = value {
+        reads.rules.push(name);
+    }
+    where_clause.and_then(|clause| judgment_reduction(clause, reads))
+}
+
+/// [`scalar_reduction`] in a judgment.
+pub(crate) fn judgment_reduction<'a>(
+    expr: &'a JudgmentExpr,
+    reads: &mut Reads<'a>,
+) -> Option<OverPeriodsKind> {
+    match expr {
+        JudgmentExpr::Comparison { left, right, .. } => {
+            scalar_reduction(left, reads).or_else(|| scalar_reduction(right, reads))
+        }
+        JudgmentExpr::Derived(name) | JudgmentExpr::RoleDerived { name, .. } => {
+            reads.rules.push(name);
+            None
+        }
+        JudgmentExpr::RelationMember { relation, .. }
+        | JudgmentExpr::RelationAtom { relation, .. } => {
+            reads.relations.push(relation);
+            None
+        }
+        JudgmentExpr::SameEntity { .. } => None,
+        JudgmentExpr::And(items) | JudgmentExpr::Or(items) | JudgmentExpr::ExactlyOne(items) => {
+            items
+                .iter()
+                .find_map(|item| judgment_reduction(item, reads))
+        }
+        JudgmentExpr::Not(item) => judgment_reduction(item, reads),
+        JudgmentExpr::Exists { relation, body, .. } => {
+            reads.relations.push(relation);
+            judgment_reduction(body, reads)
+        }
+    }
+}
+
 fn collect_input_slots_from_judgment_expr<'a>(
     expr: &'a JudgmentExpr,
     slots: &mut HashSet<&'a str>,

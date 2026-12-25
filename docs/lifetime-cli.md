@@ -96,7 +96,8 @@ reduction, directly or through derived rules. For example, an invented
 observation model can use `count_over_periods(credit)` to choose a separate
 number of amounts for each entity. The count scans the same supplied history;
 it does not create observations or fill missing years. The value being selected
-still evaluates per observation and cannot contain a lifetime reduction.
+still evaluates per observation and cannot reach a lifetime reduction, directly
+or through derived rules.
 
 For a reduction-bearing count, bare inputs and parameter lookups outside its
 inner reductions must be invariant across observation contexts. A parameter
