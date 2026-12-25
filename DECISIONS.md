@@ -64,6 +64,9 @@ There are three outcomes. If a member answers, the rule does not run at the quer
 id. If nobody answers and somebody lacks a related entity, the request fails. If
 nobody answers for want of an input, or there is nobody, the rule runs at the query
 id, and the missing facts now stand beside that answer. The last two are as before.
+One exception stays too. An id with no record in the period is asked when no member
+answers, and if it answers, the request neither fails nor asks the query id. That id
+is no longer shown.
 
 **Why.** Both members were left out, so a household with an unanswered
 purchase-and-prepare question read as a smaller household (#220). The wire format
