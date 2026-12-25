@@ -117,7 +117,7 @@ fn fresh_result(request: &ExecutionRequest, query: &ExecutionQuery) -> Value {
     let mut trace = BTreeMap::new();
     let mut instance_trace = InstanceTrace::new();
     for instance in engine.evaluated_trace_instances(&period, "h") {
-        let node = trace_node(&program, &instance, "h", &period).unwrap();
+        let node = trace_node(&program, &engine, &instance, "h", &period).unwrap();
         if instance.key.entity_id != "h" {
             instance_trace
                 .entry(instance.key.derived.clone())
@@ -134,7 +134,7 @@ fn fresh_result(request: &ExecutionRequest, query: &ExecutionQuery) -> Value {
             .unwrap();
         instance_trace.entry(name.clone()).or_default().insert(
             id.clone(),
-            trace_node(&program, &instance, "h", &period).unwrap(),
+            trace_node(&program, &engine, &instance, "h", &period).unwrap(),
         );
     }
     json!(QueryResult {
@@ -243,5 +243,179 @@ fn a_missing_member_keeps_only_completed_household_nodes_even_when_deferred() {
                 json!(result)
             );
         });
+    }
+}
+
+#[test]
+fn household_members_cite_only_the_admitting_provision() {
+    // Even-numbered people live in h. p0 qualifies under both provisions,
+    // p2 only under the second, and p4 under neither.
+    let mut batch = request(&[2, 0, 1, 0, 0], &[&["size"], &["has_members"]]);
+    for (name, threshold, section) in [("first", 1, "a"), ("second", 0, "b"), ("third", 2, "c")] {
+        batch.program.derived.push(
+            serde_json::from_value(json!({
+                "name": name, "entity": "Person", "dtype": "judgment", "unit": null,
+                "source": format!("Section {section}"),
+                "source_url": format!("https://example.org/{section}"),
+                "corpus_citation_path": format!("us/statute/{section}"),
+                "semantics": "judgment", "expr": {"kind": "comparison", "op": "gt",
+                    "left": {"kind": "input", "name": "pay"},
+                    "right": {"kind": "literal", "value": {"kind": "integer", "value": threshold}}}
+            }))
+            .unwrap(),
+        );
+    }
+    batch.program.relations.push(
+        serde_json::from_value(json!({
+            "name": "eligible", "arity": 2, "slot_entities": ["Person", "Household"],
+            "derivation": {"source_relation": "member", "current_slot": 1, "related_slot": 0,
+                "slot_entities": ["Person", "Household"], "predicate": {"kind": "or", "items": [
+                    {"kind": "derived", "name": "first"},
+                    {"kind": "role_derived", "term": "candidate", "name": "second"}
+                ]}}
+        }))
+        .unwrap(),
+    );
+    let count = json!({"kind": "count_related", "relation": "eligible",
+        "current_slot": 1, "related_slot": 0});
+    for rule in [
+        json!({"name": "size", "entity": "Household", "dtype": "integer", "unit": null,
+            "semantics": "scalar", "expr": count}),
+        json!({"name": "has_members", "entity": "Household", "dtype": "judgment", "unit": null,
+            "semantics": "judgment", "expr": {"kind": "comparison", "op": "gt", "left": count,
+                "right": {"kind": "literal", "value": {"kind": "integer", "value": 0}}}}),
+    ] {
+        batch
+            .program
+            .derived
+            .push(serde_json::from_value(rule).unwrap());
+    }
+    let mut fast = batch.clone();
+    fast.mode = ExecutionMode::Fast;
+    let fast = execute_request(fast).unwrap();
+    for result in &fast.results {
+        assert!(result.trace.is_empty());
+    }
+    for depth in [usize::MAX, 1] {
+        let response =
+            crate::depth::with_suspend_depth(depth, || execute_request(batch.clone())).unwrap();
+        let results = json!(response.results);
+        assert_eq!(results[0]["outputs"]["size"]["value"]["value"], 2);
+        for (index, name) in ["size", "has_members"].iter().enumerate() {
+            assert_eq!(
+                results[index]["outputs"],
+                json!(fast.results[index].outputs)
+            );
+            let node = &results[index]["trace"][name];
+            let expected =
+                [("p0", "first", "a"), ("p2", "second", "b")].map(|(member, rule, section)| {
+                    json!({"relation": "eligible", "anchor_id": "h", "member_id": member,
+                    "rules": [{"rule": rule, "entity_id": member,
+                        "source": format!("Section {section}"),
+                        "source_url": format!("https://example.org/{section}"),
+                        "corpus_citation_path": format!("us/statute/{section}")}]})
+                });
+            assert_eq!(node["relation_members"], json!(expected), "{node}");
+        }
+    }
+
+    // Each predicate filters the same people. An atom and a membership test
+    // over `eligible` take over the rules that admitted the member there. A
+    // rule under `not` and a failed alternative of `exactly_one` admit nobody.
+    let named = |name: &str| json!({"kind": "derived", "name": name});
+    let not = |item: Value| json!({"kind": "not", "item": item});
+    let through_eligible = json!({"p0": ["first"], "p2": ["second"]});
+    let second_only = json!({"p2": ["second"]});
+    for (predicate, expected) in [
+        (
+            json!({"kind": "relation_atom", "relation": "eligible",
+                "terms": ["candidate", "anchor"]}),
+            &through_eligible,
+        ),
+        (
+            json!({"kind": "relation_member", "relation": "eligible",
+                "current_slot": 1, "related_slot": 0}),
+            &through_eligible,
+        ),
+        (
+            json!({"kind": "and", "items": [named("second"), not(named("first"))]}),
+            &second_only,
+        ),
+        (
+            json!({"kind": "and", "items": [named("second"),
+                not(json!({"kind": "or", "items": [named("first"), named("third")]}))]}),
+            &second_only,
+        ),
+        (
+            json!({"kind": "exactly_one", "items": [named("first"), named("second")]}),
+            &second_only,
+        ),
+    ] {
+        let mut filtered = batch.clone();
+        filtered.program.relations.push(
+            serde_json::from_value(json!({
+                "name": "filtered", "arity": 2, "slot_entities": ["Person", "Household"],
+                "derivation": {"source_relation": "member", "current_slot": 1, "related_slot": 0,
+                    "slot_entities": ["Person", "Household"], "predicate": predicate}
+            }))
+            .unwrap(),
+        );
+        let size = filtered
+            .program
+            .derived
+            .iter_mut()
+            .find(|rule| rule.name == "size")
+            .unwrap();
+        *size = serde_json::from_value(json!({
+            "name": "size", "entity": "Household", "dtype": "integer", "unit": null,
+            "semantics": "scalar", "expr": {"kind": "count_related", "relation": "filtered",
+                "current_slot": 1, "related_slot": 0}
+        }))
+        .unwrap();
+        for depth in [usize::MAX, 1] {
+            let response =
+                crate::depth::with_suspend_depth(depth, || execute_request(filtered.clone()))
+                    .unwrap();
+            let trace = json!(response.results[0].trace);
+            let mut admitted = BTreeMap::new();
+            for row in trace["size"]["relation_members"].as_array().unwrap() {
+                assert_eq!(row["relation"], "filtered");
+                let rules = row["rules"].as_array().unwrap();
+                admitted.insert(
+                    row["member_id"].as_str().unwrap(),
+                    rules.iter().map(|rule| &rule["rule"]).collect::<Vec<_>>(),
+                );
+            }
+            assert_eq!(&json!(admitted), expected, "{predicate} at depth {depth}");
+        }
+    }
+
+    // Only p2 witnesses the first provision after p0 and p2 swap pay.
+    // The second conjunct can defer after the witness is already cached.
+    batch.dataset = request(&[1, 0, 2, 0, 0], &[]).dataset;
+    batch
+        .program
+        .relations
+        .last_mut()
+        .unwrap()
+        .derivation
+        .as_mut()
+        .unwrap()
+        .predicate = serde_json::from_value(json!({"kind": "and", "items": [
+        {"kind": "exists", "relation": "member", "terms": [{"var": 0}, "anchor"],
+         "variable_slot": 0, "body": {"kind": "role_derived", "term": {"var": 0}, "name": "first"}},
+        {"kind": "derived", "name": "second"}
+    ]}))
+    .unwrap();
+    for depth in [usize::MAX, 1] {
+        let response =
+            crate::depth::with_suspend_depth(depth, || execute_request(batch.clone())).unwrap();
+        let trace = json!(response.results[0].trace);
+        let rules = &trace["size"]["relation_members"][0]["rules"];
+        assert_eq!(rules.as_array().unwrap().len(), 2);
+        assert_eq!(rules[0]["entity_id"], "p2");
+        assert_eq!(rules[0]["rule"], "first");
+        assert_eq!(rules[1]["entity_id"], "p0");
+        assert_eq!(rules[1]["rule"], "second");
     }
 }

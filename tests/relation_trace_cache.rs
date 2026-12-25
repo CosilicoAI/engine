@@ -100,6 +100,12 @@ fn shared_candidate_fold_preserves_cached_relation_trace_for_a_later_query() {
             );
             assert!(fast.results[index].trace.is_empty());
         }
+        // p(Y) contributes to the nested count. It is not a provision
+        // admitting X. The inline comparison has no named rule to cite.
+        assert_eq!(
+            json!(response.results[1].trace["other"])["relation_members"],
+            json!([{"relation": "selected", "anchor_id": "B", "member_id": "X", "rules": []}])
+        );
         let expected_dependencies = dependencies(&alone.results[0].trace["other"]);
         assert_eq!(
             expected_dependencies,
