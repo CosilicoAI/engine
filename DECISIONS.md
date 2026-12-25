@@ -4,6 +4,50 @@ Short decision log for architecture choices. Publicly and internally, this is
 the Axiom Rules Engine; the Rust crate and executable are `axiom-rules-engine`. One
 entry per decision, most recent first.
 
+## 2026-12-24 — Read bare numbers within decimal precision
+
+**Decision.** Reread every module alongside YAML's tree. For bare floats in
+parameter cells, interval bounds and cells, and single-number formulas,
+compare the decimal parsed from the source with the decimal parsed from
+YAML's printed number. When the source parses and the results differ, apply
+the correction to that location in the typed rules. Equal values retain
+their artifact spelling. No YAML tag identifies a correction.
+
+**Why.** YAML reads a number with a point or an exponent as an `f64`, so
+`1234567890123456.75` compiled to `1234567890123456.8` without a word (#80), where
+a program supplied directly refuses such a number. Refusing would stop modules
+whose numbers are exact, and storing every number as written would change
+artifacts for spelling alone (`0.10` for `0.1`).
+
+**Consequences.** As with quoted decimals, the coefficient fits in 96 bits
+(up to `79228162514264337593543950335`) and the scale is at most 28.
+Excess digits can round even before the 28th fractional place. A Rust caller
+that deserializes a `RulesDocument` directly still gets YAML's number.
+
+## 2026-12-24 — A nested reduction is refused wherever it stands
+
+**Decision.** Dense refuses a reduction over periods whose argument reaches
+another in a condition, a `where` clause or a related value, or through a rule or
+a derived relation it reads. `NestedOverPeriods` names both, and the rule or
+relation that holds the inner one. This check also runs inside related rules
+and current-entity predicates before dense refuses a single reduction there.
+It follows the subject of a match fallback. The patterns stored on that
+fallback serve only as error labels.
+
+**Why.** The old check missed conditions and named dependencies (#71).
+A reduction evaluates its value in one observation. An inner reduction
+there has no period axis to consume. The count in a top-N reduction runs
+over the whole history and can use a reduction.
+
+**Consequences.** The entry of 2026-07-05 left a reduction behind a rule to fail
+when evaluated. Dense now refuses even a reduction on a branch no row takes.
+A program with such a rule no longer compiles as a whole. Compiling only the
+requested outputs, as `run-lifetime` does, still works for outputs that do
+not reach it. The walk shares the compiler's version
+selection. Without a calculation period, even a single end-bounded formula
+keeps its version error. `NestedOverPeriods` gains a `through` field.
+Keep the compiled-expression check until #339 is settled.
+
 ## 2026-12-24 — A compile lists the inputs nothing declares
 
 **Decision.** `compile` and `compile-composed` list each input that no

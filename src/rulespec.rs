@@ -1835,16 +1835,14 @@ impl<'de, S: serde::de::DeserializeSeed<'de>> serde::de::DeserializeSeed<'de>
 }
 
 pub fn looks_like_rulespec_yaml(source: &str) -> bool {
-    let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(source) else {
-        return false;
-    };
-    let Some(mapping) = value.as_mapping() else {
-        return false;
-    };
-    mapping
-        .get(serde_yaml::Value::String("format".to_string()))
-        .and_then(serde_yaml::Value::as_str)
-        == Some("rulespec/v1")
+    // The artifact compiler uses this as a routing hint. Let the loader
+    // report unreadable YAML instead of diagnosing a missing format.
+    has_rulespec_format(source).unwrap_or(true)
+}
+
+fn has_rulespec_format(source: &str) -> Result<bool, serde_yaml::Error> {
+    let value: serde_yaml::Value = serde_yaml::from_str(source)?;
+    Ok(value.get("format").and_then(serde_yaml::Value::as_str) == Some("rulespec/v1"))
 }
 
 pub fn has_top_level_rules_key(source: &str) -> bool {
@@ -2235,6 +2233,28 @@ impl RulesDocument {
         }
     }
 
+    /// Compare every module with its source, then patch only changed numbers
+    /// on the typed rules. Rebuilding from YAML values would reinterpret names
+    /// such as NULL and TRUE.
+    fn read_written_numbers(
+        &mut self,
+        source: &str,
+        raw: &serde_yaml::Value,
+    ) -> Result<(), RuleSpecError> {
+        use serde::de::DeserializeSeed;
+        let mut changes = Vec::new();
+        WrittenNumbers {
+            node: raw,
+            place: WrittenPlace::Module,
+            changes: &mut changes,
+        }
+        .deserialize(serde_yaml::Deserializer::from_str(source))?;
+        for (place, digits) in changes {
+            place.apply(&mut self.rules, digits);
+        }
+        Ok(())
+    }
+
     fn check_keys(&mut self, raw: &serde_yaml::Value, path: &str) -> Result<(), RuleSpecError> {
         self.check_module_keys(raw, path);
         let Some(rules) = raw.get("rules").and_then(serde_yaml::Value::as_sequence) else {
@@ -2331,6 +2351,199 @@ fn validate_recursive_corpus_contract(
     })?;
     validate_recursive_corpus_value(&value, path)?;
     Ok(value)
+}
+
+/// Read the source alongside YAML's ordered maps and sequences. Only the
+/// corrections leave this pass. In particular a tag cannot supply one.
+struct WrittenNumbers<'a, 't> {
+    node: &'t serde_yaml::Value,
+    place: WrittenPlace<'t>,
+    changes: &'a mut Vec<(WrittenPlace<'t>, String)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum WrittenPlace<'t> {
+    Module,
+    Rules,
+    Rule(usize),
+    Versions(usize),
+    Version(usize, usize),
+    Values(usize, usize),
+    Row(usize, usize, usize),
+    Columns(usize, usize, usize),
+    Formula(usize, Option<usize>),
+    Parameter(usize, usize, i64),
+    RowValue(usize, usize, usize, RowField<'t>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RowField<'t> {
+    Lower,
+    Upper,
+    Column(&'t str),
+}
+
+impl<'t> WrittenPlace<'t> {
+    fn under(self, key: &'t serde_yaml::Value) -> Option<Self> {
+        use WrittenPlace::*;
+        Some(match (self, key.as_str()) {
+            (Module, Some("rules")) => Rules,
+            (Rule(r), Some("versions")) => Versions(r),
+            (Rule(r), Some("formula")) => Formula(r, None),
+            (Version(r, v), Some("formula")) => Formula(r, Some(v)),
+            (Version(r, v), Some("values")) => Values(r, v),
+            (Values(r, v), _) => Parameter(r, v, key.as_i64()?),
+            (Row(r, v, i), Some("lower")) => RowValue(r, v, i, RowField::Lower),
+            (Row(r, v, i), Some("upper")) => RowValue(r, v, i, RowField::Upper),
+            (Row(r, v, i), Some("values")) => Columns(r, v, i),
+            (Columns(r, v, i), Some(column)) => RowValue(r, v, i, RowField::Column(column)),
+            _ => return None,
+        })
+    }
+
+    fn element(self, i: usize) -> Option<Self> {
+        use WrittenPlace::*;
+        match self {
+            Rules => Some(Rule(i)),
+            Versions(r) => Some(Version(r, i)),
+            Values(r, v) => Some(Row(r, v, i)),
+            _ => None,
+        }
+    }
+
+    fn apply(self, rules: &mut [RuleDefinition], digits: String) {
+        use WrittenPlace::*;
+        // Both readers see the same sequence order. Parameter maps, on
+        // the other hand, have already been sorted by their integer keys.
+        match self {
+            Formula(r, None) => rules[r].formula = Some(digits),
+            Formula(r, Some(v)) => rules[r].versions[v].formula = Some(digits),
+            Parameter(r, v, key) => {
+                rules[r].versions[v]
+                    .values
+                    .insert(key, ScalarValueSpec::Decimal { value: digits });
+            }
+            RowValue(r, v, i, field) => {
+                let table = rules[r]
+                    .interval_table
+                    .as_mut()
+                    .expect("only interval tables have rows");
+                let row = &mut table.versions[v].values[i];
+                match field {
+                    RowField::Lower => row.lower = Some(digits),
+                    RowField::Upper => row.upper = Some(digits),
+                    RowField::Column(name) => {
+                        let dtype = table.columns.get(name).map(|column| &column.dtype);
+                        row.values.insert(
+                            name.to_owned(),
+                            crate::interval_table::number_cell(dtype, digits),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for WrittenNumbers<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, text: D) -> Result<(), D::Error> {
+        // The container accessors unwrap tags just as the typed reader does.
+        if self.node.is_mapping() {
+            text.deserialize_map(self)
+        } else if self.node.is_sequence() {
+            text.deserialize_seq(self)
+        } else if matches!(self.node, serde_yaml::Value::Number(n) if n.is_f64()) {
+            text.deserialize_str(self)
+        } else {
+            serde::de::IgnoredAny::deserialize(text).map(drop)
+        }
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for WrittenNumbers<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("the module YAML read before")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut text: A) -> Result<(), A::Error> {
+        for (key, node) in self.node.as_mapping().into_iter().flatten() {
+            text.next_key::<serde::de::IgnoredAny>()?;
+            if let Some(place) = self.place.under(key) {
+                // `rate` and `!tag rate` are one key to the typed reader, which
+                // keeps the later value.
+                self.changes.retain(|(earlier, _)| *earlier != place);
+                text.next_value_seed(WrittenNumbers {
+                    node,
+                    place,
+                    changes: self.changes,
+                })?;
+            } else {
+                text.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut text: A) -> Result<(), A::Error> {
+        for (i, node) in self.node.as_sequence().into_iter().flatten().enumerate() {
+            if let Some(place) = self.place.element(i) {
+                text.next_element_seed(WrittenNumbers {
+                    node,
+                    place,
+                    changes: self.changes,
+                })?;
+            } else {
+                text.next_element::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<(), E> {
+        // YAML also takes `.5e3` and `1.e3`, which `read_decimal` does not, so
+        // the point gets a digit on each side.
+        let (mantissa, exponent) = text.split_at(text.find(['e', 'E']).unwrap_or(text.len()));
+        let digits = mantissa.trim_start_matches(['+', '-']);
+        let sign = &mantissa[..mantissa.len() - digits.len()];
+        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+        let fraction = if fraction.is_empty() { "0" } else { fraction };
+        let Some(written) = read_decimal(&format!("{sign}0{whole}.{fraction}{exponent}")) else {
+            return Ok(());
+        };
+        // Compare decimals using YAML's spelling, which can differ from Rust's.
+        if let serde_yaml::Value::Number(number) = self.node
+            && read_decimal(&number.to_string()) != Some(written)
+        {
+            self.changes.push((self.place, written.to_string()));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn written_numbers_skip_labels_and_integer_nodes() {
+    use serde::de::DeserializeSeed;
+    use serde_yaml::Value;
+    assert!(WrittenPlace::Rule(0).under(&Value::from("label")).is_none());
+    // An integer deserializer cannot supply the source string requested
+    // for floats. Skipping it must work without that conversion.
+    let integer = Value::from(9007199254740993_i64);
+    let mut changes = Vec::new();
+    WrittenNumbers {
+        node: &integer,
+        place: WrittenPlace::Parameter(0, 0, 1),
+        changes: &mut changes,
+    }
+    .deserialize(
+        serde::de::value::I64Deserializer::<serde::de::value::Error>::new(9007199254740993),
+    )
+    .unwrap();
+    assert!(changes.is_empty());
 }
 
 fn validate_recursive_corpus_value(
@@ -2502,7 +2715,16 @@ pub(crate) fn is_relation_entity_kind_label(value: &str) -> bool {
 }
 
 pub fn lower_rulespec_str(source: &str) -> Result<ProgramSpec, RuleSpecError> {
-    let outcome = lower_rulespec_str_with_options(source, RuleSpecLoweringOptions::default())?;
+    // This convenience API historically treats an unreadable discriminator
+    // as missing. Keep that contract here while the compiler and the options
+    // API retain the original YAML diagnostic.
+    let outcome = match lower_rulespec_str_with_options(source, RuleSpecLoweringOptions::default())
+    {
+        Err(RuleSpecError::Yaml(_)) if has_rulespec_format(source).is_err() => {
+            return Err(RuleSpecError::MissingDiscriminator);
+        }
+        result => result?,
+    };
     emit_rule_spec_diagnostics(&outcome.diagnostics);
     Ok(outcome.program)
 }
@@ -2511,7 +2733,7 @@ pub fn lower_rulespec_str_with_options(
     source: &str,
     options: RuleSpecLoweringOptions,
 ) -> Result<RuleSpecLoweringOutcome, RuleSpecError> {
-    if !looks_like_rulespec_yaml(source) {
+    if !has_rulespec_format(source)? {
         return Err(RuleSpecError::MissingDiscriminator);
     }
     reject_removed_extends(source, "<memory>")?;
@@ -2519,6 +2741,7 @@ pub fn lower_rulespec_str_with_options(
     reject_atomic_metadata_declarations(source, "<memory>")?;
     let raw = validate_recursive_corpus_contract(source, "<memory>")?;
     let mut document: RulesDocument = serde_yaml::from_str(source)?;
+    document.read_written_numbers(source, &raw)?;
     document.check_keys(&raw, "<memory>")?;
     drop(raw);
     document.validate_atomic_module_metadata("<memory>")?;
@@ -2592,6 +2815,7 @@ pub fn load_composed_rulespec_file_with_options(
     let raw = validate_recursive_corpus_contract(&source, &path.display().to_string())?;
 
     let mut document: RulesDocument = serde_yaml::from_str(&source)?;
+    document.read_written_numbers(&source, &raw)?;
     document.check_keys(&raw, &path.display().to_string())?;
     drop(raw);
     document.validate_module_metadata(&path.display().to_string())?;
@@ -2746,6 +2970,7 @@ fn load_rulespec_document_from_source(
             target: target.to_string(),
             error,
         })?;
+    document.read_written_numbers(&text, &raw)?;
     document.check_keys(&raw, target)?;
     drop(raw);
     match surface {

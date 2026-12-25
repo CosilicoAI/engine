@@ -351,6 +351,22 @@ refused there. Quoted digits without an exponent (`'100'`) are still a number in
 a `Text` table
 ([#341](https://github.com/TheAxiomFoundation/axiom-rules-engine/issues/341)).
 
+### Precision of bare numbers
+
+The loader rereads every module to check bare floats in parameter cells,
+interval bounds and cells, and formulas consisting of one number. It
+parses the source digits and YAML's printed number as decimals.
+If the source parses and the values differ, it uses the source decimal.
+For example, `600000000000000.25` survives even though YAML prints
+`600000000000000.2`. Equal values keep the existing artifact spelling, so
+`0.10` still becomes `0.1`.
+
+Quoted and bare decimals share the same limits. The unsigned coefficient
+can be at most `79228162514264337593543950335`, with 0 to 28 fractional
+places and a separate sign. Extra digits can round even with only two
+fractional places. For example, `1234567890123456789012345678.91` becomes
+`1234567890123456789012345678.9`.
+
 ## Interval tables
 
 An `interval_table` rule holds a table whose rows are ranges of a number: a
@@ -437,9 +453,7 @@ The rule's own keys are:
   number `key`, `lower`, `upper`, and one value for each column under
   `values`. `lower: null` or `upper: null` is an open end; leaving the key
   out is an error. `lower_inclusive` and `upper_inclusive` on a row replace
-  the table's setting for that row. Put a number of more than 15 digits in
-  quotes: YAML reads a bare one with a decimal point as a floating-point
-  number, here as under a parameter's `values`.
+  the table's setting for that row.
 
 The rule also takes the descriptive keys every kind has: `entity`, `period`,
 `label`, `description`, `status`, `source`, `source_url`, `sources`,
@@ -658,8 +672,14 @@ empty case a value guards it (`if len(member_of_family) > 0:
 min(member_of_family.age) else: ...`). See [RuleSpec](rulespec.md#minimum-maximum-and-exactly-one-over-related-entities). The `*_over_periods` reductions are meaningful only
 under the lifetime execution surface; per-period execution paths reject
 them, and an unrecognized `*_over_periods` name fails lowering with an error
-that lists the supported reductions. Any other unknown function name fails
-lowering.
+that lists the supported reductions. Dense checks the per-period value
+`x` for nested reductions in conditions, both result branches, related values
+and predicates, and the rules and source relations they read. The error names
+both reductions and, when reached by name, the rule or relation containing
+the inner reduction. This also applies when the outer reduction occurs inside
+a related rule. A single reduction there remains unsupported. The count `n`
+in `sum_top_n_over_periods(x, n)` can itself use a reduction. Any other unknown
+function name fails lowering.
 
 `calendar_years_to_months` accepts Integer and exactly integral Decimal values,
 including zero and negative values, and returns an Integer using checked
