@@ -230,16 +230,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             #[cfg(feature = "unit-derivation")]
             TopLevelCommand::RunUnitAggregation => return run_unit_aggregation(args.collect()),
-            #[cfg(feature = "schema")]
             TopLevelCommand::EmitSchemas => return run_emit_schemas(args.collect()),
-            // The help lists `emit-schemas` in every build, so a build without
-            // the feature says what it lacks rather than `unknown command`.
-            #[cfg(not(feature = "schema"))]
-            TopLevelCommand::EmitSchemas => {
-                return Err("`emit-schemas` needs a build with the `schema` feature: \
-                     cargo build --features schema"
-                    .into());
-            }
             TopLevelCommand::Migrate => return run_migrate(args.collect()),
         }
     }
@@ -1200,7 +1191,6 @@ fn run_unit_aggregation(args: Vec<String>) -> Result<(), Box<dyn std::error::Err
 /// `schemas_are_current` test regenerates in memory and fails on any drift, so
 /// this subcommand is a convenience for refreshing that directory, not the
 /// source of truth.
-#[cfg(feature = "schema")]
 fn run_emit_schemas(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut out_dir: Option<PathBuf> = None;
     let arg_count = args.len();
@@ -1217,11 +1207,26 @@ fn run_emit_schemas(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>>
                 );
                 return Ok(());
             }
+            // Without schema support, preserve the feature error for
+            // unknown arguments as well as ordinary generation requests.
+            _ if !cfg!(feature = "schema") => continue,
             _ => {
                 return Err(format!("unknown emit-schemas argument `{arg}`").into());
             }
         }
     }
+    write_schemas(out_dir)
+}
+
+#[cfg(not(feature = "schema"))]
+fn write_schemas(_: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+    Err("`emit-schemas` needs a build with the `schema` feature: \
+         cargo build --features schema"
+        .into())
+}
+
+#[cfg(feature = "schema")]
+fn write_schemas(out_dir: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = out_dir.ok_or("missing required `--out /path/to/schemas` argument")?;
     let written = axiom_rules_engine::schema::write_all_to_dir(&out_dir)?;
     for path in written {

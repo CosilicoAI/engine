@@ -65,8 +65,7 @@ const SHARED_SLOT_OUTPUTS: &[&str] = &[
     "us:policies/b#b_amount",
 ];
 
-/// The commands this build dispatches. `emit-schemas` is listed in every
-/// build; without the `schema` feature it explains itself as unavailable.
+/// Commands listed even in a default build.
 const COMMANDS: &[&str] = &[
     "compile",
     "compile-composed",
@@ -103,8 +102,7 @@ fn help_flags_and_command_list_the_real_commands() {
 #[test]
 fn every_listed_command_answers_its_own_help() {
     // The top-level help says `<command> --help` gives a command's options,
-    // so every listed command must answer it. Without the `schema` feature,
-    // `emit-schemas` cannot run; it says so instead of `unknown command`.
+    // so every listed command must answer it, even without schema support.
     for command in COMMANDS {
         for flag in ["--help", "-h"] {
             let out = Command::new(ENGINE)
@@ -114,14 +112,6 @@ fn every_listed_command_answers_its_own_help() {
                 .expect("run engine");
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
-            if *command == "emit-schemas" && !cfg!(feature = "schema") {
-                assert!(!out.status.success(), "{stdout}");
-                assert!(
-                    stderr.contains("needs a build with the `schema` feature"),
-                    "{stderr}"
-                );
-                continue;
-            }
             assert!(out.status.success(), "`{command} {flag}` exits 0: {stderr}");
             assert!(stdout.contains("usage"), "`{command} {flag}`: {stdout}");
         }

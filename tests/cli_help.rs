@@ -118,11 +118,6 @@ fn command_paths() -> Vec<Vec<String>> {
     paths
 }
 
-/// A build without the `schema` feature lists `emit-schemas` but cannot run it.
-fn unavailable(path: &[String]) -> bool {
-    path[0] == "emit-schemas" && !cfg!(feature = "schema")
-}
-
 #[test]
 fn the_walk_covers_every_known_command_path() {
     let paths = command_paths();
@@ -160,9 +155,6 @@ fn the_walk_covers_every_known_command_path() {
 #[test]
 fn every_command_path_prints_its_help_and_writes_nothing() {
     for path in command_paths() {
-        if unavailable(&path) {
-            continue;
-        }
         for flag in HELP_FLAGS {
             let scratch = Scratch::new("lone");
             let mut args = path.iter().map(String::as_str).collect::<Vec<_>>();
@@ -202,7 +194,7 @@ fn a_help_flag_beside_other_arguments_is_refused() {
     // only on its own. `version` and `capabilities` take no arguments and
     // refuse extras in their own way.
     for path in command_paths() {
-        if unavailable(&path) || matches!(path[0].as_str(), "version" | "capabilities") {
+        if matches!(path[0].as_str(), "version" | "capabilities") {
             continue;
         }
         for flag in HELP_FLAGS {
@@ -280,9 +272,7 @@ fn value_options() -> Vec<(Vec<&'static str>, &'static str)> {
     for option in ["--artifact", "--artifact-sha256"] {
         options.push((vec!["run-lifetime"], option));
     }
-    if cfg!(feature = "schema") {
-        options.push((vec!["emit-schemas"], "--out"));
-    }
+    options.push((vec!["emit-schemas"], "--out"));
     for option in [
         "--artifact",
         "--artifact-sha256",
