@@ -200,10 +200,9 @@ fn every_command_path_prints_its_help_and_writes_nothing() {
 fn a_help_flag_beside_other_arguments_is_refused() {
     // One rule for every option-parsing command: a help flag prints usage
     // only on its own. `version` and `capabilities` take no arguments and
-    // refuse extras in their own way; `help` prints the top-level usage
-    // whatever follows it.
+    // refuse extras in their own way.
     for path in command_paths() {
-        if unavailable(&path) || matches!(path[0].as_str(), "version" | "capabilities" | "help") {
+        if unavailable(&path) || matches!(path[0].as_str(), "version" | "capabilities") {
             continue;
         }
         for flag in HELP_FLAGS {

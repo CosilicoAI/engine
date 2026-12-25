@@ -129,6 +129,18 @@ fn every_listed_command_answers_its_own_help() {
 }
 
 #[test]
+fn top_level_help_flags_refuse_trailing_arguments() {
+    for flag in ["--help", "-h"] {
+        for args in [vec![flag, "extra"], vec![flag, flag]] {
+            let out = Command::new(ENGINE).args(&args).output().unwrap();
+            assert_eq!(out.status.code(), Some(1), "{args:?}");
+            assert!(out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr).contains(flag));
+        }
+    }
+}
+
+#[test]
 fn no_argument_commands_refuse_arguments_around_their_help_flag() {
     // `version` and `capabilities` take no arguments. `--help` or `-h` alone
     // prints usage; any other argument, before the flag or after it, gets the

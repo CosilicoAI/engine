@@ -209,6 +209,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             TopLevelCommand::Help => {
+                if is_help_flag(&command_name) && args.peek().is_some() {
+                    return Err(format!("`{command_name}` takes no other arguments").into());
+                }
+                let arg_count = args.len();
+                if let Some(flag) = args.find(|arg| is_help_flag(arg)) {
+                    help_alone("help", &flag, arg_count)?;
+                }
                 println!("{}", top_usage());
                 return Ok(());
             }
