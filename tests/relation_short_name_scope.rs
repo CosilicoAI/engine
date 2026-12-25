@@ -1092,8 +1092,28 @@ fn an_imported_module_never_reads_the_composition_root_declaration() {
         &[(SIZE_A, 2), (SIZE_B, 2), (SIZE_ROOT, 6)],
     );
     // With only e1's tuples, e2 still sees them. The root does not borrow them:
-    // counting its own relation is refused (tests/unread_relation_records.rs).
+    // counting its own relation alone is refused.
     assert_counts(&artifact, members(E1_RELATION, 2), &[(SIZE_B, 2)]);
+    for mode in [ExecutionMode::Explain, ExecutionMode::Fast] {
+        let error = execute_request(ExecutionRequest {
+            relation_binding: Default::default(),
+            mode,
+            program: artifact.program.clone(),
+            dataset: dataset(members(E1_RELATION, 2)),
+            queries: vec![ExecutionQuery {
+                assessment_date: None,
+                entity_id: "household-1".into(),
+                period: period(),
+                outputs: vec![SIZE_ROOT.into()],
+            }],
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("`member_of_household`") && error.contains(E1_RELATION),
+            "{error}"
+        );
+    }
 }
 
 #[test]

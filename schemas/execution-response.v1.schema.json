@@ -250,7 +250,7 @@
           "$ref": "#/$defs/ExecutionMode"
         },
         "unread_relations": {
-          "description": "The relations the dataset has records of that no rule the requested\noutputs use reads, as the request names them: those records changed no\noutput. Omitted when empty.",
+          "description": "Dataset relations that no formula reachable from the requested outputs\nreads in any branch or version. Records may still identify members.",
           "items": {
             "type": "string"
           },

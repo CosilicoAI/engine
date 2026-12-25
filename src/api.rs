@@ -139,9 +139,8 @@ pub struct ExecutionMetadata {
     pub requested_mode: ExecutionMode,
     pub actual_mode: ExecutionMode,
     pub fallback_reason: Option<String>,
-    /// The relations the dataset has records of that no rule the requested
-    /// outputs use reads, as the request names them: those records changed no
-    /// output. Omitted when empty.
+    /// Dataset relations that no formula reachable from the requested outputs
+    /// reads in any branch or version. Records may still identify members.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unread_relations: Vec<String>,
 }
@@ -514,7 +513,7 @@ pub fn execute_request(request: ExecutionRequest) -> Result<ExecutionResponse, A
     let mut response = result.map_err(|error| with_request_input_name(error, &program))?;
     for relation in &unread {
         eprintln!(
-            "warning[unread_relation_records]: the dataset has records of relation `{relation}`, but no rule that the requested outputs use reads it, so they changed no output"
+            "warning[unread_relation_records]: the dataset has records of relation `{relation}`, but no formula reachable from the requested outputs reads it"
         );
     }
     response.metadata.unread_relations = unread;

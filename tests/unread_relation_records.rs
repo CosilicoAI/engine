@@ -1,4 +1,4 @@
-//! Relation records under a name the evaluated rules do not read (#118).
+//! Relation records under a name no reachable formula reads (#118).
 
 use axiom_rules_engine::api::execute_request;
 use serde_json::{Value, json};
@@ -41,24 +41,29 @@ fn record(relation: &str, tuple: [&str; 2]) -> Value {
         "interval": {"start": "2026-01-01", "end": "2026-02-01"}})
 }
 
-/// `answer` for `h1` in January 2026 and the relations reported unread, which
-/// explain and fast must agree on. The dataset uses `h1` for a tax unit too, so
-/// binding does not know its kind.
-fn run(program: &Value, records: &[Value], binding: &str) -> Result<(Value, Value), String> {
+fn request(program: &Value, records: &[Value], binding: &str, mode: &str) -> Value {
     let interval = json!({"start": "2026-01-01", "end": "2026-02-01"});
     let inputs = ["TaxUnit", "Household"].map(|entity| {
         json!({"name": "own", "entity": entity, "entity_id": "h1", "interval": interval,
             "value": {"kind": "integer", "value": 1}})
     });
-    let [explain, fast] = ["explain", "fast"].map(|mode| {
-        let request = json!({"mode": mode, "relation_binding": binding, "program": program,
+    json!({"mode": mode, "relation_binding": binding, "program": program,
             "dataset": {"relations": records, "inputs": inputs},
             "queries": [{"entity_id": "h1", "outputs": ["answer"], "period":
-                {"period_kind": "month", "start": "2026-01-01", "end": "2026-02-01"}}]});
+                {"period_kind": "month", "start": "2026-01-01", "end": "2026-02-01"}}]})
+}
+
+/// `answer` for `h1` in January 2026 and the relations reported unread, which
+/// explain and fast must agree on. The dataset uses `h1` for a tax unit too, so
+/// binding does not know its kind.
+fn run(program: &Value, records: &[Value], binding: &str) -> Result<(Value, Value), String> {
+    let [explain, fast] = ["explain", "fast"].map(|mode| {
+        let request = request(program, records, binding, mode);
         let response = execute_request(serde_json::from_value(request).expect("a request"))
             .map_err(|error| error.to_string())?;
         let response = serde_json::to_value(response).expect("a response");
         assert_eq!(response["metadata"]["actual_mode"], mode);
+        assert!(response["metadata"]["fallback_reason"].is_null());
         let value = response["results"][0]["outputs"]["answer"]["value"]["value"].clone();
         Ok((value, response["metadata"]["unread_relations"].clone()))
     });
@@ -101,7 +106,9 @@ fn a_record_that_would_not_match_refuses_nothing() {
     past["interval"] = json!({"start": "2025-01-01", "end": "2026-01-01"});
     // A record under the name the rule reads shows that the caller knows it,
     // so `h1` has no member there.
-    let known = vec![record(READ, ["p2", "h2"]), record(OTHER, ["p1", "h1"])];
+    let mut elsewhere = record(READ, ["p2", "h2"]);
+    elsewhere["interval"] = json!({"start":"2024-01-01","end":"2024-02-01"});
+    let known = vec![elsewhere, record(OTHER, ["p1", "h1"])];
     for records in [vec![record(OTHER, ["p1", "h2"])], vec![past], known] {
         let answer = run(&program(vec![], count(READ)), &records, "strict");
         assert_eq!(answer, Ok((json!(0), json!([OTHER]))));
@@ -200,6 +207,28 @@ fn filter(source: &str, predicate: Value) -> Value {
     json!({"name":"selected","arity":2,"derivation":{"source_relation":source,"current_slot":1,"related_slot":0,"slot_entities":["Person","Household"],"predicate":predicate}})
 }
 
+fn cli(request: &Value) -> (Value, String) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_axiom-rules-engine"))
+        .arg("run")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(request.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    (serde_json::from_slice(&output.stdout).unwrap(), stderr)
+}
+
 fn atom_program() -> Value {
     let atom = json!({"kind":"relation_atom","relation":READ,"terms":["candidate","anchor"]});
     program(vec![filter("roster", atom)], count("selected"))
@@ -222,6 +251,32 @@ fn strict_only_programs_do_not_suggest_lenient_binding() {
         run(&program(vec![], count(READ)), &records, "strict")
             .unwrap_err()
             .contains("lenient")
+    );
+}
+
+#[test]
+fn every_bound_id_must_match() {
+    let records = [record("roster", ["p1", "h1"]), record(OTHER, ["p1", "h2"])];
+    assert_eq!(
+        run(&atom_program(), &records, "strict"),
+        Ok((json!(0), json!([OTHER])))
+    );
+}
+
+#[test]
+fn unary_exists_checks_the_whole_domain() {
+    let exists = json!({"kind":"exists","relation":READ,"terms":[{"var":0}],"variable_slot":0,"body":always()});
+    let mut spec = program(vec![filter("roster", exists)], count("selected"));
+    for i in [1, 2] {
+        spec["relations"][i] =
+            json!({"name":spec["relations"][i]["name"],"arity":1,"slot_entities":["Person"]});
+    }
+    let mut tuple = record(OTHER, ["p1", "h1"]);
+    tuple["tuple"] = json!(["p1"]);
+    assert_refused(
+        &spec,
+        &[record("roster", ["p1", "h1"]), tuple],
+        [READ, OTHER],
     );
 }
 
@@ -253,5 +308,75 @@ fn raw_names_are_whole_unless_the_module_target_is_legal() {
     assert_eq!(
         run(&spec, &[record(raw, ["p1", "h1"])], "strict"),
         Ok((json!(0), json!([raw])))
+    );
+}
+
+#[test]
+fn unread_tracks_rule_references_transitively() {
+    let mut spec = program(vec![], count(READ));
+    let mut inner = spec["derived"][0].clone();
+    inner["name"] = json!("inner");
+    spec["derived"].as_array_mut().unwrap().push(inner);
+    spec["derived"][0]["expr"] = json!({"kind":"derived","name":"inner"});
+    assert_eq!(
+        run(&spec, &[record(READ, ["p1", "h1"])], "strict"),
+        Ok((json!(1), Value::Null))
+    );
+}
+
+#[test]
+fn unread_records_can_still_select_member_instances() {
+    let spec = program(vec![], integer(9));
+    let mut req = request(&spec, &[record(OTHER, ["p1", "h1"])], "strict", "explain");
+    req["dataset"]["inputs"].as_array_mut().unwrap().remove(0);
+    req["queries"][0]["outputs"] = json!(["age"]);
+    let (response, stderr) = cli(&req);
+    assert_eq!(response["results"][0]["outputs"], json!({}));
+    assert!(response["results"][0]["instance_trace"]["age"]["p1"].is_object());
+    assert!(
+        stderr.contains("warning[unread_relation_records]")
+            && stderr.contains("no formula")
+            && !stderr.contains("changed no output"),
+        "{stderr}"
+    );
+    req["dataset"]["relations"] = json!([]);
+    assert_eq!(
+        cli(&req).0["results"][0]["outputs"]["age"]["value"]["value"],
+        9
+    );
+}
+
+#[test]
+fn predicate_rule_references_reach_relations() {
+    let predicate = json!({"kind":"comparison","left":{"kind":"derived","name":"age"},"op":"eq","right":integer(1)});
+    let mut spec = program(vec![filter("roster", predicate)], count("selected"));
+    spec["derived"][1]["expr"] =
+        json!({"kind":"count_related","relation":READ,"current_slot":0,"related_slot":1});
+    let records = [record("roster", ["p1", "h1"]), record(READ, ["p1", "h1"])];
+    assert_eq!(run(&spec, &records, "strict"), Ok((json!(1), Value::Null)));
+}
+
+#[test]
+fn public_output_and_relation_ids_resolve_before_reporting_unread_names() {
+    let mut spec = program(
+        vec![relation("member", &["Person", "Household"])],
+        count("member"),
+    );
+    spec["relations"].as_array_mut().unwrap().remove(1);
+    let id = "us:policies/a#answer";
+    spec["derived"][0]["id"] = json!(id);
+    let records = [
+        record(OTHER, ["p1", "h1"]),
+        record(READ, ["p1", "h1"]),
+        record("roster", ["p1", "h1"]),
+        record(OTHER, ["p1", "h1"]),
+    ];
+    let mut req = request(&spec, &records, "strict", "explain");
+    req["queries"][0]["outputs"] = json!([id]);
+    req["dataset"]["inputs"] = json!([]);
+    let (response, _) = cli(&req);
+    assert_eq!(
+        response["metadata"]["unread_relations"],
+        json!(["roster", OTHER])
     );
 }
