@@ -6493,8 +6493,23 @@ fn scalar_value_from_yaml<E: serde::de::Error>(
 #[cfg(test)]
 mod set_tests {
     use super::*;
-    use crate::spec::{ComparisonOpSpec, DerivedVersionSpec, MAX_EXPRESSION_BYTES, SpecError};
+    use crate::interval_table::IntervalTableOp;
+    use crate::spec::{
+        ComparisonOpSpec, DerivedVersionSpec, ExtremeSpec, MAX_EXPRESSION_BYTES,
+        OverPeriodsKindSpec, RelatedValueRefSpec, SpecError, TermSpec,
+    };
     use proptest::prelude::*;
+
+    /// One value of each variant of an enum. The patterns and the values come
+    /// from one list, so a list without some variant or field fails to compile.
+    macro_rules! every_variant {
+        ($kind:ident: $($variant:ident $fields:tt),* $(,)?) => {{
+            let _ = |value: &$kind| match value {
+                $($kind::$variant { .. } => (),)*
+            };
+            vec![$($kind::$variant $fields),*]
+        }};
+    }
 
     // The lowered form of four nested ten-arm matches over len(r), with
     // the resolved relation id in each of the 10,000 subject reads.
@@ -6606,7 +6621,7 @@ mod set_tests {
             relation: "s".into(),
             current_slot: 1,
             related_slot: 0,
-            value: crate::spec::RelatedValueRefSpec::Input { name: "x".into() },
+            value: RelatedValueRefSpec::Input { name: "x".into() },
             where_clause: Some(Box::new(predicate)),
         }
     }
@@ -6908,6 +6923,176 @@ mod set_tests {
         }
     }
 
+    fn json(value: &impl Serialize) -> serde_json::Value {
+        serde_json::to_value(value).unwrap()
+    }
+
+    /// `value` as JSON after each relation name in it changes from `read` to
+    /// `id`, and how many there are. It finds them by their field's name, not
+    /// by the lists that the binder and the size count keep.
+    fn with_ids(value: &impl Serialize, read: &str, id: &str) -> (serde_json::Value, i64) {
+        fn rename(value: &mut serde_json::Value, read: &str, id: &str) -> i64 {
+            match value {
+                serde_json::Value::Array(items) => {
+                    items.iter_mut().map(|item| rename(item, read, id)).sum()
+                }
+                serde_json::Value::Object(fields) => fields
+                    .iter_mut()
+                    .map(|(key, field)| {
+                        if key.ends_with("relation") {
+                            assert_eq!(*field, read, "`{key}` must hold the read under test");
+                            *field = id.into();
+                            1
+                        } else {
+                            rename(field, read, id)
+                        }
+                    })
+                    .sum(),
+                _ => 0,
+            }
+        }
+        let mut value = json(value);
+        let count = rename(&mut value, read, id);
+        (value, count)
+    }
+
+    /// Each expression variant, by name, as a judgment. Every relation field
+    /// holds `read`, and every operand reads it too. Lists hold `reads` items.
+    fn every_expression(
+        read: &str,
+        reads: usize,
+        value: &RelatedValueRefSpec,
+    ) -> Vec<(String, JudgmentExprSpec)> {
+        let relation = || read.to_string();
+        let name = || "x".to_string();
+        let operand = || {
+            Box::new(ScalarExprSpec::CountRelated {
+                relation: relation(),
+                current_slot: 1,
+                related_slot: 0,
+                where_clause: None,
+            })
+        };
+        let clause = || Box::new(member(read));
+        let terms = || vec![TermSpec::Anchor, TermSpec::Candidate];
+        let scalars = every_variant!(ScalarExprSpec:
+            Literal { value: ScalarValueSpec::Bool { value: true } },
+            Input { name: name() },
+            // Binding leaves a full input id as it is.
+            InputForYear { input: "us:policies/a#input.x".into(), year: 2025 },
+            InputOrElse { name: name(), default: ScalarValueSpec::Bool { value: true } },
+            Derived { name: name() },
+            ParameterLookup { parameter: name(), index: operand() },
+            IntervalTable { table: name(), op: IntervalTableOp::Lower {}, input: operand() },
+            Add { items: vec![*operand(); reads] },
+            Sub { left: operand(), right: operand() },
+            Mul { left: operand(), right: operand() },
+            Div { left: operand(), right: operand() },
+            Max { items: vec![*operand(); reads] },
+            Min { items: vec![*operand(); reads] },
+            Ceil { value: operand() },
+            Floor { value: operand() },
+            CalendarYearsToMonths { years: operand() },
+            PeriodStart {},
+            PeriodEnd {},
+            DateAddDays { date: operand(), days: operand() },
+            DateAddMonths { date: operand(), months: operand() },
+            DateAddYears { date: operand(), years: operand() },
+            DaysBetween { from: operand(), to: operand() },
+            OnlyRelated {
+                relation: relation(), current_slot: 1, related_slot: 0, value: value.clone(),
+            },
+            CountRelated {
+                relation: relation(), current_slot: 1, related_slot: 0,
+                where_clause: Some(clause()),
+            },
+            SumRelated {
+                relation: relation(), current_slot: 1, related_slot: 0, value: value.clone(),
+                where_clause: Some(clause()),
+            },
+            ExtremeRelated {
+                extreme: ExtremeSpec::Min,
+                relation: relation(), current_slot: 1, related_slot: 0, value: value.clone(),
+                where_clause: Some(clause()),
+            },
+            SingleRelated {
+                relation: relation(), current_slot: 1, related_slot: 0, value: value.clone(),
+                where_clause: Some(clause()),
+            },
+            If { condition: clause(), then_expr: operand(), else_expr: operand() },
+            NoMatch { subject: operand(), patterns: vec![*operand(); reads] },
+            OverPeriods {
+                over: OverPeriodsKindSpec::SumTopN, value: operand(), n: Some(operand()),
+            },
+            RoleInput { term: TermSpec::Candidate, name: name() },
+            RoleDerived { term: TermSpec::Candidate, name: name() },
+        );
+        let judgments = every_variant!(JudgmentExprSpec:
+            Comparison { left: operand(), op: ComparisonOpSpec::Eq, right: operand() },
+            Derived { name: name() },
+            RelationMember { relation: relation(), current_slot: 1, related_slot: 0 },
+            RelationAtom { relation: relation(), terms: terms() },
+            Exists { relation: relation(), terms: terms(), variable_slot: 0, body: clause() },
+            SameEntity { left: TermSpec::Anchor, right: TermSpec::Candidate, negated: false },
+            And { items: vec![member(read); reads] },
+            Or { items: vec![member(read); reads] },
+            Not { item: clause() },
+            ExactlyOne { items: vec![member(read); reads] },
+            RoleDerived { term: TermSpec::Candidate, name: name() },
+        );
+        let scalars = scalars.into_iter().map(|expr| {
+            let kind = json(&expr)["kind"].to_string();
+            let equal = JudgmentExprSpec::Comparison {
+                left: Box::new(expr),
+                op: ComparisonOpSpec::Eq,
+                right: operand(),
+            };
+            (format!("scalar {kind}"), equal)
+        });
+        let judgments = judgments.into_iter().map(|expr| {
+            let kind = json(&expr)["kind"].to_string();
+            (format!("judgment {kind}"), expr)
+        });
+        scalars.chain(judgments).collect()
+    }
+
+    /// A rule that costs what `condition` costs.
+    fn when(condition: JudgmentExprSpec) -> DerivedSemanticsSpec {
+        DerivedSemanticsSpec::Scalar {
+            expr: ScalarExprSpec::If {
+                condition: Box::new(condition),
+                then_expr: Box::new(ScalarExprSpec::PeriodStart),
+                else_expr: Box::new(ScalarExprSpec::PeriodEnd),
+            },
+        }
+    }
+
+    /// `expr` beside a name one byte longer than the payload limit.
+    fn over_limit(expr: JudgmentExprSpec) -> JudgmentExprSpec {
+        let bytes = usize::try_from(MAX_EXPRESSION_BYTES).unwrap() + 1;
+        let long = JudgmentExprSpec::Derived {
+            name: "x".repeat(bytes),
+        };
+        JudgmentExprSpec::And {
+            items: vec![expr, long],
+        }
+    }
+
+    /// The bytes that the size error reports for the expression in
+    /// [`over_limit`], without the long name.
+    fn refused_charge(
+        program: &mut ProgramSpec,
+        scope: &RelationScope<'_>,
+        declarations: &mut [(&RuleDefinition, RelationSpec)],
+    ) -> i64 {
+        let error = rewrite_relation_references(program, scope, declarations).unwrap_err();
+        let RuleSpecError::Spec(SpecError::ExpressionPayloadTooLarge { measured, .. }) = error
+        else {
+            panic!("expected size error")
+        };
+        i64::try_from(measured - MAX_EXPRESSION_BYTES - 1).unwrap()
+    }
+
     #[cfg(feature = "fs")]
     #[test]
     fn composed_dependency_errors_quote_a_bounded_target() {
@@ -6954,16 +7139,21 @@ mod set_tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 64, failure_persistence: None, ..Default::default() })]
+        #![proptest_config(ProptestConfig { cases: 32, failure_persistence: None, ..Default::default() })]
 
-        /// Pad a second copy to force a size diagnostic even for small
-        /// expressions. Compare its charge with the actual bound tree.
+        /// Put each expression variant in a rule and in a derived relation's
+        /// predicate, and bind both. Every relation name in them must become
+        /// its id, and so must the derived relation's source and path steps.
+        /// Then add a name that alone breaks the limit, and compare the charge
+        /// in the size error with the bound tree and with the names counted.
         #[test]
         fn relation_charges_match_the_bound_expression(
             root_len in 1usize..48, import_len in 1usize..100,
             alias_len in 1usize..128, filter_len in 1usize..48,
             local in any::<bool>(), transitive in any::<bool>(),
             person in any::<bool>(), alias_person in any::<bool>(), reads in 2usize..12,
+            value in prop::sample::select(every_variant!(RelatedValueRefSpec:
+                Input { name: "x".into() }, Derived { name: "x".into() })),
         ) {
             let root = format!("us:policies/{}", "a".repeat(root_len));
             let module = format!("us:policies/{}", "b".repeat(import_len));
@@ -6989,24 +7179,68 @@ mod set_tests {
             let mut declarations = [declaration(&alias), declaration(&direct)];
             let scope = RelationScope::new(&doc, &declarations);
             let mut program = set_program(&root, 0);
-            let predicate = JudgmentExprSpec::ExactlyOne { items: vec![member(&read); reads] };
             program.derived[2].entity = entity(person).into();
-            program.derived[2].semantics = DerivedSemanticsSpec::Scalar {
-                expr: sum_where(predicate.clone()),
+            // A rule on the alias's entity reads the filter through it. A
+            // derived relation's body skips the alias.
+            let target = if person == alias_person { &alias } else { &direct };
+            let ids = [target.canonical_relation_id(), direct.canonical_relation_id()];
+
+            // Programs give a source or a path, never both. Binding takes both.
+            let relation = RelationDerivationSpec {
+                source_relation: Some(read.clone()),
+                source_path: Some(vec![
+                    RelationPathStepSpec { relation: read.clone(), from_slot: 0, to_slot: 1 };
+                    reads
+                ]),
+                current_slot: 1,
+                related_slot: 0,
+                entity: None,
+                member_relation: None,
+                slot_entities: vec![],
+                predicate: member(&read),
             };
+            declarations[0].1.derivation = Some(relation.clone());
             rewrite_relation_references(&mut program, &scope, &mut declarations).unwrap();
-            let DerivedSemanticsSpec::Scalar { expr: bound } = &program.derived[2].semantics else {
-                panic!("expected sum")
-            };
-            let expected = bound.runtime_size().bytes;
-            program.derived[2].semantics = DerivedSemanticsSpec::Scalar {
-                expr: sum_where(JudgmentExprSpec::And { items: vec![predicate, full_payload()] }),
-            };
-            let error = rewrite_relation_references(&mut program, &scope, &mut declarations).unwrap_err();
-            let RuleSpecError::Spec(SpecError::ExpressionPayloadTooLarge { measured, .. }) = error else {
-                panic!("expected size error")
-            };
-            prop_assert_eq!(measured, MAX_EXPRESSION_BYTES + expected);
+            let mut wrong = Vec::new();
+            if json(&declarations[0].1.derivation) != with_ids(&relation, &read, &ids[1]).0 {
+                wrong.push("a source or path step is not bound".to_string());
+            }
+
+            for (name, expr) in every_expression(&read, reads, &value) {
+                program.derived[2].semantics = when(expr.clone());
+                declarations[0].1.derivation.as_mut().unwrap().predicate = expr.clone();
+                rewrite_relation_references(&mut program, &scope, &mut declarations).unwrap();
+                let DerivedSemanticsSpec::Scalar { expr: ScalarExprSpec::If { condition, .. } } =
+                    &program.derived[2].semantics
+                else {
+                    panic!("expected the rule's condition")
+                };
+                let bound = [
+                    (**condition).clone(),
+                    declarations[0].1.derivation.as_ref().unwrap().predicate.clone(),
+                ];
+
+                program.derived[2].semantics = when(over_limit(expr.clone()));
+                let in_rule = refused_charge(&mut program, &scope, &mut declarations);
+                program.derived[2].semantics = when(expr.clone());
+                declarations[0].1.derivation.as_mut().unwrap().predicate = over_limit(expr.clone());
+                let in_body = refused_charge(&mut program, &scope, &mut declarations);
+
+                let bytes = |expr: &JudgmentExprSpec| expr.runtime_size().bytes as i64;
+                for ((id, bound), charge) in ids.iter().zip(&bound).zip([in_rule, in_body]) {
+                    let (renamed, count) = with_ids(&expr, &read, id);
+                    let counted = bytes(&expr) + count * (id.len() as i64 - read.len() as i64);
+                    if json(bound) != renamed {
+                        wrong.push(format!("{name} is not bound"));
+                    }
+                    if [bytes(bound), counted] != [charge; 2] {
+                        wrong.push(format!(
+                            "{name} is charged {charge}, holds {}, counted {counted}", bytes(bound)
+                        ));
+                    }
+                }
+            }
+            prop_assert!(wrong.is_empty(), "{wrong:?}");
         }
     }
 }
