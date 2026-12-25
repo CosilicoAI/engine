@@ -1378,9 +1378,8 @@ pub(crate) fn scalar_reduction<'a>(
         } => judgment_reduction(condition, reads)
             .or_else(|| scalar_reduction(then_expr, reads))
             .or_else(|| scalar_reduction(else_expr, reads)),
-        ScalarExpr::NoMatch { subject, patterns } => std::iter::once(&**subject)
-            .chain(patterns)
-            .find_map(|item| scalar_reduction(item, reads)),
+        // Patterns here are diagnostic labels. The actual comparisons live in the If conditions.
+        ScalarExpr::NoMatch { subject, .. } => scalar_reduction(subject, reads),
     }
 }
 

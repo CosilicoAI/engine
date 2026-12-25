@@ -83,6 +83,14 @@ fn a_reduction_reached_through_rules_is_refused_and_named() {
     let through_peak = ("sum_over_periods", "max_over_periods", Some("peak"));
     let total = ("total", "sum_over_periods(peak)");
     assert_refused(&[PEAK, total], through_peak);
+    // Dense checks both branches even when every observation has positive pay.
+    assert_refused(
+        &[
+            PEAK,
+            ("total", "sum_over_periods(if pay > 0: pay else: peak)"),
+        ],
+        through_peak,
+    );
     // The reader can come first, and rules can stand between.
     assert_refused(&[total, PEAK], through_peak);
     let half = ("half", "peak / 2");
@@ -140,9 +148,11 @@ fn reductions_that_are_not_nested_still_answer() {
             "sum_top_n_over_periods(pay, count_over_periods(if pay > 15: 1 else: 0))",
         ),
         ("again", "sum_over_periods(pay) + peak + peak"),
+        ("peakish", "pay"),
+        ("all_pay", "sum_over_periods(peakish)"),
     ];
     let program = compile(&rules).unwrap();
-    let outputs = rules.map(|(name, _)| name.to_string());
+    let outputs = ["peak", "mean", "over", "best_paid", "again", "all_pay"].map(String::from);
     let batches = [10, 20, 30].map(pay).to_vec();
     let periods = [2001, 2002, 2003].map(year);
     let result = program
@@ -152,8 +162,8 @@ fn reductions_that_are_not_nested_still_answer() {
         DenseOutputValue::Scalar(DenseColumn::Decimal(values)) => values[0].to_string(),
         other => panic!("{name}: {other:?}"),
     };
-    let values = ["peak", "mean", "over", "best_paid", "again"].map(value);
-    assert_eq!(values, ["30", "20", "10", "50", "120"]);
+    let values = outputs.each_ref().map(|name| value(name));
+    assert_eq!(values, ["30", "20", "10", "50", "120", "60"]);
 }
 
 /// Only the version a calculation period picks is compiled, so only it counts.
@@ -199,4 +209,62 @@ fn many_reductions_over_one_long_chain_compile() {
         .map(|(n, f)| (n.as_str(), f.as_str()))
         .collect::<Vec<_>>();
     assert!(compile(&rules).is_ok());
+}
+
+#[test]
+fn fallback_labels_are_inert_but_subjects_and_comparisons_are_reads() {
+    use axiom_rules_engine::spec::{DerivedSemanticsSpec, ScalarExprSpec as Expr};
+
+    let outputs = ["total".to_string()];
+    for (condition, subject) in [
+        ("pay > 0", Expr::Input { name: "pay".into() }),
+        (
+            "pay > 0",
+            Expr::Derived {
+                name: "peak".into(),
+            },
+        ),
+        ("pay > peak", Expr::Input { name: "pay".into() }),
+    ] {
+        let label_only = condition == "pay > 0" && matches!(subject, Expr::Input { .. });
+        let formula = format!("sum_over_periods(if {condition}: pay else: 0)");
+        let mut source = artifact(&[PEAK, ("total", &formula)]);
+        let total = source
+            .program
+            .derived
+            .iter_mut()
+            .find(|r| r.name == "total")
+            .unwrap();
+        let DerivedSemanticsSpec::Scalar {
+            expr: Expr::OverPeriods { value, .. },
+        } = &mut total.versions[0].semantics
+        else {
+            unreachable!()
+        };
+        let Expr::If { else_expr, .. } = value.as_mut() else {
+            unreachable!()
+        };
+        **else_expr = Expr::NoMatch {
+            subject: Box::new(subject),
+            patterns: vec![Expr::Derived {
+                name: "peak".into(),
+            }],
+        };
+        let source = CompiledProgramArtifact::compile(source.program).unwrap();
+        let compiled =
+            DenseCompiledProgram::from_artifact_for_outputs(&source, Some("Household"), &outputs);
+        if label_only {
+            let result = compiled
+                .unwrap()
+                .execute_lifetime(&[year(2001)], vec![pay(10)], &outputs)
+                .unwrap();
+            assert!(
+                matches!(&result.outputs["total"], DenseOutputValue::Scalar(DenseColumn::Decimal(v)) if v[0] == 10.into())
+            );
+        } else {
+            assert!(
+                matches!(compiled, Err(DenseCompileError::NestedOverPeriods { through: Some(name), .. }) if name == "peak")
+            );
+        }
+    }
 }
