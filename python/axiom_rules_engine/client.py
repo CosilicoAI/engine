@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
+from datetime import date
 from pathlib import Path
 from typing import Iterable, Literal
 
+from pydantic import BaseModel, ValidationError
+from pydantic_core import PydanticSerializationError
+
+from . import models
 from .models import (
     CompiledExecutionRequest,
     CompiledProgram,
@@ -35,6 +41,135 @@ def engine_path(binary_path: str | Path) -> Path:
     return path
 
 
+def _request_json(request: BaseModel) -> str:
+    """Write a request, however deep its program nests.
+
+    Pydantic refuses to write JSON nested more than about 255 levels. A formula
+    at the engine's bound of 128 levels nests deeper than that, so the
+    standard library writes what pydantic doesn't, if it holds only values
+    that both write alike.
+    """
+    try:
+        return request.model_dump_json(exclude_none=True)
+    except PydanticSerializationError as error:
+        if "depth exceeded" not in str(error):
+            raise
+    try:
+        if _plain_size(request, {}) > _MAX_DEEP_VALUES:
+            raise ValueError(
+                f"the request holds more than {_MAX_DEEP_VALUES:,} values, too "
+                "many to write when it nests this deep"
+            )
+        text = json.dumps(
+            request.model_dump(exclude_none=True),
+            default=_plain,
+            allow_nan=False,
+            ensure_ascii=False,
+        )
+    except RecursionError as error:
+        raise ValueError("the request nests too deep to write as JSON") from error
+    # Refuses a surrogate, as pydantic does. Escaped, a pair of them would reach
+    # the engine as another character.
+    text.encode()
+    return text
+
+
+# The client's own cap: a program that shares its parts, each twice at every
+# level, would never finish writing. The engine takes at most 100,000 nodes in one
+# expression.
+_MAX_DEEP_VALUES = 50_000_000
+
+
+# The client's own models: only these write in Python as in JSON.
+_MODELS = tuple(
+    model
+    for model in vars(models).values()
+    if isinstance(model, type) and issubclass(model, BaseModel)
+)
+
+
+def _plain(value: date | BaseModel) -> object:
+    """What JSON holds for the values `_plain_size` allows and `json` can't write.
+    Pydantic leaves a model as it is where a formula nests deep."""
+    if type(value) is date:
+        return value.isoformat()
+    return value.model_dump(exclude_none=True)
+
+
+def _is_any(kind: type, types: tuple[type, ...]) -> bool:
+    """Whether ``kind`` is one of ``types`` itself. ``in`` would also ask the
+    class whether it equals one, and a class can answer what it likes."""
+    return any(kind is each for each in types)
+
+
+def _plain_size(value: object, sizes: dict[int, int]) -> int:
+    """Count the values in ``value``, and refuse one that pydantic's JSON and the
+    standard library's could write differently. Exact types only: a subclass or
+    another model may have a serializer of its own, and pydantic has by now used
+    up any iterator.
+
+    A list, dictionary or model counts as one, plus what each of its items or
+    fields counts. Keys don't count, and a field that is ``None`` does. A shared
+    part counts each time it appears, as it is written, but is walked once:
+    ``sizes`` keeps each container's count by its id.
+    """
+    kind = type(value)
+    if _is_any(kind, (str, int, float, bool, type(None), date)):
+        return 1
+    if id(value) in sizes:
+        return sizes[id(value)]
+    if _is_any(kind, (list, tuple)):
+        children = value
+    elif kind is dict and all(_is_any(type(key), (str, int)) for key in value):
+        children = value.values()
+    elif _is_any(kind, _MODELS):
+        children = [*vars(value).values(), *(value.model_extra or {}).values()]
+    else:
+        raise ValueError(
+            "a request nested this deep can hold only plain JSON values and "
+            f"dates, with text or integer keys, not {kind.__name__}"
+        )
+    size = 1
+    for child in children:
+        size += _plain_size(child, sizes)
+    sizes[id(value)] = size
+    return size
+
+
+class _RepeatedKey(ValueError):
+    pass
+
+
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    held: dict[str, object] = {}
+    for key, value in pairs:
+        if key in held:
+            raise _RepeatedKey(f"the artifact repeats the key {key[:64]!r} in one object")
+        held[key] = value
+    return held
+
+
+def _read_compiled(text: str) -> CompiledProgram:
+    """Read an artifact, however deep its program nests. Pydantic's own JSON
+    reader stops at about 200 levels, and the standard library's doesn't."""
+    try:
+        return CompiledProgram.model_validate_json(text)
+    except ValidationError as error:
+        if "recursion limit exceeded" not in str(error.errors()[0].get("ctx")):
+            raise
+        try:
+            # A repeated key would hide its first value from the checks below.
+            artifact = json.loads(text, object_pairs_hook=_unique_keys)
+            # Refuses what the engine refuses and the standard library reads: an
+            # escaped surrogate, NaN and an infinity.
+            json.dumps(artifact, ensure_ascii=False, allow_nan=False).encode()
+        except _RepeatedKey:
+            raise
+        except (ValueError, RecursionError):
+            raise error from None
+        return CompiledProgram.model_validate(artifact)
+
+
 class AxiomRulesEngine:
     def __init__(
         self,
@@ -58,7 +193,7 @@ class AxiomRulesEngine:
     def execute(self, request: ExecutionRequest) -> ExecutionResponse:
         process = subprocess.run(
             [str(self.binary_path)],
-            input=request.model_dump_json(exclude_none=True),
+            input=_request_json(request),
             text=True,
             capture_output=True,
             check=False,
@@ -166,7 +301,7 @@ class AxiomRulesEngine:
         if process.returncode != 0:
             stderr = process.stderr.strip() or "Axiom Rules Engine compile failed"
             raise RuntimeError(stderr)
-        return CompiledProgram.model_validate_json(Path(output_path).read_text())
+        return _read_compiled(Path(output_path).read_text())
 
     def run(
         self,

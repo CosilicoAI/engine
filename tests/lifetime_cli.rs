@@ -64,6 +64,18 @@ fn rejection(value: Value) -> LifetimeApiError {
 }
 
 #[test]
+fn a_decimal_column_takes_an_exponent_it_holds_exactly() {
+    let run = |value: &str| {
+        let mut request = request();
+        request["batches"][0]["inputs"][INPUT]["values"][0] = json!(value);
+        run_request(artifact("sum_over_periods(amount)", "Money"), request)
+    };
+    assert_eq!(run("1e-1").unwrap(), run("0.1").unwrap());
+    let error = run("1e-29").unwrap_err().to_string();
+    assert!(error.contains("not an exactly representable"), "{error}");
+}
+
+#[test]
 fn decimal_results_preserve_public_ids_and_row_alignment() {
     let value = run_request(artifact("sum_over_periods(amount)", "Money"), request()).unwrap();
     assert_eq!(

@@ -423,3 +423,60 @@ fn composition_checks_both_documents_before_merging() {
     }
     std::fs::remove_dir_all(temp).unwrap();
 }
+
+#[test]
+fn composed_strict_refuses_a_dropped_key_in_either_document() {
+    let (temp, root, atomic, composed) = fixture("strict-keys");
+    let output = temp.join("out.json");
+    for (file, text) in [(&atomic, ATOMIC_MODULE), (&composed, COMPOSITION)] {
+        std::fs::write(file, format!("{text}rules_end_marker: 1\n")).unwrap();
+        for strict in [false, true] {
+            std::fs::remove_file(&output).ok();
+            let ran = compile_command("compile-composed", &composed, &root, &output)
+                .args(strict.then_some("--strict"))
+                .output()
+                .unwrap();
+            assert_eq!(ran.status.success(), !strict, "{}", stderr(&ran));
+            assert_eq!(output.exists(), !strict);
+            let said = if strict { &ran.stderr } else { &ran.stdout };
+            let said = String::from_utf8_lossy(said);
+            let key = "module: unknown key \"rules_end_marker\"";
+            assert!(said.contains(key), "{said}");
+        }
+        std::fs::write(file, text).unwrap();
+    }
+    std::fs::remove_dir_all(temp).ok();
+}
+
+/// `compile-composed` reports and refuses too, and an entry in the
+/// composition covers a read in the module it imports.
+#[test]
+fn a_composition_declares_an_input_its_import_reads() {
+    let (temp, root, _, composed) = fixture("inferred-inputs");
+    let output = temp.join("out.json");
+    let run = |strict: bool| {
+        let mut command = compile_command("compile-composed", &composed, &root, &output);
+        command.args(strict.then_some("--strict"));
+        command.output().expect("the compiler runs")
+    };
+    let line = "amount, us:policies/base#input.amount";
+    let refused = run(true);
+    assert!(!refused.status.success() && !output.exists());
+    assert!(stderr(&refused).contains(line), "{}", stderr(&refused));
+
+    let ran = run(false);
+    assert!(ran.status.success(), "{}", stderr(&ran));
+    let text = String::from_utf8(ran.stdout).unwrap();
+    let first = text.find(&format!("inferred_input_001: {line}\n")).unwrap();
+    // The lines are sorted as text, so the count prints after them.
+    assert!(first < text.find("inferred_inputs: 1\n").unwrap(), "{text}");
+
+    std::fs::remove_file(&output).unwrap();
+    let declared = COMPOSITION.replace("imports:", "inputs: [{name: amount}]\nimports:");
+    std::fs::write(&composed, declared).unwrap();
+    let ran = run(true);
+    assert!(ran.status.success(), "{}", stderr(&ran));
+    let text = String::from_utf8(ran.stdout).unwrap();
+    assert!(!text.contains("inferred_input"), "{text}");
+    std::fs::remove_dir_all(&temp).ok();
+}

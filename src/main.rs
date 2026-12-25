@@ -7,9 +7,9 @@ use axiom_rules_engine::api::{
     execute_request,
 };
 use axiom_rules_engine::compile::{
-    ARTIFACT_FORMAT_VERSION, CompileError, CompiledProgramArtifact, CorpusProvisionIndex,
-    EngineBuild, LEGACY_ARTIFACT_FORMATS, compile_summary_lines, validate_expected_sha256,
-    verify_bytes_sha256,
+    ARTIFACT_FORMAT_VERSION, CompileError, CompileOptions, CompiledProgramArtifact,
+    CorpusProvisionIndex, EngineBuild, LEGACY_ARTIFACT_FORMATS, compile_summary_lines,
+    validate_expected_sha256, verify_bytes_sha256,
 };
 use axiom_rules_engine::lifetime_api::{
     LifetimeApiError, MAX_ARTIFACT_BYTES, MAX_REQUEST_BYTES, execute_lifetime_wire_request,
@@ -445,8 +445,8 @@ fn top_usage() -> String {
 }
 
 const COMPILE_USAGE: &str = "\
-usage: axiom-rules-engine compile --program <absolute rules.yaml> --rulespec-root <absolute rulespec-cc> [--rulespec-root <absolute rulespec-cc>]... --output <compiled.json> [--corpus-provisions <path> [--corpus-provisions-sha256 <64-hex>]]...
-       axiom-rules-engine compile-composed --program <absolute composition.yaml> --rulespec-root <absolute rulespec-cc> [--rulespec-root <absolute rulespec-cc>]... --output <compiled.json> [--corpus-provisions <path> [--corpus-provisions-sha256 <64-hex>]]...
+usage: axiom-rules-engine compile --program <absolute rules.yaml> --rulespec-root <absolute rulespec-cc> [--rulespec-root <absolute rulespec-cc>]... --output <compiled.json> [--strict | --strict-keys | --strict-inputs] [--corpus-provisions <path> [--corpus-provisions-sha256 <64-hex>]]...
+       axiom-rules-engine compile-composed --program <absolute composition.yaml> --rulespec-root <absolute rulespec-cc> [--rulespec-root <absolute rulespec-cc>]... --output <compiled.json> [--strict | --strict-keys | --strict-inputs] [--corpus-provisions <path> [--corpus-provisions-sha256 <64-hex>]]...
 
   --program <path>            `compile`: atomic module inside a configured root.
                               `compile-composed`: originless, external
@@ -456,6 +456,16 @@ usage: axiom-rules-engine compile --program <absolute rules.yaml> --rulespec-roo
                               checkout named rulespec-<country>. This is the
                               sole filesystem import authority.
   --output <path>             Where to write the compiled artifact JSON.
+  --strict                    Both --strict-keys and --strict-inputs.
+  --strict-keys               Fail, and write no artifact, on anything the
+                              compile would otherwise print as a warning, such
+                              as a key the reader does not know. One stays a
+                              warning, unknown_relation_argument_entity: a
+                              correct module can name a kind that no rule uses.
+  --strict-inputs             Fail, and write no artifact, on anything the
+                              compile would otherwise list as an inferred input:
+                              a name that a formula reads as an input and no
+                              `inputs:` block declares.
   --corpus-provisions <path>  Optional, repeatable. A corpus provisions JSONL
                               file, or a directory scanned recursively for
                               *.jsonl files in sorted path order. Each record's
@@ -479,6 +489,7 @@ fn run_compile(args: Vec<String>, composed: bool) -> Result<(), Box<dyn std::err
     let mut provisions_entries: Vec<(PathBuf, Option<String>)> = Vec::new();
     let mut pending_provisions_sha256: Vec<(Option<usize>, String)> = Vec::new();
     let mut last_was_provisions = false;
+    let mut options = CompileOptions::default();
 
     let command = if composed {
         "compile-composed"
@@ -503,6 +514,22 @@ fn run_compile(args: Vec<String>, composed: bool) -> Result<(), Box<dyn std::err
                         .map(PathBuf::from)
                         .ok_or("`--rulespec-root` requires a path argument")?,
                 );
+                last_was_provisions = false;
+            }
+            "--strict" => {
+                options = CompileOptions::strict();
+                last_was_provisions = false;
+            }
+            "--strict-keys" => {
+                // Given with either of the others, this adds to it.
+                options = CompileOptions {
+                    strict_inputs: options.strict_inputs,
+                    ..CompileOptions::strict_keys()
+                };
+                last_was_provisions = false;
+            }
+            "--strict-inputs" => {
+                options.strict_inputs = true;
                 last_was_provisions = false;
             }
             "--corpus-provisions" => {
@@ -561,9 +588,17 @@ fn run_compile(args: Vec<String>, composed: bool) -> Result<(), Box<dyn std::err
 
     let rulespec_roots = CanonicalRuleSpecRoots::new(&rulespec_roots)?;
     let mut artifact = if composed {
-        CompiledProgramArtifact::from_composed_rulespec_file(&program_path, &rulespec_roots)?
+        CompiledProgramArtifact::from_composed_rulespec_file_with_options(
+            &program_path,
+            &rulespec_roots,
+            options,
+        )?
     } else {
-        CompiledProgramArtifact::from_rulespec_file(&program_path, &rulespec_roots)?
+        CompiledProgramArtifact::from_rulespec_file_with_options(
+            &program_path,
+            &rulespec_roots,
+            options,
+        )?
     };
     if !provisions_entries.is_empty() {
         let mut provisions = CorpusProvisionIndex::default();

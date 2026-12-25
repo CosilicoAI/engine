@@ -21,6 +21,7 @@ use crate::dense::{
 };
 use crate::engine::EvalError;
 use crate::model::{Period, PeriodKind, SCALAR_ENTITY};
+use crate::number::read_decimal_exact;
 use crate::spec::{DTypeSpec, JudgmentOutcomeSpec, SpecError};
 
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
@@ -124,7 +125,7 @@ impl LifetimeColumn {
                     .enumerate()
                     .map(|(row, value)| {
                         check_string(&value, field)?;
-                        Decimal::from_str_exact(&value).map_err(|_| {
+                        read_decimal_exact(&value).ok_or_else(|| {
                             LifetimeApiError::invalid(
                                 field,
                                 format!("row {row} is not an exactly representable decimal"),

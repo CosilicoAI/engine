@@ -93,7 +93,12 @@ date and chooses the latest version whose complete range contains that date.
 After a bounded version expires, it does not remain as a fallback: a gap before
 the next version produces the ordinary missing-parameter or missing-derived-
 version error. An `effective_to` before its `effective_from` is rejected when
-the program is compiled or a compiled artifact is loaded.
+the program is compiled or a compiled artifact is loaded. So are two versions of
+one rule that claim the same date: they start together, or one's `effective_to`
+is on or after the other's later start. A later version takes over from one
+without `effective_to`, so that is no overlap; if the later one has an end, the
+open one applies again after it. Declarations of one parameter that the compiler
+merges may overlap where they hold the same values.
 
 Explain and bulk-fast execution honor bounded derived versions directly. The
 standalone `DenseCompiledProgram` compiler continues to reject every versioned
@@ -214,7 +219,8 @@ Declared-kind labels must be UpperCamelCase entity kinds. A label that fails
 that shape, or names a kind no rule in the import-merged closure uses, is a
 warning (`invalid_relation_argument_entity_shape`,
 `unknown_relation_argument_entity`) that `strict_relation_entities` promotes to
-an error:
+an error. `compile --strict` refuses the first only, because a correct relation
+can name a kind that no rule uses:
 
 ```rust
 CompiledProgramArtifact::from_rulespec_str_with_options(
@@ -1038,13 +1044,18 @@ Judgment formulas accept `exactly_one(a, b, ...)` (two or more arguments,
 each any judgment-position expression: a fact reference, a comparison, a
 negation). It holds when exactly one argument holds. It serialises as a
 first-class `exactly_one` node in specs and compiled artifacts, so graph
-consumers see one n-input gate instead of the ~n² expansion. Conversion to
-the runtime program lowers the node to the flat Or-of-And-of-Nots expansion — branch *i*
-asserts argument *i* and negates the rest — so outcomes, short-circuit
-reads, and missing-input faults match hand-written expansions on every
-input. Trace text renders the flat lowering, which is shallower than the
-binary nesting hand-chained `and`/`or` produce. Prefer it wherever a rule validates a choose-one set, such as filing
-statuses:
+consumers see one n-input gate instead of the ~n² expansion an author would
+write by hand: an `or` whose branch *i* asserts argument *i* and negates the
+rest. The engine evaluates it as one node. It reads the arguments in order,
+once each, and stops at the second that holds. The expansion's first reads
+are the same, so outcomes and missing-input faults match it. One case differs, in
+dense batches only: an argument is evaluated for all its rows at once, where the
+expansion split them by the argument that held. So an `if` inside it whose
+branches differ in type can be refused as
+[mixed](execution-semantics.md#dense-contract) where the split hid that.
+Trace text writes `exactly_one(...)`; until 2026-12-24 it wrote the expansion,
+and the trace could list an argument both as read and as skipped.
+Prefer it wherever a rule validates a choose-one set, such as filing statuses:
 
 ```yaml
 versions:
@@ -1055,11 +1066,9 @@ versions:
 replaces the four-branch expansion whose leaf-reference count grows with the
 square of the option count.
 
-`exactly_one` of `n` arguments adds `1 + n²` nodes to `n` copies of the
-arguments. The [expression limits](rulespec-format.md#nesting-depth-and-size)
-include the nodes and payload bytes in every copy. For example,
-`exactly_one` on 158 bare Boolean inputs takes 99,857 nodes. Adding one
-more input puts it over the formula limit.
+`exactly_one` adds one node to its arguments, so its size against the
+[expression limits](rulespec-format.md#nesting-depth-and-size) grows with their
+number, not its square.
 
 #### Migrating expanded formulas
 
@@ -1302,7 +1311,9 @@ rounding step is auditable.
 A module's top-level `inputs:` block describes the inputs its rules read, as
 a list of entries with `name` or as a mapping from name to entry. The engine
 ignores descriptive keys for ordinary inferred inputs. A block without an
-`election` contributes no election declarations. A module that uses
+`election` contributes no election declarations, and a mapping or a list under a
+near misspelling of that key gives an `unknown_rulespec_key` warning. A module
+that uses
 `only_related` or `input_for_year` also needs the block to declare those
 inputs and satisfy their separate checks; see
 [only-related.md](only-related.md) and

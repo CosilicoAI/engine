@@ -1577,7 +1577,9 @@ impl EvidenceCollector<'_> {
                 self.scalar(left, entity, slots);
                 self.scalar(right, entity, slots);
             }
-            JudgmentExpr::And(items) | JudgmentExpr::Or(items) => {
+            JudgmentExpr::And(items)
+ | JudgmentExpr::Or(items)
+ | JudgmentExpr::ExactlyOne(items) => {
                 for item in items {
                     self.judgment(item, entity, slots);
                 }

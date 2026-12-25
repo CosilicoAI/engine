@@ -15,7 +15,6 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::str::FromStr;
 
 use chrono::NaiveDate;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
@@ -26,7 +25,7 @@ use crate::dense::DenseNum;
 use crate::engine::EvalError;
 use crate::formula::dtype_named;
 use crate::model::{DType, ScalarValue};
-use crate::number::Number;
+use crate::number::{Number, read_decimal};
 use crate::rulespec::{FIRST_FORMULA_DATE, LAST_FORMULA_DATE, RuleDefinition, RuleVersion};
 use crate::spec::{DTypeSpec, ProgramSpec, ScalarValueSpec, SpecError, bounded_for_error};
 
@@ -761,8 +760,7 @@ impl IntervalTableSpec {
             let Some(text) = text else {
                 return Ok(None);
             };
-            let value = Decimal::from_str(text)
-                .ok()
+            let value = read_decimal(text)
                 .filter(|value| !integer || (value.fract().is_zero() && value.to_i64().is_some()));
             value.map(Some).ok_or_else(|| {
                 error(
@@ -919,7 +917,7 @@ fn cell(dtype: &DTypeSpec, value: &ScalarValueSpec) -> Option<ScalarValue> {
             Some(ScalarValue::Decimal(Decimal::from(*value)))
         }
         (DTypeSpec::Decimal, ScalarValueSpec::Decimal { value }) => {
-            Decimal::from_str(value).ok().map(ScalarValue::Decimal)
+            read_decimal(value).map(ScalarValue::Decimal)
         }
         (DTypeSpec::Text, ScalarValueSpec::Text { value }) => {
             Some(ScalarValue::Text(value.clone()))
@@ -1787,10 +1785,11 @@ pub(crate) const OWN_RULE_KEYS: [&str; 5] =
     ["input", "boundary_dtype", "rows", "columns", "allow_gaps"];
 
 /// Read a rule of `kind: interval_table`. It refuses a key it does not know
-/// in the rule, in `rows`, in a column, in a version and in a row. What
-/// `sources`, `verification` and `metadata` hold is not checked, as for every
-/// other kind. The loader adds the id and provenance, and the rows are
-/// checked in [`IntervalTableSpec::to_model`] with every other program's.
+/// in the rule, in `rows`, in a column, in a version and in a row. As for every
+/// other kind, the loader warns about one in `sources`, and what `verification`
+/// and `metadata` hold is not checked. The loader adds the id and provenance,
+/// and the rows are checked in [`IntervalTableSpec::to_model`] with every other
+/// program's.
 pub(crate) fn from_rule(rule: &RuleDefinition) -> Result<IntervalTableSpec, IntervalTableError> {
     let name = rule.name.as_str();
     let at = At {
@@ -2083,9 +2082,7 @@ impl At<'_> {
             Value::Bool(value) => ScalarValueSpec::Bool { value: *value },
             Value::Number(value) => number(value.to_string()),
             Value::String(text) => match dtype {
-                Some(DTypeSpec::Integer | DTypeSpec::Decimal)
-                    if Decimal::from_str(text).is_ok() =>
-                {
+                Some(DTypeSpec::Integer | DTypeSpec::Decimal) if read_decimal(text).is_some() => {
                     number(text.clone())
                 }
                 Some(DTypeSpec::Date) => match NaiveDate::parse_from_str(text, "%Y-%m-%d") {

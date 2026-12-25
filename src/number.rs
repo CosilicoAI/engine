@@ -31,6 +31,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use num_bigint::BigUint;
@@ -43,6 +44,82 @@ use crate::engine::{
 };
 use crate::lazy::{RowMask, copied_rows, filled_rows};
 use crate::model::{Extreme, Rounding, RoundingMode};
+
+/// Read decimal text in a program or a request: plain digits as `Decimal`
+/// reads them, or a number with an exponent, `-7.6e-13`, as programs write
+/// very small and very large floats (#42). An exponent moves the decimal
+/// point and nothing else, so `1.5e-3` is what `0.0015` is, digits past the
+/// 28th decimal place round as they do there, and a number too large for a
+/// `Decimal` is refused.
+pub(crate) fn read_decimal(text: &str) -> Option<Decimal> {
+    if text.contains(['e', 'E']) {
+        Decimal::from_str(&without_exponent(text)?).ok()
+    } else {
+        Decimal::from_str(text).ok()
+    }
+}
+
+/// [`read_decimal`], refusing text that a `Decimal` can't hold exactly.
+pub(crate) fn read_decimal_exact(text: &str) -> Option<Decimal> {
+    if text.contains(['e', 'E']) {
+        Decimal::from_str_exact(&without_exponent(text)?).ok()
+    } else {
+        Decimal::from_str_exact(text).ok()
+    }
+}
+
+/// `[+-]digits[.digits]e[+-]digits` with its exponent written out.
+fn without_exponent(text: &str) -> Option<String> {
+    let all_digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let (mantissa, exponent) = text.split_once(['e', 'E'])?;
+    let (sign, unsigned) = match mantissa.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", mantissa.strip_prefix('+').unwrap_or(mantissa)),
+    };
+    let (whole, fraction) = match unsigned.split_once('.') {
+        Some((whole, fraction)) if all_digits(fraction) => (whole, fraction),
+        Some(_) => return None,
+        None => (unsigned, ""),
+    };
+    let (down, power) = match exponent.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, exponent.strip_prefix('+').unwrap_or(exponent)),
+    };
+    if !all_digits(whole) || !all_digits(power) {
+        return None;
+    }
+    let all = format!("{whole}{fraction}");
+    let digits = all.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some("0".to_string());
+    }
+    // Where the point stands, counted from the first digit that isn't zero.
+    // A power too long for an `i64` puts it out of reach on either side.
+    let power = power.parse::<i64>().unwrap_or(i64::MAX);
+    let leading = i64::try_from(all.len() - digits.len()).ok()?;
+    let point = i64::try_from(whole.len())
+        .ok()?
+        .saturating_sub(leading)
+        .saturating_add(if down { power.saturating_neg() } else { power });
+    // The largest `Decimal` has 29 digits before its point. Past 40 zeros
+    // after the point, every number rounds to zero, or is refused as inexact.
+    if point > 29 {
+        return None;
+    }
+    let zeros = |count: i64| "0".repeat(usize::try_from(count).unwrap_or(0));
+    if point <= 0 {
+        return Some(format!(
+            "{sign}0.{}{digits}",
+            zeros(point.saturating_neg().min(40))
+        ));
+    }
+    let point = usize::try_from(point).ok()?;
+    Some(if point < digits.len() {
+        format!("{sign}{}.{}", &digits[..point], &digits[point..])
+    } else {
+        format!("{sign}{digits}{}", "0".repeat(point - digits.len()))
+    })
+}
 
 /// The longest denominator a fraction may carry, in bits. An operation whose
 /// exact result has a longer one gives the nearest `Decimal` instead
@@ -1318,6 +1395,92 @@ impl ExactColumn {
 #[allow(clippy::arithmetic_side_effects)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exponent_moves_the_point() {
+        for (text, plain) in [
+            ("-7.628695852107681e-13", "-0.0000000000007628695852107681"),
+            ("1.5e-10", "0.00000000015"),
+            ("1E3", "1000"),
+            ("+1.25e+1", "12.5"),
+            ("0.00125e5", "125"),
+            (
+                "79228162514264337593543950335e0",
+                "79228162514264337593543950335",
+            ),
+            ("0.0e99999999999999999999", "0"),
+            ("1e-99999999999999999999", "0"),
+            // The point's place is past the smallest `i64` here.
+            ("0.0001e-99999999999999999999", "0"),
+            // Rounds in the 28th decimal place, as the plain digits do.
+            ("1.23456789e-24", "0.0000000000000000000000012346"),
+            // `Decimal` alone stops at the digit it rounds on, and never sees
+            // the exponent after it.
+            (
+                "7.628695852107681000000000000001e-13",
+                "0.0000000000007628695852107681",
+            ),
+        ] {
+            let read = read_decimal(text).unwrap_or_else(|| panic!("`{text}` is a decimal"));
+            assert_eq!(read, plain.parse::<Decimal>().unwrap(), "`{text}`");
+        }
+        for text in [
+            "e",
+            "1e",
+            "e3",
+            "1e+",
+            "1.e3",
+            ".5e3",
+            "1_0e3",
+            "1e1_0",
+            "1e2e3",
+            "1e0.5",
+            "--1e3",
+            "+-1e3",
+            " 1e3",
+            "1e3 ",
+            "1e29",
+            "8e28",
+            "1e99999999999999999999",
+            "\u{ff11}e3",
+            "é",
+            "1é",
+        ] {
+            assert_eq!(read_decimal(text), None, "`{text}`");
+            assert_eq!(read_decimal_exact(text), None, "`{text}`");
+        }
+        assert!(read_decimal_exact("1.5e-3").is_some());
+        // Only the exact reading refuses digits that a `Decimal` drops.
+        for text in ["1.23456789e-24", "1e-29", "1e-99999999999999999999"] {
+            assert!(read_decimal(text).is_some() && read_decimal_exact(text).is_none());
+        }
+    }
+
+    proptest! {
+        /// Reading `d.ddde±n` is reading its digits with the point moved.
+        #[test]
+        fn an_exponent_reads_as_the_digits_written_out(
+            sign in "[+-]?", whole in "[0-9]{1,20}", fraction in "[0-9]{0,20}", power in -45i32..45,
+        ) {
+            let mantissa = if fraction.is_empty() { whole.clone() } else { format!("{whole}.{fraction}") };
+            let digits = format!("{}{whole}{fraction}{}", "0".repeat(45), "0".repeat(45));
+            let (left, right) = digits.split_at((45 + whole.len() as i32 + power) as usize);
+            // `Decimal` counts leading zeros as nothing, so trim only zeros that say nothing.
+            let left = left.trim_start_matches('0');
+            let right = right.trim_end_matches('0');
+            let plain = format!("{sign}{}{left}.{right}", if left.is_empty() { "0" } else { "" });
+            let expected = Decimal::from_str(&plain).ok();
+            for text in [format!("{sign}{mantissa}e{power}"), format!("{sign}{mantissa}E{power:+}")] {
+                prop_assert_eq!(read_decimal(&text), expected, "{} is {}", &text, &plain);
+            }
+        }
+
+        #[test]
+        fn plain_digits_read_as_before(text in "[+-]?[0-9_]{0,32}[.]?[0-9_]{0,32}") {
+            prop_assert_eq!(read_decimal(&text), Decimal::from_str(&text).ok());
+            prop_assert_eq!(read_decimal_exact(&text), Decimal::from_str_exact(&text).ok());
+        }
+    }
     use num_bigint::{BigInt, Sign};
     use proptest::prelude::*;
 

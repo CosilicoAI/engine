@@ -23,6 +23,7 @@ import copy
 import itertools
 import json
 import os
+import re
 import typing
 from pathlib import Path
 
@@ -375,14 +376,72 @@ def _request(compiled: CompiledProgram) -> CompiledExecutionRequest:
     )
 
 
+FLAGS = ("exclude_defaults", "exclude_unset", "exclude_none")
+FORMAT_3_DUMPS = {
+    "+".join(chosen) or "default": dict.fromkeys(chosen, True)
+    for size in range(len(FLAGS) + 1)
+    for chosen in itertools.combinations(FLAGS, size)
+}
+
+
+def test_every_rust_required_nullable_field_survives_sparse_dumps() -> None:
+    # Read the serde attributes directly so even a stale schema cannot hide
+    # a new Rust requirement. IntervalRowSpec has a shorter Python name.
+    marker = r'deserialize_with\s*=\s*"(?:\w+::)*required_nullable"'
+    marked = {}
+    count = 0
+    for path in (REPO / "src").rglob("*.rs"):
+        source = path.read_text(encoding="utf-8")
+        count += len(re.findall(marker, source))
+        for name, body in re.findall(r"struct (\w+)\s*\{(.*?)^\}", source, re.M | re.S):
+            fields = re.findall(
+                marker + r'\s*\)\]\s*(?:pub\s+)?(\w+):',
+                body,
+            )
+            if fields:
+                marked["IntervalRow" if name == "IntervalRowSpec" else name] = fields
+    assert count and sum(map(len, marked.values())) == count, "unparsed required_nullable field"
+    # This tagged enum is serialized by Rust and checked by comparison with
+    # the derived interface, so its required null has no serde read attribute.
+    marked["AliasInstances"] = ["of"]
+    missing = []
+    for name, fields in marked.items():
+        model = getattr(models, name)
+        # Isolate these keys without inventing values for unrelated fields.
+        instance = model.model_construct(**dict.fromkeys(fields))
+        for mode in ("python", "json"):
+            data = json.loads(_dump(instance, mode, {"exclude_none": True}))
+            for field in fields:
+                if field not in data or data[field] is not None:
+                    missing.append(f"{name}.{field} ({mode})")
+    assert not missing, missing
+
+
+def test_a_sparse_dump_keeps_the_callers_field_selection() -> None:
+    entry = models.InterfaceIntervalTable(
+        name="bands",
+        id=None,
+        boundary_dtype="decimal",
+        columns={"rate": models.InterfaceIntervalColumn(dtype="decimal", unit=None)},
+    )
+    assert entry.model_dump(exclude_none=True, include={"name"}) == {"name": "bands"}
+    assert entry.model_dump(exclude_none=True, exclude={"id": True, "columns": {"rate": {"unit"}}}) == {
+        "name": "bands",
+        "boundary_dtype": "decimal",
+        "columns": {"rate": {"dtype": "decimal"}},
+    }
+
+
+class _Envelope(BaseModel):
+    artifact: CompiledProgram
+
+
 @needs_binary
-@pytest.mark.parametrize(
-    "dump",
-    [{}, {"exclude_defaults": True}, {"exclude_unset": True}],
-    ids=["default", "exclude_defaults", "exclude_unset"],
-)
+@pytest.mark.parametrize("mode", ["python", "json"])
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
+@pytest.mark.parametrize("dump", FORMAT_3_DUMPS.values(), ids=FORMAT_3_DUMPS.keys())
 def test_the_engine_runs_every_dump_of_a_compiled_artifact(
-    compiled_artifact, tmp_path: Path, dump: dict
+    compiled_artifact, tmp_path: Path, dump: dict, mode: str, nested: bool
 ) -> None:
     written, compiled = compiled_artifact
     # An empty list is what `exclude_defaults` would drop were it the default.
@@ -393,7 +452,12 @@ def test_the_engine_runs_every_dump_of_a_compiled_artifact(
     (result,) = expected.results
     assert result.outputs[OUTPUT_ID].value.value == "250"
     dumped = tmp_path / "dumped.json"
-    dumped.write_text(compiled.model_dump_json(**dump), encoding="utf-8")
+    if nested:
+        envelope = _Envelope(artifact=compiled)
+        payload = json.dumps(json.loads(_dump(envelope, mode, dump))["artifact"])
+    else:
+        payload = _dump(compiled, mode, dump)
+    dumped.write_text(payload, encoding="utf-8")
     assert engine.execute_compiled(artifact_path=dumped, request=request) == expected
     assert json.loads(dumped.read_text(encoding="utf-8"))["metadata"]["fast_path"]["blockers"] == []
 

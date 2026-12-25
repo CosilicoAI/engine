@@ -11,6 +11,7 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    SerializationInfo,
     SerializerFunctionWrapHandler,
     StrictBool,
     field_validator,
@@ -45,8 +46,11 @@ def _version_date(value: Any) -> Any:
     raise ValueError("a version's date is a date or its text, YYYY-MM-DD")
 
 
-# Decimal text as the engine reads it: no exponent, space, infinity or NaN.
-_DECIMAL = re.compile(r"[+-]?(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*)")
+# Decimal text as the engine reads it: no space, infinity or NaN. A number with
+# an exponent has digits on both sides of any point, and no underscore.
+_DECIMAL = re.compile(
+    r"[+-]?(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*|[0-9]+(?:\.[0-9]+)?[eE][+-]?[0-9]+)"
+)
 
 
 def _is_date(text: str) -> bool:
@@ -267,19 +271,37 @@ class CompiledProgramMetadata(BaseModel):
     input_catalog: list[CompiledInputCatalogEntry]
 
 
-class EngineBuild(_Exact):
+class _RequiredNullable(_Exact):
+    """Format 3 requires explicit nulls for fields without defaults."""
+
+    @model_serializer(mode="wrap")
+    def _keep_required_nulls(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo):
+        data = handler(self)
+        if info.exclude_none:
+            # Respect explicit field selections, including on nested dumps.
+            for name, value in self:
+                if info.include is not None and name not in info.include:
+                    continue
+                if info.exclude is not None and name in info.exclude:
+                    continue
+                if value is None and type(self).model_fields[name].is_required():
+                    data[name] = None
+        return data
+
+
+class EngineBuild(_RequiredNullable):
     """The build of the engine that compiled an artifact."""
 
     commit: str | None
     dirty: bool | None
 
 
-class SourceClosureModule(_Exact):
+class SourceClosureModule(_RequiredNullable):
     target: str | None
     sha256: str
 
 
-class SourceClosure(_Exact):
+class SourceClosure(_RequiredNullable):
     """The RuleSpec module texts an artifact was compiled from."""
 
     root: str | None
@@ -291,7 +313,7 @@ class SuppliedInstances(_Exact):
     source: Literal["supplied"]
 
 
-class AliasInstances(_Exact):
+class AliasInstances(_RequiredNullable):
     source: Literal["alias"]
     of: str | None
     via: list[str]
@@ -307,7 +329,7 @@ EntityInstances = Annotated[
 ]
 
 
-class InterfaceEntity(_Exact):
+class InterfaceEntity(_RequiredNullable):
     kind: str
     id_template: str | None
     instances: EntityInstances
@@ -322,7 +344,7 @@ class InputElection(_Exact):
     provision: str
 
 
-class InterfaceInput(_Exact):
+class InterfaceInput(_RequiredNullable):
     name: str
     legal_id: str
     entities: list[str]
@@ -371,7 +393,7 @@ RelationProvenance = Annotated[
 ]
 
 
-class InterfaceRelation(_Exact):
+class InterfaceRelation(_RequiredNullable):
     name: str
     arity: int
     slot_entities: list[str] | None
@@ -380,12 +402,12 @@ class InterfaceRelation(_Exact):
     provenance: RelationProvenance
 
 
-class InterfaceIntervalColumn(_Exact):
+class InterfaceIntervalColumn(_RequiredNullable):
     dtype: Literal["bool", "integer", "decimal", "text", "date"]
     unit: str | None
 
 
-class InterfaceIntervalTable(_Exact):
+class InterfaceIntervalTable(_RequiredNullable):
     """An interval table the program declares. Its rows are at
     ``program.interval_tables``."""
 

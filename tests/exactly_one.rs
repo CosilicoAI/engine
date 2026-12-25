@@ -1,10 +1,10 @@
-//! `exactly_one(...)` is authoring sugar with a precise contract: it lowers
-//! to an Or-of-And-of-Nots expansion behaving exactly like the form encoders
-//! previously wrote by hand — same outcomes on every Boolean assignment,
-//! same short-circuit reads, and the same missing-input faults when a read
-//! reaches an absent input. The lowered tree is flat n-ary where
-//! hand-chained operators nest as binary pairs, so compiled structure and
-//! trace text render the flatter shape while behavior stays identical.
+//! `exactly_one(...)` has a precise contract: it behaves like the
+//! or-of-ands that encoders previously wrote by hand — same outcomes on every
+//! Boolean assignment, same reads, and the same missing-input faults when a
+//! read reaches an absent input. It lowers to one node and evaluates as one,
+//! so the compiled structure and the trace text show one call, not the
+//! hand-written form. `exactly_one_differential.rs` compares the two in every
+//! evaluator and pins the one exception, in dense batches.
 
 use axiom_rules_engine::api::{
     ExecutionMode, ExecutionQuery, ExecutionRequest, OutputValue, execute_request,

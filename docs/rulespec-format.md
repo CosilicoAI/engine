@@ -78,21 +78,77 @@ records such as `proof` inside rule `metadata`. The keys that only an interval
 table takes (`input`, `boundary_dtype`, `rows`, `columns` and `allow_gaps`) are
 unknown on a rule of any other kind.
 
-A rule may fail to lower because it lacks something it must declare: its `kind`,
-a formula version, a start date, `indexed_by`, its relation block, or a field of
-that block. That error also lists the rule's unknown keys, since a misspelled or
-misplaced key is often the cause. Other errors about a rule, such as an
-unsupported kind or a formula that does not parse, do not list them.
+The same warning names an unknown key at the document root and in `module`,
+`module.validation[]`, `units[]`, `sources[]`, `data_relation` and its
+`arguments[]`, `derived_relation`, and `source_relation` with its `basis` and
+`amendment`. In `module`, `proof_validation` and `deferred_outputs` are records
+that tools keep, and give no warning. The warning also names a field that the
+rule's kind does not read: a date on a `data_relation` or `source_relation`,
+`formula` or `versions` on a `data_relation`, an end date on a
+`derived_relation`, a `dtype`, `period`, `unit` or `indexed_by` on either of
+those two, a `data_relation` or `derived_relation` block on another kind, and a
+`source_relation` block on another kind unless its type is `sets`. A derived
+relation holds at every date, so its start date has no effect either; that is
+not reported, because every such rule states one. Nor is the `period` of a
+parameter table, which many tables state, or the `indexed_by` of a derived rule
+with an entity. A rule whose kind is misspelt gets no such warning: the kind
+itself is the error.
+
+What `metadata` and `verification` hold is not checked. An entry under `inputs`
+may describe its input under any key, so it gives the warning in one case: a
+mapping or a list under a key within two letters of `election`, such as
+`elecion`, which would otherwise leave the input a fact.
+
+A name in a formula that no rule declares becomes an input. The two compile
+commands print each such input that no `inputs:` block in the program lists, as
+`inferred_input_001` and so on, and their count as `inferred_inputs`. The output
+is sorted as text, so the count follows the lines. Each line gives the names a
+dataset can use for the input. For a name of four to seven letters, the line
+asks whether a declared rule or input that is one letter away was meant, and for
+a longer name one that is up to two letters away; two swapped letters count as
+two. A shorter name gets no suggestion. The line also says when a rule has the
+name but the formula reads an input there, as `sum(members.rate)` does with a
+parameter `rate`. To declare an input, list it under `inputs:` with its `name`.
+One entry covers every module of the program, because a program has one input
+slot per name.
+
+When lowering fails, a missing declaration error that carries unknown keys
+lists them for that rule in that module. Other lowering failures print the
+keys to standard error and keep their original Rust error variant. A failure
+while lowering a single rule reports that rule's keys, and prints the module's
+own keys, those outside `rules`, to standard error. A failure involving
+the merged program, such as a `sets` mismatch, can report keys from several
+modules. Strict validation includes the keys in its diagnostic report.
+If a table version lacks values, the error also names unknown keys in that
+version.
+
+Rust callers using struct literals should account for `RuleDefinition.metadata`
+and the public, doc-hidden `RulesDocument.key_diagnostics` field.
 
 The `compile` and `compile-composed` commands print the warning when the compile
 succeeds. A module that lowers and then fails to compile gives only the compile
 error. For example, when a rule that sums over a relation misspells `entity`, the
 error says that the rule has no entity and does not name the key. Rust callers
 get the warning in `diagnostics` or on standard error. The Python wrapper, the
-dense extension and the WebAssembly build do not show it. Only Rust code can turn
-these warnings into errors, with `RuleSpecLoweringOptions::strict()`, which
-covers imports too. The loader still drops unknown keys in `derived_relation`,
-`source_relation` and `data_relation` without a warning.
+dense extension and the WebAssembly build do not show it.
+
+Three options of either command make what it prints an error, for the module and
+its imports. Rust callers have a `CompileOptions` constructor for each.
+
+| Option | Rust | Refuses |
+|---|---|---|
+| `--strict-keys` | `CompileOptions::strict_keys()` | every compile warning but one, whether or not it is about a key |
+| `--strict-inputs` | `CompileOptions::strict_inputs()` | every inferred input |
+| `--strict` | `CompileOptions::strict()` | both |
+
+The exception is `unknown_relation_argument_entity`, which stays a warning
+because a correct relation can name a kind that no rule uses. Most modules of
+`rulespec-us` read an input that nothing declares, so `--strict-keys` checks the
+warnings alone. `--strict` checks the warnings first: a module with both
+faults is refused for its warnings, and its inferred inputs show once those are
+repaired. A compile with none of the options prints both lists. Rust callers that
+only lower use `RuleSpecLoweringOptions::strict()`, which refuses
+`unknown_relation_argument_entity` too and does not look at inputs.
 
 ## Interpretations
 
@@ -243,9 +299,10 @@ relation ([declaration names](rulespec.md#declaration-names)), so this order
 never chooses between two declarations.
 
 Undeclared names are not an error at lowering time — a typo becomes an input
-the engine then reports as missing. Compile queries can surface the
-resulting input catalog; `metadata.input_catalog` on compiled artifacts
-lists every owner.
+the engine then reports as missing. The compile commands list each input that
+no `inputs:` block declares in an [`inferred_input_` line](#module-shape), which
+asks about a declared name close to it, and `--strict-inputs` refuses them.
+`metadata.input_catalog` on compiled artifacts lists every owner of every input.
 
 Format-3 compiled artifacts also publish `program.interface.inputs` for
 slots expressions actually read. Each entry uses its catalog canonical
@@ -284,6 +341,15 @@ rules:
       - effective_from: '2026-01-01'
         formula: eitc_phase_in_rates[eitc_capped_child_count]
 ```
+
+A quoted cell with an exponent follows the rule's `dtype`: in a `Text` table
+`'1E2'` is a code and stays text, and in any other table it is the number 100.
+Write every code in quotes. YAML reads a cell without them as a number before
+the engine sees it, so a bare `1E2` is the number 100 in a `Text` table too, and
+a bare number that YAML itself spells with an exponent, such as `1e-7`, is
+refused there. Quoted digits without an exponent (`'100'`) are still a number in
+a `Text` table
+([#341](https://github.com/TheAxiomFoundation/axiom-rules-engine/issues/341)).
 
 ## Interval tables
 
@@ -382,8 +448,8 @@ restrict nothing.
 
 Every other kind warns about a key it does not know. This one refuses it
 (`interval_table_unknown_key`) in five places: the rule, `rows`, a column, a
-version and a row. What `sources`, `verification` and `metadata` hold is not
-checked for unknown keys, as in every other kind.
+version and a row. As in every other kind, an unknown key in `sources` gives a
+warning, and what `verification` and `metadata` hold is not checked.
 
 Rows may be written in any order. Compilation refuses a version whose rows
 do not cover each value once, and names the table, the version and the rows:
@@ -773,9 +839,9 @@ A `dtype: Judgment` formula composes:
   names, which lower to membership tests;
 - `exactly_one(a, b, ...)` — two or more judgment-position arguments; holds
   when exactly one holds. Serialises as a first-class `exactly_one` node
-  (one n-input gate in artifacts and graphs); evaluation lowers it to the
-  or-of-and-of-nots expansion, keeping outcomes, short-circuit reads, and
-  missing-input faults identical to the hand-written form — see the
+  (one n-input gate in artifacts and graphs) and evaluates with the outcomes,
+  reads and missing-input faults of the hand-written or-of-ands, with one
+  exception in dense batches — see the
   mutual-exclusivity section of [rulespec.md](rulespec.md).
 
 Scalar constructs (`if`, `match`, arithmetic, the function table above) are
@@ -873,11 +939,11 @@ imported module target before asking `ModuleSource` to load it or attaching
 it to any rules. The qualified id, including the module target, must also
 fit. The engine checks merged declarations before lowering formulas and
 checks inferred input slots when measuring the resulting expressions. Name
-errors show up to the first 64 bytes, ending on a whole character. When a
-diagnostic quotes a module target, import, invalid relation reference,
+errors show up to the first 64 bytes, ending on a whole character. Other
+diagnostics that quote a module target, import, invalid relation reference,
 corpus citation path, interpretation id or field, source digest, public
 rule id, artifact key, engine commit or decimal literal longer than 1,024
-bytes, it shows a prefix of up to 64 bytes and the total byte length.
+bytes show a prefix of up to 64 bytes and the total byte length.
 
 A formula nests at most 128 levels (`rulespec::MAX_FORMULA_DEPTH`). A deeper
 one fails with `formula nests more than 128 levels deep; split it into
@@ -925,17 +991,15 @@ another 16 bytes.
 Before lowering a formula, the engine counts a copy of the `match` subject
 for each comparison. Without a wildcard the fallback also holds the
 subject and all the patterns. A wildcard-only match counts the subject
-that lowering checks and discards. The count for `exactly_one` with n
-operands includes n copies of each operand, even though conversion to the
-runtime program makes those copies later.
+that lowering checks and discards.
 
 Before replacing any relation name, lowering measures each rule, dated
 version and derived relation predicate using the ids its reads resolve to.
 This includes imported names and reads inside aggregate predicates. A
 member alias resolves directly to its filter's id. Derived relation bodies
 skip aliases. A read that stays as written or fails resolution costs its
-original byte length. If the expression fits, a failed lookup reports the
-usual relation error. A refusal leaves all names unchanged.
+original byte length. If every expression fits, a failed lookup reports
+the usual relation error. A refusal leaves all names unchanged.
 
 Before the first `sets` copy, the engine checks the bound expressions.
 It counts each selected-year input at its qualified `<module>#input.<slot>`
@@ -955,8 +1019,8 @@ pin replaces them. Every refusal leaves the program unchanged.
 
 A size error names the rule or relation and gives the expanded size and limit.
 A dated version's error names its owning rule. For example, `exactly_one`
-on 159 Boolean inputs gives
-``the formula of `name` expands to 101,125 nodes; the limit is 99,995; split it into named rules``.
+on 33,332 Boolean inputs gives
+``the formula of `name` expands to 99,997 nodes; the limit is 99,995; split it into named rules``.
 The byte error gives the number of payload bytes and the limit of 6,400,000.
 When the counter reaches its largest value, the error says `at least`.
 
@@ -978,6 +1042,9 @@ The default serde_json limit of 128 levels used to reject artifacts
 `compile` had just written, including a sum of 62 terms, an `and` chain
 of 61 terms and an `elif` chain of 119 branches. A host that reads or writes an artifact with its own
 JSON library needs one that allows the same nesting.
+Pydantic doesn't, so the Python client's `compile` and `execute` fall back to
+the standard library's `json`. The models' own JSON methods still refuse such
+programs.
 
 ## The lowered expression vocabulary
 
@@ -1008,7 +1075,12 @@ An `interval_table` node has the `table`'s name, the `input` expression and an
 `column`).
 
 Literal values carry their own `kind`: `bool`, `integer`, `decimal`, `text`,
-or `date`.
+or `date`. A `decimal` holds text: plain digits, or digits with an exponent
+(`-7.6e-13`), which mean the same number written out. That holds in a dataset, a
+pin and a lifetime column, and in the `values` of a parameter or an interval
+table unless their `dtype` is `Text`. A `formula` may be one such number, unless
+its rule is `Text`; a longer formula takes no exponent. A whole number in a
+formula must fit in 64 bits, so `formula: 1e19` is refused.
 
 Formula surface and lowered form do not map one-to-one: `match` lowers into
 nested `if` comparisons (a match without `_` ends in a `no_match` node carrying
