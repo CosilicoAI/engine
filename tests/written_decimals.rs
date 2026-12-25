@@ -242,3 +242,20 @@ rules: [{{name: cells, kind: parameter, dtype: Decimal, indexed_by: n, versions:
         prop_assert_eq!(canonical(&cell), canonical(&json!(written)));
     }
 }
+
+#[test]
+fn malformed_yaml_reports_the_readers_error() {
+    for text in [
+        module("7.5").replace("2: *cell", "1: *cell"),
+        module("1234567890123456789012345678"),
+    ] {
+        let expected = serde_yaml::from_str::<serde_yaml::Value>(&text)
+            .unwrap_err()
+            .to_string();
+        let error = Artifact::from_rulespec_str(&text).unwrap_err().to_string();
+        assert!(
+            error.contains(&expected),
+            "{error} should contain {expected}"
+        );
+    }
+}

@@ -1835,16 +1835,14 @@ impl<'de, S: serde::de::DeserializeSeed<'de>> serde::de::DeserializeSeed<'de>
 }
 
 pub fn looks_like_rulespec_yaml(source: &str) -> bool {
-    let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(source) else {
-        return false;
-    };
-    let Some(mapping) = value.as_mapping() else {
-        return false;
-    };
-    mapping
-        .get(serde_yaml::Value::String("format".to_string()))
-        .and_then(serde_yaml::Value::as_str)
-        == Some("rulespec/v1")
+    // The artifact compiler uses this as a routing hint. Let the loader
+    // report unreadable YAML instead of diagnosing a missing format.
+    has_rulespec_format(source).unwrap_or(true)
+}
+
+fn has_rulespec_format(source: &str) -> Result<bool, serde_yaml::Error> {
+    let value: serde_yaml::Value = serde_yaml::from_str(source)?;
+    Ok(value.get("format").and_then(serde_yaml::Value::as_str) == Some("rulespec/v1"))
 }
 
 pub fn has_top_level_rules_key(source: &str) -> bool {
@@ -2650,7 +2648,7 @@ pub fn lower_rulespec_str_with_options(
     source: &str,
     options: RuleSpecLoweringOptions,
 ) -> Result<RuleSpecLoweringOutcome, RuleSpecError> {
-    if !looks_like_rulespec_yaml(source) {
+    if !has_rulespec_format(source)? {
         return Err(RuleSpecError::MissingDiscriminator);
     }
     reject_removed_extends(source, "<memory>")?;
