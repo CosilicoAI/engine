@@ -1717,3 +1717,27 @@ accept and preserve the typed optional record. Unknown or malformed nested
 fields remain errors. The additive inert metadata does not require an artifact
 version bump; axiom-encode continues to own allowed statuses, path authority,
 and rationale-quality policy.
+
+## 2026-12-24 — A record under the wrong relation name is refused, and an unread one is reported
+
+**Decision.** Under strict binding, check an empty read after combining direct
+and derived tuples where direct records are legal. Any record under the
+requested name exempts it, even for another household in another year.
+For a derived relation, a record under any source in its chain also exempts
+it because the predicate can legitimately reject every candidate.
+Otherwise look for records matching every
+bound ID and the period under another name with the same short name and arity.
+Match slot kinds in occurrence order, or positions when kinds are undeclared.
+
+**Why.** A wrong name can turn a count into a silent zero (#118). Refuse a
+match under a name that no formula reachable from the requested outputs reads.
+If both relations are reachable, keep their separate answers and report the
+empty read and its matching namesakes. Reachability includes untaken branches
+and all versions. Only a valid RuleSpec module target qualifies a short name.
+
+**Consequences.** `EvalError` gains `MisnamedRelation`. `ExecutionMetadata`
+gains `empty_relation_matches` and `unread_relations`. The latter reports
+formula reachability only, since records can still identify member instances.
+Lenient binding skips the name check and can run in fast mode. Atoms, `exists`
+and path sources require strict binding. Dense still refuses a batch missing a
+relation its plan reads.

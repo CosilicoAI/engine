@@ -682,6 +682,10 @@ class ExecutionMetadata(BaseModel):
     actual_mode: ExecutionMode
     relation_binding: RelationBinding | None = None
     fallback_reason: str | None = None
+    # Empty reads and their reachable namesakes with matching records.
+    empty_relation_matches: dict[str, list[str]] = Field(default_factory=dict)
+    # No reachable formula reads these relations in any version or branch.
+    unread_relations: list[str] = Field(default_factory=list)
 
 
 class ExecutionResponse(BaseModel):

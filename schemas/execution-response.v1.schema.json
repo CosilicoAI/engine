@@ -229,6 +229,17 @@
         "actual_mode": {
           "$ref": "#/$defs/ExecutionMode"
         },
+        "empty_relation_matches": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "description": "Empty reads mapped to reachable relations with the same short name\nand matching records. Each relation keeps its own result.",
+          "type": "object"
+        },
         "fallback_reason": {
           "type": [
             "string",
@@ -248,6 +259,13 @@
         },
         "requested_mode": {
           "$ref": "#/$defs/ExecutionMode"
+        },
+        "unread_relations": {
+          "description": "Dataset relations that no formula reachable from the requested outputs\nreads in any branch or version. Records may still identify members.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -688,7 +706,7 @@
         },
         {
           "const": "lenient",
-          "description": "Retain mismatched tuples without reordering; results may be incomplete.",
+          "description": "Retain mismatched tuples without reordering, and read a relation that no\nrecord names as empty even when the tuple is under another relation of\nthe same short name. Results may be incomplete. Unavailable with\nrelation atoms, exists or path sources.",
           "type": "string"
         }
       ]
