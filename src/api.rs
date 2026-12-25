@@ -182,6 +182,29 @@ pub enum OutputValue {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TraceAdmissionRule {
+    pub rule: String,
+    pub entity_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corpus_citation_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TraceRelationMember {
+    pub relation: String,
+    pub anchor_id: String,
+    pub member_id: String,
+    /// Named rules read by the admitting predicate. Empty for inline facts.
+    pub rules: Vec<TraceAdmissionRule>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TraceSelectedYearRead {
     pub input: String,
     pub entity_id: String,
@@ -235,6 +258,8 @@ pub enum DerivedTraceNode {
         interval_table_reads: Vec<TraceIntervalTableRead>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         selected_year_reads: Vec<TraceSelectedYearRead>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        relation_members: Vec<TraceRelationMember>,
         /// Derived edges actually traversed. Every key resolves in this trace.
         dependencies: Vec<String>,
         /// Parent-specific edges that were present in the selected expression
@@ -264,6 +289,8 @@ pub enum DerivedTraceNode {
         interval_table_reads: Vec<TraceIntervalTableRead>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         selected_year_reads: Vec<TraceSelectedYearRead>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        relation_members: Vec<TraceRelationMember>,
         dependencies: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         not_evaluated_dependencies: Vec<NotEvaluatedDependency>,
@@ -1039,7 +1066,7 @@ fn collect_trace(
             if instance.key.entity_id == entity_id {
                 roots.push(instance.key);
             } else if requested.contains(&instance.key)
-                && let Some(node) = trace_node(program, &instance, entity_id, period)
+                && let Some(node) = trace_node(program, engine, &instance, entity_id, period)
             {
                 instance_trace
                     .entry(program.public_derived_key(&instance.key.derived))
@@ -1054,7 +1081,7 @@ fn collect_trace(
     });
 
     for instance in &instances {
-        let Some(node) = trace_node(program, instance, entity_id, period) else {
+        let Some(node) = trace_node(program, engine, instance, entity_id, period) else {
             continue;
         };
         if instance.key.entity_id != entity_id {
@@ -1073,6 +1100,7 @@ fn collect_trace(
 /// the trace of the query at `entity_id` keys them.
 fn trace_node(
     program: &crate::model::Program,
+    engine: &Engine,
     instance: &crate::engine::EvaluatedTraceInstance,
     entity_id: &str,
     period: &crate::model::Period,
@@ -1146,6 +1174,28 @@ fn trace_node(
             value: ScalarValueSpec::from_model(read.value.clone()),
         })
         .collect();
+    let relation_members = engine
+        .relation_members(&instance.key)
+        .map(|member| TraceRelationMember {
+            relation: member.relation.clone(),
+            anchor_id: member.anchor_id.clone(),
+            member_id: member.member_id.clone(),
+            rules: member
+                .rules
+                .iter()
+                .map(|key| {
+                    let rule = &program.derived[&key.derived];
+                    TraceAdmissionRule {
+                        rule: program.public_derived_key(&key.derived),
+                        entity_id: key.entity_id.clone(),
+                        source: rule.source.clone(),
+                        source_url: rule.source_url.clone(),
+                        corpus_citation_path: rule.corpus_citation_path.clone(),
+                    }
+                })
+                .collect(),
+        })
+        .collect();
     let node = match (&instance.value, semantics) {
         (
             crate::engine::EvaluatedTraceValue::Scalar {
@@ -1170,6 +1220,7 @@ fn trace_node(
             parameter_reads,
             interval_table_reads,
             selected_year_reads,
+            relation_members,
             dependencies,
             not_evaluated_dependencies,
         },
@@ -1192,6 +1243,7 @@ fn trace_node(
             parameter_reads,
             interval_table_reads,
             selected_year_reads,
+            relation_members,
             dependencies,
             not_evaluated_dependencies,
         },

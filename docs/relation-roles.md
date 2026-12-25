@@ -476,6 +476,15 @@ over determined ids, which #215 section 7 shows sound.
   qualified read, an atom, a term comparison, `exists` or a path source:
   `DenseCompileError::Unsupported`, naming the construct and #218.
 - **Trace.** A qualified read records its dependency at the term's id.
+  - **Derived members.** In explain mode, a rule that reads a derived
+    relation lists its admitted members in `relation_members`. Each row
+    identifies the `relation`, `anchor_id` and `member_id`. Its `rules`
+    list gives the public rule key, evaluated entity id and any available
+    `source`, `source_url` and `corpus_citation_path`. Only the successful
+    alternative of an `or` or the successful witness of an `exists` contributes
+    rules. A predicate using only inline facts has an empty list. Ordinary
+    dependencies still include failed attempts. Direct tuples do not create
+    admissions. The field is omitted when empty.
   - **Evaluated path.** Recorded as it is evaluated.
   - **Skipped path** (`record_skipped_*`).
     - A skipped read of `anchor` or `candidate` is recorded at that term's id.

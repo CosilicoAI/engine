@@ -623,6 +623,14 @@ pub(crate) struct SelectedYearTraceRead {
     pub(crate) value: ScalarValue,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct MemberAdmission {
+    pub(crate) relation: String,
+    pub(crate) anchor_id: String,
+    pub(crate) member_id: String,
+    pub(crate) rules: Vec<CacheKey>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NodeExecutionTrace {
     pub(crate) dependencies: Vec<CacheKey>,
@@ -637,6 +645,7 @@ pub(crate) struct NodeExecutionTrace {
 /// link of a relation chain. The lists keep first-occurrence order.
 #[derive(Debug, Default)]
 struct NodeTraceIndex {
+    relation_reads: BTreeSet<(String, String)>,
     dependencies: HashSet<CacheKey>,
     not_evaluated_dependencies: HashSet<SkippedTraceDependency>,
     /// Positions in `parameter_reads` by parameter and key. A read's value
@@ -866,6 +875,9 @@ pub struct Engine<'a> {
     /// Whether to record the per-node trace. The bulk evaluator borrows this
     /// interpreter for per-entity relation work and never reads a trace.
     tracing: bool,
+    // Separate from dependencies: failed alternatives are still dependencies.
+    predicate_reads: Vec<CacheKey>,
+    admissions: HashMap<DerivedMembersKey, Vec<MemberAdmission>>,
     derived_members: HashMap<DerivedMembersKey, DerivedMembers>,
     pending_members: HashMap<DerivedMembersKey, PendingMembers>,
     pending_paths: HashMap<DerivedMembersKey, PathResume>,
@@ -900,7 +912,7 @@ pub struct Engine<'a> {
     /// How far each aggregation over related entities has got in the
     /// current drive (see [`Step`]).
     folds: HashMap<Step, Progress<FoldResume, Fold>>,
-    exists: HashMap<ExistsKey, Progress<ExistsResume, JudgmentOutcome>>,
+    exists: HashMap<ExistsKey, Progress<ExistsResume, ExistsResult>>,
     #[cfg(test)]
     exists_coverage: ExistsCoverage,
     /// How far each resolution of a relation's members has got in the current
@@ -975,6 +987,9 @@ struct ExistsKey {
     parent: Option<CacheKey>,
     owner: Option<DerivedMembersKey>,
 }
+
+// A completed witness and the predicate rules to replay after deferral.
+type ExistsResult = (JudgmentOutcome, Vec<CacheKey>);
 
 #[derive(Debug)]
 struct ExistsResume {
@@ -1234,6 +1249,8 @@ impl<'a> Engine<'a> {
             trace_index: HashMap::new(),
             active_evaluations: Vec::new(),
             tracing,
+            predicate_reads: Vec::new(),
+            admissions: HashMap::new(),
             derived_members: HashMap::new(),
             pending_members: HashMap::new(),
             pending_paths: HashMap::new(),
@@ -1817,8 +1834,10 @@ impl<'a> Engine<'a> {
             mut next,
             mut saw_undetermined,
         } = match self.exists.remove(&key) {
-            Some(Progress::Done(outcome)) => {
-                self.exists.insert(key, Progress::Done(outcome));
+            Some(Progress::Done((outcome, reads))) => {
+                // A later conjunct may have suspended after this witness held.
+                self.predicate_reads.extend_from_slice(&reads);
+                self.exists.insert(key, Progress::Done((outcome, reads)));
                 return Ok(outcome);
             }
             Some(Progress::Pending(resume)) => {
@@ -1854,12 +1873,16 @@ impl<'a> Engine<'a> {
                 variables: Some(&bound),
                 ..context
             };
+            let start = self.predicate_reads.len();
             let evaluated = self.eval_judgment_expr_inner(
                 body,
                 context.related_id,
                 period,
                 Some(bound_context),
             );
+            if !matches!(evaluated, Ok(JudgmentOutcome::Holds)) {
+                self.predicate_reads.truncate(start);
+            }
             #[cfg(test)]
             {
                 // Count a resumed site only after its bound body actually ran.
@@ -1889,8 +1912,9 @@ impl<'a> Engine<'a> {
                     {
                         self.exists_coverage.early_stop += usize::from(next + 1 < domain.len());
                     }
+                    let reads = self.predicate_reads[start..].to_vec();
                     self.exists
-                        .insert(key, Progress::Done(JudgmentOutcome::Holds));
+                        .insert(key, Progress::Done((JudgmentOutcome::Holds, reads)));
                     return Ok(JudgmentOutcome::Holds);
                 }
                 Ok(JudgmentOutcome::NotHolds) => {}
@@ -1917,7 +1941,8 @@ impl<'a> Engine<'a> {
         } else {
             JudgmentOutcome::NotHolds
         };
-        self.exists.insert(key, Progress::Done(outcome));
+        self.exists
+            .insert(key, Progress::Done((outcome, Vec::new())));
         Ok(outcome)
     }
 
@@ -2045,6 +2070,9 @@ impl<'a> Engine<'a> {
         if let Some((_, capture_depth, effects)) = self.member_captures.last_mut()
             && *capture_depth == depth
         {
+            if let TraceEffect::Evaluated(key) = &effect {
+                self.predicate_reads.push(key.clone());
+            }
             effects.push(effect);
             return;
         }
@@ -2862,7 +2890,11 @@ impl<'a> Engine<'a> {
     ) -> Eval<JudgmentOutcome> {
         let (mut holds, mut undetermined) = (gate.start(), false);
         for (index, item) in items.iter().enumerate() {
+            let start = self.predicate_reads.len();
             let item = self.eval_judgment_expr_inner(item, entity_id, period, relation_context)?;
+            if matches!(gate, Gate::Or | Gate::ExactlyOne) && !item.is_holds() {
+                self.predicate_reads.truncate(start);
+            }
             if item == JudgmentOutcome::Undetermined {
                 undetermined = true;
             } else if !gate.admits(&mut holds, item.is_holds()) {
@@ -2939,7 +2971,12 @@ impl<'a> Engine<'a> {
             // Each member counts as a visit, so a fold walked again shows in
             // `count_visits` even when its members read nothing.
             self.visits += 1;
-            match self.fold_member(where_clause, value, related_id, period) {
+            // Rules inside an aggregate describe its inputs, not the
+            // provision admitting the outer candidate.
+            let start = self.predicate_reads.len();
+            let part = self.fold_member(where_clause, value, related_id, period);
+            self.predicate_reads.truncate(start);
+            match part {
                 Ok(MemberPart::Excluded) => {}
                 Ok(MemberPart::Selected) => {
                     fold.add(related_id, None, relation, where_clause.is_some())?;
@@ -3531,6 +3568,21 @@ impl<'a> Engine<'a> {
         Ok(schema)
     }
 
+    /// Share one resolution across rules and expand it only for the
+    /// caller whose explain node is being serialized.
+    pub(crate) fn relation_members<'b>(
+        &'b self,
+        parent: &'b CacheKey,
+    ) -> impl Iterator<Item = &'b MemberAdmission> {
+        self.trace_index
+            .get(parent)
+            .into_iter()
+            .flat_map(|index| &index.relation_reads)
+            .flat_map(|(relation, anchor)| {
+                &self.admissions[&members_key(relation, anchor, &parent.period)]
+            })
+    }
+
     /// The members the derived relation `relation` adds for `entity_id` in
     /// `period`. They are resolved once; every later use reads them and
     /// replays the trace records resolving them made.
@@ -3553,6 +3605,22 @@ impl<'a> Engine<'a> {
         }
         if let Some(effect) = self.member_effect(&key) {
             self.record_effect(effect);
+        }
+        // Record the read once per caller, including cache hits. Keep these
+        // rows out of forwarding summaries for long source chains.
+        if self.tracing
+            && let Some(parent) = self.active_evaluations.last()
+            && self
+                .member_captures
+                .last()
+                .is_none_or(|(_, depth, _)| *depth != self.active_evaluations.len())
+            && self.admissions.contains_key(&key)
+        {
+            self.trace_index
+                .entry(parent.clone())
+                .or_default()
+                .relation_reads
+                .insert((relation.to_string(), entity_id.to_string()));
         }
         self.derived_members
             .get(&key)
@@ -3927,12 +3995,32 @@ impl<'a> Engine<'a> {
                 related_entity,
                 variables: None,
             };
-            match self.eval_judgment_expr_inner(
+            let start = self.predicate_reads.len();
+            let outcome = self.eval_judgment_expr_inner(
                 &derivation.predicate,
                 candidate,
                 &level.period,
                 Some(context),
-            ) {
+            );
+            if self.tracing && matches!(outcome, Ok(JudgmentOutcome::Holds)) {
+                let mut seen = HashSet::new();
+                let rules = self
+                    .predicate_reads
+                    .drain(start..)
+                    .filter(|key| seen.insert(key.clone()))
+                    .collect();
+                self.admissions
+                    .entry(level.clone())
+                    .or_default()
+                    .push(MemberAdmission {
+                        relation: level.relation.clone(),
+                        anchor_id: level.entity_id.clone(),
+                        member_id: candidate.clone(),
+                        rules,
+                    });
+            }
+            self.predicate_reads.truncate(start);
+            match outcome {
                 Ok(outcome) => {
                     if outcome.is_holds() {
                         kept.push(candidate.clone());
