@@ -24,6 +24,30 @@ artifacts for spelling alone (`0.10` for `0.1`).
 Excess digits can round even before the 28th fractional place. A Rust caller
 that deserializes a `RulesDocument` directly still gets YAML's number.
 
+## 2026-12-24 — A nested reduction is refused wherever it stands
+
+**Decision.** Dense refuses a reduction over periods whose argument reaches
+another in a condition, a `where` clause or a related value, or through a rule or
+a derived relation it reads. `NestedOverPeriods` names both, and the rule or
+relation that holds the inner one. This check also runs inside related rules
+and current-entity predicates before dense refuses a single reduction there.
+It follows the subject of a match fallback. The patterns stored on that
+fallback serve only as error labels.
+
+**Why.** The old check missed conditions and named dependencies (#71).
+A reduction evaluates its value in one observation. An inner reduction
+there has no period axis to consume. The count in a top-N reduction runs
+over the whole history and can use a reduction.
+
+**Consequences.** The entry of 2026-07-05 left a reduction behind a rule to fail
+when evaluated. Dense now refuses even a reduction on a branch no row takes.
+A program with such a rule no longer compiles as a whole. Compiling only the
+requested outputs, as `run-lifetime` does, still works for outputs that do
+not reach it. The walk shares the compiler's version
+selection. Without a calculation period, even a single end-bounded formula
+keeps its version error. `NestedOverPeriods` gains a `through` field.
+Keep the compiled-expression check until #339 is settled.
+
 ## 2026-12-24 — A member that cannot be decided is shown, not left out
 
 **Decision.** When a member output reaches an input the dataset does not give,
