@@ -74,7 +74,7 @@ kind would break callers that read one, so only the new list names it.
 **Consequences.** `QueryResult` gains a field, so a Rust struct literal must add
 it. `EvalError::MissingRelation` gains `current_slot`, so a Rust pattern without
 `..` must add that. A record that ends before it starts is not refused: every
-lookup already passes over one, so a request that has one still gets its answer.
+lookup already passes over one, so a request can have one today.
 The list gives the first fact each evaluation reached; others can be missing.
 Counting a unit at its own id still fails when a member lacks an input. It still
 reads only tuples that cover the whole period, so a person who moves in during it

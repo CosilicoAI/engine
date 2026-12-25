@@ -377,9 +377,11 @@ fn person() -> impl Strategy<Value = Person> {
 /// Every member has records of the whole period, and some have others too.
 /// Where main answers, the answers are main's, and whoever main leaves out is
 /// on the new list. Where main fails, the request still fails, unless only a
-/// tuple is missing and the list now says so.
+/// tuple is missing and the list now says so. Each request has a member output,
+/// so fast mode hands it to explain and gives the same trace.
 #[test]
 fn members_with_records_of_the_whole_period_get_mains_answers() {
+    // The last three are the household's own.
     const RULES: [&str; 12] = [
         "older",
         "income",
@@ -408,7 +410,8 @@ fn members_with_records_of_the_whole_period_get_mains_answers() {
         prop::collection::vec(person(), 1..6),
         prop::array::uniform2(prop::option::weighted(0.9, 0_i64..20)),
         prop::sample::select(PERIODS.to_vec()),
-        prop::collection::vec(prop::sample::select(RULES.to_vec()), 1..4),
+        prop::sample::select(RULES[..9].to_vec()),
+        prop::collection::vec(prop::sample::select(RULES.to_vec()), 0..3),
         any::<bool>(),
     );
     let config = Config {
@@ -420,7 +423,8 @@ fn members_with_records_of_the_whole_period_get_mains_answers() {
     let (same, values, listed) = (Cell::new(0), Cell::new(0), Cell::new(0));
     let checked = TestRunner::new_with_rng(config, rng).run(
         &cases,
-        |(people, rents, (kind, start, end), rules, backwards)| {
+        |(people, rents, (kind, start, end), rule, others, backwards)| {
+            let rules = [vec![rule], others].concat();
             let date = |text: &str| text.parse::<NaiveDate>().unwrap();
             let (first, last) = (date(start), date(end));
             let mut inputs = Vec::new();
