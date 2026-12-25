@@ -26,9 +26,7 @@ use crate::engine::EvalError;
 use crate::formula::dtype_named;
 use crate::model::{DType, ScalarValue};
 use crate::number::{Number, read_decimal};
-use crate::rulespec::{
-    FIRST_FORMULA_DATE, LAST_FORMULA_DATE, RuleDefinition, RuleVersion, written_number,
-};
+use crate::rulespec::{FIRST_FORMULA_DATE, LAST_FORMULA_DATE, RuleDefinition, RuleVersion};
 use crate::spec::{DTypeSpec, ProgramSpec, ScalarValueSpec, SpecError, bounded_for_error};
 
 // ---------------------------------------------------------------------------
@@ -1962,10 +1960,7 @@ fn read_row(
             Value::Null => Ok(None),
             Value::Number(number) => Ok(Some(number.to_string())),
             Value::String(text) => Ok(Some(text.clone())),
-            _ => match written_number(value) {
-                Some(number) => Ok(Some(number.to_string())),
-                None => Err(at.refuse(Code::BoundType, format!("`{side}` is not a number"))),
-            },
+            _ => Err(at.refuse(Code::BoundType, format!("`{side}` is not a number"))),
         }
     };
     let inclusive = |key: &str| {
@@ -2077,21 +2072,12 @@ impl At<'_> {
         dtype: Option<&DTypeSpec>,
         value: &Value,
     ) -> Result<ScalarValueSpec, IntervalTableError> {
-        let number = |text: String| match text.parse::<i64>() {
-            Ok(value) if !matches!(dtype, Some(DTypeSpec::Decimal)) => {
-                ScalarValueSpec::Integer { value }
-            }
-            _ => ScalarValueSpec::Decimal { value: text },
-        };
-        if let Some(written) = written_number(value) {
-            return Ok(number(written.to_string()));
-        }
         Ok(match value {
             Value::Bool(value) => ScalarValueSpec::Bool { value: *value },
-            Value::Number(value) => number(value.to_string()),
+            Value::Number(value) => number_cell(dtype, value.to_string()),
             Value::String(text) => match dtype {
                 Some(DTypeSpec::Integer | DTypeSpec::Decimal) if read_decimal(text).is_some() => {
-                    number(text.clone())
+                    number_cell(dtype, text.clone())
                 }
                 Some(DTypeSpec::Date) => match NaiveDate::parse_from_str(text, "%Y-%m-%d") {
                     Ok(value) => ScalarValueSpec::Date { value },
@@ -2110,5 +2096,14 @@ impl At<'_> {
                 ));
             }
         })
+    }
+}
+
+pub(crate) fn number_cell(dtype: Option<&DTypeSpec>, text: String) -> ScalarValueSpec {
+    match text.parse::<i64>() {
+        Ok(value) if !matches!(dtype, Some(DTypeSpec::Decimal)) => {
+            ScalarValueSpec::Integer { value }
+        }
+        _ => ScalarValueSpec::Decimal { value: text },
     }
 }

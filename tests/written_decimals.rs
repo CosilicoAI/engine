@@ -259,3 +259,77 @@ fn malformed_yaml_reports_the_readers_error() {
         );
     }
 }
+
+#[test]
+fn tagged_containers_keep_digits_through_execution() {
+    let number = LOST[0].0;
+    for (before, after) in [
+        ("format:", "!custom\nformat:"),
+        ("rules:", "rules: !custom"),
+        ("values: {1:", "values: !!map {1:"),
+        ("values:\n", "values: !!seq\n"),
+        ("- {name:", "- !custom {name:"),
+        ("versions:", "versions: !custom"),
+        ("{effective_from:", "!custom {effective_from:"),
+        ("- {key:", "- !custom {key:"),
+        ("values: {rate:", "values: !custom {rate:"),
+    ] {
+        let text = module(number).replace(before, after);
+        let artifact = Artifact::from_rulespec_str(&text).unwrap();
+        assert_eq!(held(&artifact), vec![json!(number); 6], "{after}");
+        assert_eq!(answers(artifact), [number.parse::<Decimal>().unwrap(); 6]);
+    }
+}
+
+#[test]
+fn repairs_preserve_string_names() {
+    for name in ["NULL", "TRUE"] {
+        let text = module(LOST[0].0).replace("name: whole", &format!("name: {name}"));
+        let artifact = Artifact::from_rulespec_str(&text).unwrap();
+        assert_eq!(held(&artifact), vec![json!(LOST[0].0); 6]);
+        let sibling = text.replace("formula: 1234567890123456.75", "formula: 7.5");
+        assert_eq!(
+            held(&Artifact::from_rulespec_str(&sibling).unwrap())[2],
+            json!("7.5")
+        );
+    }
+}
+
+#[test]
+fn unchanged_numbers_and_unrelated_fields_preserve_names() {
+    for label in ["7.5", LOST[0].0] {
+        let text = module("7.5").replace("name: whole", &format!("name: NULL\n    label: {label}"));
+        let artifact = Artifact::from_rulespec_str(&text).unwrap();
+        assert_eq!(held(&artifact), vec![json!("7.5"); 6]);
+    }
+}
+
+#[test]
+fn tags_cannot_supply_digits() {
+    for tag in ["!written%20number", "!custom"] {
+        for (before, after) in [
+            ("&cell 7.5", format!("&cell {tag} '42'")),
+            ("formula: 7.5", format!("formula: {tag} '2 + 3'")),
+            ("upper: 7.5", format!("upper: {tag} '7.5'")),
+            ("rate: 7.5", format!("rate: {tag} '7.5'")),
+        ] {
+            let text = module("7.5").replace(before, &after);
+            assert!(Artifact::from_rulespec_str(&text).is_err(), "{after}");
+        }
+    }
+}
+
+#[test]
+fn integer_cells_stay_integers_and_overflow_is_an_error() {
+    let artifact = Artifact::from_rulespec_str(&module("9007199254740993")).unwrap();
+    assert_eq!(held(&artifact)[0], json!(9007199254740993_i64));
+    assert!(Artifact::from_rulespec_str(&module("1e100")).is_err());
+}
+
+#[test]
+fn an_integer_column_still_reads_a_whole_exponent_as_an_integer() {
+    let text =
+        module("9.007199254740993e15").replace("rate: {dtype: Decimal}", "rate: {dtype: Integer}");
+    let artifact = Artifact::from_rulespec_str(&text).unwrap();
+    assert_eq!(held(&artifact)[4], json!(9007199254740993_i64));
+}
