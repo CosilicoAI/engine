@@ -356,3 +356,29 @@ fn nested_inside_a_current_entity_predicate() {
         DenseCompileError::Unsupported(_)
     ));
 }
+
+#[test]
+fn names_the_relation_holding_the_reduction() {
+    assert_nested(
+        relation_error(
+            "wage",
+            "pay > 0",
+            "max_over_periods(wage) > 0",
+            "sum_over_periods(len(earners))",
+        ),
+        Some("earners"),
+    );
+}
+
+#[test]
+fn names_the_source_relation_holding_the_reduction() {
+    assert_nested(
+        relation_error(
+            "wage",
+            "pay > 0",
+            "max_over_periods(wage) > 0",
+            "sum_over_periods(len(adults))",
+        ),
+        Some("earners"),
+    );
+}
