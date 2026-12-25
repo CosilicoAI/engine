@@ -1718,3 +1718,21 @@ formula reachability only, since records can still identify member instances.
 Lenient binding skips the name check and can run in fast mode. Atoms, `exists`
 and path sources require strict binding. Dense still refuses a batch missing a
 relation its plan reads.
+
+## Reject derived relation cycles through `only_related` (#340)
+
+**Decision.** Check predicate reads through `only_related` for cycles at
+compile time, separately from rule ordering. Keep the existing rule order.
+
+**Why.** The compiler already refuses a derived relation that reads its own
+members through a count, a sum or a membership test. `only_related` was the
+exception. Such a read fails at run time when it returns to the same entity
+and period. Over records that form no loop it could give an answer. The
+check is structural, so it refuses those programs too, as well as cycles in
+unused relations or in branches that a query would skip.
+
+**Consequences.** An artifact compiled earlier that holds such a cycle loaded
+before and is now refused on load. A cycle that links an `only_related` read
+with a rule isn't covered. For example, `selected` reads the rule `z`, `z`
+counts `inner`, and `inner` reads `selected` through `only_related`. It still
+compiles in a program with no relation atom, `exists` or path step.
