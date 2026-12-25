@@ -347,3 +347,39 @@ fn an_integer_column_still_reads_a_whole_exponent_as_an_integer() {
     let artifact = Artifact::from_rulespec_str(&text).unwrap();
     assert_eq!(held(&artifact)[4], json!(9007199254740993_i64));
 }
+
+#[test]
+fn later_parameter_key_wins_over_a_tagged_key() {
+    let text = module("7.5")
+        .replace(
+            "1: &cell 7.5, 2: *cell",
+            "!k 1: 1234567890123456.75, 1: 7.5",
+        )
+        .replace("cells[2]", "cells[1]");
+    let artifact = Artifact::from_rulespec_str(&text).unwrap();
+    assert_eq!(answers(artifact), [Decimal::new(75, 1); 6]);
+}
+
+fn check_later_row_key(before: &str, after: &str) {
+    let text = module("7.5").replace(before, after);
+    let artifact = Artifact::from_rulespec_str(&text).unwrap();
+    assert_eq!(held(&artifact), vec![json!("7.5"); 6]);
+}
+
+#[test]
+fn later_column_wins_over_a_tagged_key() {
+    check_later_row_key("rate: 7.5", "!t rate: 1234567890123456.75, rate: 7.5");
+}
+
+#[test]
+fn later_row_values_win_over_a_tagged_key() {
+    check_later_row_key(
+        "values: {rate: 7.5}",
+        "!t values: {rate: 1234567890123456.75}, values: {rate: 7.5}",
+    );
+}
+
+#[test]
+fn later_lower_bound_wins_over_a_tagged_key() {
+    check_later_row_key("lower: 7.5", "!t lower: 1234567890123456.75, lower: 7.5");
+}

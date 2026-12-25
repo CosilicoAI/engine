@@ -2361,7 +2361,7 @@ struct WrittenNumbers<'a, 't> {
     changes: &'a mut Vec<(WrittenPlace<'t>, String)>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum WrittenPlace<'t> {
     Module,
     Rules,
@@ -2376,7 +2376,7 @@ enum WrittenPlace<'t> {
     RowValue(usize, usize, usize, RowField<'t>),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum RowField<'t> {
     Lower,
     Upper,
@@ -2474,6 +2474,9 @@ impl<'de> serde::de::Visitor<'de> for WrittenNumbers<'_, '_> {
         for (key, node) in self.node.as_mapping().into_iter().flatten() {
             text.next_key::<serde::de::IgnoredAny>()?;
             if let Some(place) = self.place.under(key) {
+                // `rate` and `!tag rate` are one key to the typed reader, which
+                // keeps the later value.
+                self.changes.retain(|(earlier, _)| *earlier != place);
                 text.next_value_seed(WrittenNumbers {
                     node,
                     place,
