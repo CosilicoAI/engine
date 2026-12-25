@@ -2602,6 +2602,8 @@ struct DenseCompiler<'a> {
     pending_fallback_reads: Vec<usize>,
     #[cfg(test)]
     fallback_scans: usize,
+    #[cfg(test)]
+    reduction_visits: (usize, usize),
     /// Expression levels evaluated since compiling last reported them (see
     /// [`crate::depth::count_visits`]).
     visits: usize,
@@ -2675,6 +2677,8 @@ impl<'a> DenseCompiler<'a> {
             pending_fallback_reads: Vec::new(),
             #[cfg(test)]
             fallback_scans: 0,
+            #[cfg(test)]
+            reduction_visits: (0, 0),
             visits: 0,
             without_reduction: Default::default(),
         })
@@ -2702,6 +2706,10 @@ impl<'a> DenseCompiler<'a> {
                 if !self.without_reduction.0.insert(name) {
                     continue;
                 }
+                #[cfg(test)]
+                {
+                    self.reduction_visits.0 += 1;
+                }
                 // The formula dense compiles. It refuses a rule with several
                 // versions, unless a calculation period picks one.
                 let formula = match (&self.calculation_period, rule.versions.as_slice()) {
@@ -2722,6 +2730,10 @@ impl<'a> DenseCompiler<'a> {
                 if let Some(derivation) = &relation.derivation
                     && self.without_reduction.1.insert(name)
                 {
+                    #[cfg(test)]
+                    {
+                        self.reduction_visits.1 += 1;
+                    }
                     reads.relations.extend(derivation.source_relations());
                     through = Some(name);
                     found = judgment_reduction(&derivation.predicate, &mut reads);
@@ -8579,6 +8591,53 @@ fn compare_dense<N: DenseNum>(
         }
     }
     Ok(outcomes)
+}
+
+#[cfg(test)]
+#[test]
+fn shared_reduction_arguments_visit_each_rule_and_relation_once() {
+    for length in [16, 64, 256] {
+        let mut text = String::from(
+            "format: rulespec/v1
+rules:
+  - {name: members, kind: data_relation, data_relation: {arity: 2, arguments: [Person, Household]}}
+",
+        );
+        let mut source = String::from("members");
+        let mut value = String::from("pay");
+        for i in 1..=length {
+            text += &format!(
+                "  - {{name: group{i}, kind: derived_relation, derived_relation: {{arity: 2,
+     source_relation: {source}, entity: Group{i}, member_relation: member{i},
+     slot_entities: [Person, Household]}},
+     versions: [{{effective_from: 1960-01-01, formula: age >= 18}}]}}
+  - {{name: r{i}, kind: derived, entity: Household, dtype: Money, period: Year,
+     effective_from: 1960-01-01, formula: {value}}}
+"
+            );
+            source = format!("group{i}");
+            value = format!("r{i}");
+        }
+        let artifact = CompiledProgramArtifact::from_rulespec_str(&text).unwrap();
+        let program = artifact.program.to_program().unwrap();
+        let mut compiler = DenseCompiler::new(&program, "Household".into()).unwrap();
+        let argument = ScalarExpr::Derived(value);
+        let count = ScalarExpr::CountRelated {
+            relation: source,
+            current_slot: 1,
+            related_slot: 0,
+            where_clause: None,
+        };
+        for _ in 0..length {
+            compiler
+                .refuse_nested_reduction(OverPeriodsKind::Sum, &count)
+                .unwrap();
+            compiler
+                .refuse_nested_reduction(OverPeriodsKind::Sum, &argument)
+                .unwrap();
+        }
+        assert_eq!(compiler.reduction_visits, (length, length));
+    }
 }
 
 #[cfg(test)]

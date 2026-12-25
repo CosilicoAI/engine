@@ -187,10 +187,10 @@ fn a_version_that_is_not_in_force_refuses_nothing() {
     ));
 }
 
-/// Each rule is walked once, however many reductions reach the same chain, and
-/// a long chain does not nest calls.
+/// Exercise the full compiler on a chain much deeper than the call stack.
+/// The dense unit test counts visits to shared rules and relations.
 #[test]
-fn many_reductions_over_one_long_chain_are_checked_in_one_walk() {
+fn many_reductions_over_one_long_chain_compile() {
     let mut rules = vec![("r0".to_string(), "pay".to_string())];
     rules.extend((1..3000).map(|i| (format!("r{i}"), format!("r{} + 1", i - 1))));
     rules.extend((0..3000).map(|i| (format!("s{i}"), "sum_over_periods(r2999)".to_string())));
