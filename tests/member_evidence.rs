@@ -182,9 +182,10 @@ fn a_record_that_ends_before_it_starts_makes_nobody_a_member() {
         assert_eq!(ids(&result["instance_trace"]["homes"]), ["p"], "{result}");
         assert_eq!(ids(&result["instance_trace"]["earns"]), ["p"], "{result}");
         assert!(result.get("undetermined_instances").is_none(), "{result}");
-        // One that holds a day still counts beside it.
+        // One that holds a day still counts beside it. Nobody could answer
+        // `earns` here, so that would fail the request.
         let day = ("2026-01-15", "2026-01-15");
-        let result = ask(&[pay("q", day, 5), q.clone()], &[]);
+        let result = january(&[pay("q", day, 5), q.clone()], &[], end, &["homes"]).unwrap();
         assert_eq!(ids(&result["instance_trace"]["homes"]), ["q"], "{result}");
     }
 }
@@ -460,8 +461,11 @@ fn members_with_records_of_the_whole_period_get_mains_answers() {
                 if let Some((from, length)) = person.stray {
                     let from = first + Duration::days(from);
                     let to = from + Duration::days(length);
-                    // Main reads a record of the whole period.
-                    if from > first || to < last {
+                    // Main reads a record of the whole period, and refuses two
+                    // amounts that start on one day.
+                    let clashes =
+                        person.pay.is_some() && from == first - Duration::days(person.beyond.0);
+                    if (from > first || to < last) && !clashes {
                         let days = [from, to].map(|day| day.to_string());
                         let days = (days[0].as_str(), days[1].as_str());
                         inputs.push(pay(&id, days, 1000));
