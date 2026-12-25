@@ -3969,10 +3969,13 @@ impl<'a> DenseCompiler<'a> {
             ScalarExpr::SingleRelated { relation, .. } => Err(DenseCompileError::Unsupported(
                 format!("only over relation `{relation}` nested inside a related expression"),
             )),
-            ScalarExpr::OverPeriods { kind, .. } => Err(DenseCompileError::Unsupported(format!(
-                "over-periods reduction `{}` nested inside a related expression",
-                kind.as_call_name()
-            ))),
+            ScalarExpr::OverPeriods { kind, value, .. } => {
+                self.refuse_nested_reduction(*kind, value)?;
+                Err(DenseCompileError::Unsupported(format!(
+                    "over-periods reduction `{}` nested inside a related expression",
+                    kind.as_call_name()
+                )))
+            }
         }
     }
 
@@ -4188,10 +4191,13 @@ impl<'a> DenseCompiler<'a> {
                     "current-entity derived relation predicates cannot use only over relation `{relation}`"
                 )))
             }
-            ScalarExpr::OverPeriods { kind, .. } => Err(DenseCompileError::Unsupported(format!(
-                "over-periods reduction `{}` nested inside a current-entity related expression",
-                kind.as_call_name()
-            ))),
+            ScalarExpr::OverPeriods { kind, value, .. } => {
+                self.refuse_nested_reduction(*kind, value)?;
+                Err(DenseCompileError::Unsupported(format!(
+                    "over-periods reduction `{}` nested inside a current-entity related expression",
+                    kind.as_call_name()
+                )))
+            }
         }
     }
 

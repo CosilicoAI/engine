@@ -268,3 +268,66 @@ fn fallback_labels_are_inert_but_subjects_and_comparisons_are_reads() {
         }
     }
 }
+
+fn relation_error(
+    person: &str,
+    household: &str,
+    predicate: &str,
+    output: &str,
+) -> DenseCompileError {
+    let source = CompiledProgramArtifact::from_rulespec_str(&format!(
+        "format: rulespec/v1
+rules:
+  - {{name: members, kind: data_relation, data_relation: {{arity: 2, arguments: [Person, Household]}}}}
+  - {{name: best, kind: derived, entity: Person, dtype: Money, period: Year,
+     effective_from: 1960-01-01, formula: '{person}'}}
+  - {{name: eligible, kind: derived, entity: Household, dtype: Judgment, period: Year,
+     effective_from: 1960-01-01, formula: '{household}'}}
+  - {{name: earners, kind: derived_relation, derived_relation: {{arity: 2,
+     source_relation: members, entity: EarnerHousehold, member_relation: earning,
+     slot_entities: [Person, Household]}},
+     versions: [{{effective_from: 1960-01-01, formula: '{predicate}'}}]}}
+  - {{name: adults, kind: derived_relation, derived_relation: {{arity: 2,
+     source_relation: earners, entity: AdultHousehold, member_relation: adult,
+     slot_entities: [Person, Household]}},
+     versions: [{{effective_from: 1960-01-01, formula: age >= 18}}]}}
+  - {{name: total, kind: derived, entity: Household, dtype: Money, period: Year,
+     effective_from: 1960-01-01, formula: '{output}'}}
+"
+    )).unwrap();
+    DenseCompiledProgram::from_artifact_for_outputs(&source, Some("Household"), &["total".into()])
+        .err()
+        .unwrap()
+}
+
+fn assert_nested(error: DenseCompileError, expected: Option<&str>) {
+    assert!(
+        matches!(&error, DenseCompileError::NestedOverPeriods {
+        outer: "sum_over_periods", inner: "max_over_periods", through,
+    } if through.as_deref() == expected),
+        "{error}"
+    );
+    if let Some(name) = expected {
+        assert!(error.to_string().contains(&format!("through `{name}`")));
+    }
+}
+
+#[test]
+fn nested_inside_a_related_rule() {
+    let check = |person| relation_error(person, "pay > 0", "eligible", "sum(members.best)");
+    assert_nested(check("sum_over_periods(max_over_periods(wage))"), None);
+    assert!(matches!(
+        check("sum_over_periods(wage)"),
+        DenseCompileError::Unsupported(_)
+    ));
+}
+
+#[test]
+fn nested_inside_a_current_entity_predicate() {
+    let check = |household| relation_error("wage", household, "eligible", "len(earners)");
+    assert_nested(check("sum_over_periods(max_over_periods(pay)) > 0"), None);
+    assert!(matches!(
+        check("sum_over_periods(pay) > 0"),
+        DenseCompileError::Unsupported(_)
+    ));
+}
