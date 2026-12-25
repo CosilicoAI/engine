@@ -338,6 +338,11 @@ class CompiledDenseProgram:
         ``pins={"us:policies/example#rate": Decimal("0.2")}``. Each pin
         applies only to this call and preserves the parameter's effective
         dates. Use the name for a parameter without an ID.
+        An ID that no rule of this compiled program reads raises
+        ``ValueError``, even if the module declares it. Only a parameter
+        written as literals or as a table can be pinned, not one with a
+        computed formula. Pin values are numbers, so a text, date or
+        true/false parameter can't be pinned to a value of its own kind.
 
         ``row_count`` states how many root rows the batch has. It must agree
         with every supplied root column and with each relation's offsets, and
