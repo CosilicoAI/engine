@@ -629,7 +629,8 @@ def _input_concepts(base_id: str, modules: dict[str, _Module]) -> list[ConceptRe
     module = modules[base_id]
     module_concept = module.concepts[0]
     inputs = _formula_input_names(module.formulas, _names_in_scope(base_id, modules))
-    # A table's `indexed_by` label stays a request name of its own module even
+    # The `indexed_by` label of a parameter, with or without table values, stays
+    # a request name of its own module even
     # when an import declares the name (`input_catalog` in src/model.rs), so a
     # read of it counts as it would without the import.
     labels = {
