@@ -100,12 +100,14 @@ pub struct ExecutionQuery {
     /// Rules and parameters to answer at `entity_id`. A member output is a
     /// rule whose entity differs from the one kind the input records give
     /// `entity_id` (a `Person` rule asked at a `Household` id with household
-    /// records). It is evaluated at every other id the dataset gives the
-    /// rule's kind, in explain mode, and its values are in `instance_trace`,
+    /// records). Explain evaluates it at every other id of the rule's kind
+    /// identified by inputs or relations covering the query period. Member
+    /// values are in `instance_trace`,
     /// not in `outputs`. A member missing an input is in
     /// `undetermined_instances`, and any other error fails the request. When
     /// no member answers, the output keeps its ordinary meaning and is
-    /// evaluated at `entity_id`.
+    /// evaluated at `entity_id`. A successful ordinary answer retains the
+    /// missing facts for those members.
     pub outputs: Vec<String>,
     /// Decision/assessment time: the date the determination is made, as
     /// opposed to `period`, which is valid time — the benefit period the law
@@ -161,8 +163,9 @@ pub struct QueryResult {
     /// The members a member output cannot be decided for, because its
     /// evaluation there reached an input the dataset does not give: public rule
     /// key -> entity id -> that input. Such a member is neither in nor out. A
-    /// judgment lists it in `instance_trace` too, as `undetermined`. Omitted
-    /// when empty.
+    /// judgment lists it in `instance_trace` too, as `undetermined`. These facts
+    /// remain when no member answers and the ordinary output succeeds.
+    /// Omitted when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub undetermined_instances: BTreeMap<String, BTreeMap<String, MissingFact>>,
 }
@@ -1008,10 +1011,10 @@ fn execute_explain(
                         Err(error) => return Err(error.into()),
                     }
                 }
+                if !missing.is_empty() {
+                    undetermined.insert(output_key.clone(), (derived, semantics, missing));
+                }
                 if answered {
-                    if !missing.is_empty() {
-                        undetermined.insert(output_key, (derived, semantics, missing));
-                    }
                     continue;
                 }
                 // No member answered, so the output keeps its ordinary

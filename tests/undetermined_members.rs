@@ -13,6 +13,8 @@ format: rulespec/v1
 inputs:
   - {name: refused, entity: Household, dtype: Boolean}
 rules:
+  - {name: total, kind: derived, entity: Person, dtype: Integer, period: Month,
+     effective_from: 2026-01-01, formula: sum(decision.base)}
   - {name: decision, kind: data_relation,
      data_relation: {arity: 2, arguments: [Person, Household]}}
   - {name: projected, kind: derived, entity: Person, dtype: Boolean, period: Month,
@@ -209,4 +211,36 @@ fn historical_records_and_relations_do_not_add_members() {
         projected["instance_trace"][format!("{MODULE}#projected")]["p"]["value"]["value"],
         true
     );
+}
+
+#[test]
+fn ordinary_amount_keeps_the_missing_household_fact() {
+    let result = run(&[], &[decision("p2", "k")], &["total"]).unwrap();
+    let id = format!("{MODULE}#total");
+    assert_eq!(result["outputs"][&id]["value"]["value"], "0");
+    assert_eq!(
+        result["undetermined_instances"][&id]["p2"],
+        json!({
+        "input":format!("{MODULE}#input.base"),"entity_id":"k",
+        "start":"2026-01-01","end":"2026-02-01"})
+    );
+}
+
+#[test]
+fn ordinary_judgment_keeps_all_unanswered_members() {
+    let mut household = answer("h1", true);
+    household["entity"] = json!("Household");
+    let result = ask(&[household], &["in_unit"]).unwrap();
+    let id = format!("{MODULE}#in_unit");
+    assert_eq!(result["outputs"][&id]["outcome"], "holds");
+    for person in ["p1", "p2", "p3"] {
+        assert_eq!(
+            result["undetermined_instances"][&id][person]["entity_id"],
+            person
+        );
+        assert_eq!(
+            result["instance_trace"][&id][person]["outcome"],
+            "undetermined"
+        );
+    }
 }

@@ -9,7 +9,10 @@ entry per decision, most recent first.
 **Decision.** When a member output reaches an input the dataset does not give,
 `undetermined_instances` names the member and the input. A judgment also lists
 the member in `instance_trace` with the outcome `undetermined`. An id that the
-dataset uses for two kinds is a member of each.
+dataset uses for two kinds is a member of each for which an input record or
+relation covers the query period. If no member answers, the rule runs at the
+query id. A successful ordinary answer keeps the members' missing facts and
+any undetermined judgment nodes.
 
 **Why.** Both members were left out, so a household with an unanswered
 purchase-and-prepare question read as a smaller household (#220). The wire format
@@ -19,7 +22,7 @@ kind would break callers that read one, so only the new list names it.
 
 **Consequences.** `QueryResult` gains a field, so a Rust struct literal must add
 it. The list gives the first input each evaluation reached; others can be missing.
-Counting a unit with such a member still fails, as every missing input does. A
+Counting a unit that needs a missing fact still fails. A
 count with bounds, and a unit's members as an output of their own, wait for #215.
 
 ## 2026-12-24 — A compile lists the inputs nothing declares

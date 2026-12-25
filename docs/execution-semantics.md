@@ -61,7 +61,9 @@ processes queries and their outputs in request order.
   node says `undetermined`: the member is neither in nor out. Other errors fail
   the request.
   If no member answers, Explain evaluates the rule at the query id as an
-  ordinary output.
+  ordinary output. If that succeeds, the answer in `outputs` accompanies the
+  missing facts and any undetermined judgment nodes. If it fails, the request
+  still fails.
 - **Each Explain result matches the query run alone.** Queries share a cache.
   The roots of `trace` are the completed rules at the query id reached by
   this query's evaluations. This includes a household rule a member reads,

@@ -666,7 +666,7 @@
             },
             "type": "object"
           },
-          "description": "The members a member output cannot be decided for, because its\nevaluation there reached an input the dataset does not give: public rule\nkey -> entity id -> that input. Such a member is neither in nor out. A\njudgment lists it in `instance_trace` too, as `undetermined`. Omitted\nwhen empty.",
+          "description": "The members a member output cannot be decided for, because its\nevaluation there reached an input the dataset does not give: public rule\nkey -> entity id -> that input. Such a member is neither in nor out. A\njudgment lists it in `instance_trace` too, as `undetermined`. These facts\nremain when no member answers and the ordinary output succeeds.\nOmitted when empty.",
           "type": "object"
         }
       },
