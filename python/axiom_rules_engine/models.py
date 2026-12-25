@@ -611,13 +611,31 @@ class TraceIntervalTableRead(BaseModel):
     source_url: str | None = None
 
 
+class TraceAdmissionRule(BaseModel):
+    rule: str
+    entity_id: str
+    source: str | None = None
+    source_url: str | None = None
+    corpus_citation_path: str | None = None
+
+
+class TraceRelationMember(BaseModel):
+    relation: str
+    anchor_id: str
+    member_id: str
+    rules: list[TraceAdmissionRule]
+
+
 class _TraceNode(BaseModel):
     """What the two kinds of trace node share."""
 
+    relation_members: list[TraceRelationMember] = Field(default_factory=list)
+
     @model_serializer(mode="wrap")
-    def _omit_empty_table_reads(self, handler: SerializerFunctionWrapHandler):
-        # The engine writes the key only for a node that read a table.
+    def _omit_empty_reads(self, handler: SerializerFunctionWrapHandler):
         data = handler(self)
+        if not data.get("relation_members"):
+            data.pop("relation_members", None)
         if not data.get("interval_table_reads"):
             data.pop("interval_table_reads", None)
         return data

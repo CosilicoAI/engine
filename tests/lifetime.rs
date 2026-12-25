@@ -193,6 +193,50 @@ fn aime_40_year_worker_f64_matches_decimal() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn lifetime_judgment_outputs() {
+    use axiom_rules_engine::model::JudgmentOutcome::{Holds, NotHolds};
+
+    let mut module = single_rule_module("qualifies", "Judgment", "sum_over_periods(earnings) > 10");
+    module.push_str(
+        r#"
+  - name: excluded
+    kind: derived
+    entity: Worker
+    dtype: Judgment
+    period: Year
+    versions:
+      - effective_from: '1960-01-01'
+        formula: not qualifies
+"#,
+    );
+    let program = compile(&module, "Worker");
+    let periods = [year(2001), year(2002), year(2003)];
+    // Totals above, exactly at, and below the threshold. No single year qualifies.
+    let batches = vec![
+        batch("earnings", vec![3.0, 5.0, 1.0]),
+        batch("earnings", vec![4.0, 3.0, 2.0]),
+        batch("earnings", vec![5.0, 2.0, 3.0]),
+    ];
+    // The indirect output computes qualifies first, then the direct read reuses it.
+    let outputs = ["excluded".to_string(), "qualifies".to_string()];
+    for result in [
+        program.execute_lifetime(&periods, batches.clone(), &outputs),
+        program.execute_lifetime_f64(&periods, batches, &outputs),
+    ] {
+        let result = result.unwrap();
+        for (name, expected) in [
+            ("qualifies", [Holds, NotHolds, NotHolds]),
+            ("excluded", [NotHolds, Holds, Holds]),
+        ] {
+            let DenseOutputValue::Judgment(values) = &result.outputs[name] else {
+                panic!("expected judgment output for {name}");
+            };
+            assert_eq!(values, &expected, "{name}");
+        }
+    }
+}
+
+#[test]
 fn sum_over_periods_totals_the_period_axis() {
     let module = single_rule_module("total", "Money", "sum_over_periods(earnings)");
     let program = compile(&module, "Worker");

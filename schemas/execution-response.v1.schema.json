@@ -91,6 +91,12 @@
               ],
               "description": "The value before rounding, present only when rounding actually\nchanged it. Together with `value` and `rounding` this shows the\nrounding step (pre-value → mode → rounded value) for auditable law."
             },
+            "relation_members": {
+              "items": {
+                "$ref": "#/$defs/TraceRelationMember"
+              },
+              "type": "array"
+            },
             "rounding": {
               "anyOf": [
                 {
@@ -186,6 +192,12 @@
             "parameter_reads": {
               "items": {
                 "$ref": "#/$defs/TraceParameterRead"
+              },
+              "type": "array"
+            },
+            "relation_members": {
+              "items": {
+                "$ref": "#/$defs/TraceRelationMember"
               },
               "type": "array"
             },
@@ -820,6 +832,39 @@
         }
       ]
     },
+    "TraceAdmissionRule": {
+      "properties": {
+        "corpus_citation_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "entity_id": {
+          "type": "string"
+        },
+        "rule": {
+          "type": "string"
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "rule",
+        "entity_id"
+      ],
+      "type": "object"
+    },
     "TraceIntervalTableRead": {
       "description": "One interval table operation and the rows it used.",
       "properties": {
@@ -954,6 +999,33 @@
         "index",
         "value",
         "effective_from"
+      ],
+      "type": "object"
+    },
+    "TraceRelationMember": {
+      "properties": {
+        "anchor_id": {
+          "type": "string"
+        },
+        "member_id": {
+          "type": "string"
+        },
+        "relation": {
+          "type": "string"
+        },
+        "rules": {
+          "description": "Named rules that admitted the member, by holding or by being read for a\nvalue. Empty when no named rule did. Rules read under `not` or inside an\naggregate are only in the ordinary dependencies.",
+          "items": {
+            "$ref": "#/$defs/TraceAdmissionRule"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "relation",
+        "anchor_id",
+        "member_id",
+        "rules"
       ],
       "type": "object"
     },

@@ -96,6 +96,38 @@ fn atom_order_follows_target_source_and_nested_atom_predicate_rules() {
     }
 }
 
+fn only_related_test(relation: &str) -> Value {
+    json!({
+        "kind": "comparison", "op": "eq",
+        "left": {"kind": "only_related", "relation": relation, "current_slot": 0, "related_slot": 1,
+            "value": {"kind": "input", "name": "flag"}},
+        "right": {"kind": "literal", "value": {"kind": "bool", "value": true}}
+    })
+}
+
+#[test]
+fn only_related_self_read_without_atoms_is_refused() {
+    let mut value = program("target");
+    value["relations"][1]["derivation"]["predicate"] = only_related_test("selected");
+    let error = compile(value).unwrap_err().to_string();
+    assert!(
+        error.contains("selected") && error.contains("only_related"),
+        "{error}"
+    );
+}
+
+#[test]
+fn mutual_only_related_reads_without_atoms_are_refused_even_when_unused() {
+    let mut value = program("target");
+    value["relations"][1]["derivation"]["predicate"] = only_related_test("inner");
+    value["relations"][2]["derivation"]["predicate"] = only_related_test("selected");
+    value["derived"].as_array_mut().unwrap().remove(0);
+    let error = compile(value).unwrap_err().to_string();
+    for name in ["selected", "inner", "only_related"] {
+        assert!(error.contains(name), "{error}");
+    }
+}
+
 #[test]
 fn programs_without_atoms_keep_their_frozen_order() {
     let membership = json!({"kind": "relation_member", "relation": "inner", "current_slot": 0, "related_slot": 1});
@@ -105,6 +137,7 @@ fn programs_without_atoms_keep_their_frozen_order() {
         json!({"kind": "same_entity", "left": "candidate", "right": "anchor", "negated": true});
     for predicate in [
         membership.clone(),
+        only_related_test("inner"),
         json!({"kind": "and", "items": [membership.clone(), qualified]}),
         json!({"kind": "and", "items": [membership, comparison]}),
     ] {
