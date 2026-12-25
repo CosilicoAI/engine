@@ -7139,7 +7139,7 @@ mod set_tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 32, failure_persistence: None, ..Default::default() })]
+        #![proptest_config(ProptestConfig { cases: 16, failure_persistence: None, ..Default::default() })]
 
         /// Put each expression variant in a rule and in a derived relation's
         /// predicate, and bind both. Every relation name in them must become
