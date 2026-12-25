@@ -1787,6 +1787,52 @@ rules:
 
 
 @needs_binary
+@pytest.mark.parametrize("function", ["sum", "only"])
+@pytest.mark.parametrize("pairs", [1, 115, 125])
+def test_related_argument_matches_compiled_inputs(
+    tmp_path: Path, function: str, pairs: int
+) -> None:
+    root = canonical_root(tmp_path)
+    members, rate = IMPORTED_RULES[:2]
+    write_module(root, "leaf", {}, rules=[rate])
+    argument = "(" * pairs + "members.rate" + ")" * pairs
+    path = write_module(
+        root,
+        "top",
+        {"total": f"{function}({argument})"},
+        imports=["us:policies/leaf"],
+        rules=[members],
+    )
+
+    requested = requested_inputs(root, path, "top", tmp_path / "artifact.json")
+    assert requested == {"rate"}
+    assert module_inputs(root, "top") == requested
+
+
+def test_argument_grouping_preserves_calls_precedence_and_commas() -> None:
+    grouped = _parse_formula("max(((a + b)) * c, ((sum((members.rate)))))")
+    expected = _parse_formula("max((a + b) * c, sum(members.rate))")
+    assert grouped.expr is not None
+    assert grouped.expr == expected.expr
+    assert _parse_formula("max((a, b))").expr is None
+
+
+@pytest.mark.parametrize(
+    "formula",
+    [
+        "sum(" * 150 + "members.rate" + ")" * 150,
+        "sum(members.rate" + ".field" * 4_000 + ")",
+        "table.get(members.rate" + ".field" * 4_000 + ")",
+    ],
+    ids=["nested calls", "field chain", "method argument"],
+)
+def test_exhausted_argument_depth_is_reported(formula: str) -> None:
+    rules = [{"name": "r", "kind": "derived", "versions": [{"formula": formula}]}]
+    with pytest.raises(ValueError, match="depth"):
+        _infer_input_names(rules)
+
+
+@needs_binary
 @pytest.mark.parametrize("literal", ["35", '"a"', "true"])
 @pytest.mark.parametrize("pairs", [0, 1, 115, 127, 128])
 def test_an_imported_literal_is_a_parameter_however_deep_its_parentheses(
