@@ -672,8 +672,14 @@ empty case a value guards it (`if len(member_of_family) > 0:
 min(member_of_family.age) else: ...`). See [RuleSpec](rulespec.md#minimum-maximum-and-exactly-one-over-related-entities). The `*_over_periods` reductions are meaningful only
 under the lifetime execution surface; per-period execution paths reject
 them, and an unrecognized `*_over_periods` name fails lowering with an error
-that lists the supported reductions. Any other unknown function name fails
-lowering.
+that lists the supported reductions. Dense checks the per-period value
+`x` for nested reductions in conditions, both result branches, related values
+and predicates, and the rules and source relations they read. The error names
+both reductions and, when reached by name, the rule or relation containing
+the inner reduction. This also applies when the outer reduction occurs inside
+a related rule. A single reduction there remains unsupported. The count `n`
+in `sum_top_n_over_periods(x, n)` can itself use a reduction. Any other unknown
+function name fails lowering.
 
 `calendar_years_to_months` accepts Integer and exactly integral Decimal values,
 including zero and negative values, and returns an Integer using checked
