@@ -1507,7 +1507,7 @@ pub struct RuleDefinition {
     pub effective_to: Option<NaiveDate>,
     #[serde(default, deserialize_with = "deserialize_optional_string_like")]
     pub formula: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_versions")]
     pub versions: Vec<RuleVersion>,
     /// `input`, `boundary_dtype`, `rows`, `columns` and `allow_gaps` belong to
     /// `kind: interval_table`. On every other kind they are keys the reader
@@ -1545,7 +1545,8 @@ impl<'de> Deserialize<'de> for RuleDefinition {
         rule.keys = keys;
         rule.read_interval_table()
             .map_err(serde::de::Error::custom)?;
-        rule.read_exponents().map_err(serde::de::Error::custom)?;
+        rule.read_cells_and_exponents()
+            .map_err(serde::de::Error::custom)?;
         Ok(rule)
     }
 }
@@ -1570,32 +1571,26 @@ impl RuleDefinition {
         Ok(())
     }
 
-    /// Read a number with an exponent (#42) by the rule's `dtype`, which its
-    /// cells and formulas were read without. In a `Text` rule the cell
-    /// `'1E2'` is a code and stays text. In any other rule it is the number
-    /// 100, as `'100'` is, and so is a formula that is only that number.
-    fn read_exponents(&mut self) -> Result<(), String> {
+    /// The dtype may follow the versions. Keep YAML strings intact until here.
+    fn read_cells_and_exponents(&mut self) -> Result<(), String> {
         let text = self.dtype.as_deref().and_then(dtype_named) == Some(DTypeSpec::Text);
         for version in &mut self.versions {
-            for (key, cell) in &mut version.values {
-                match cell {
-                    ScalarValueSpec::Text { value }
-                        if !text && read_decimal(value.as_str()).is_some() =>
-                    {
-                        let value = std::mem::take(value);
-                        *cell = ScalarValueSpec::Decimal { value };
-                    }
-                    // Only a cell without quotes gets here. YAML read it as a
-                    // number and spelled that its own way, so what the author
-                    // wrote is lost.
-                    ScalarValueSpec::Decimal { value } if text && value.contains('e') => {
-                        return Err(format!(
-                            "rule `{}` is `Text`, but YAML reads its cell {key} as the number {value}; put the cell in quotes",
-                            bounded_for_error(&self.name)
-                        ));
-                    }
-                    _ => {}
-                }
+            if !text {
+                version.infer_cells(true);
+                continue;
+            }
+            for (key, cell) in &version.values {
+                let found = match cell {
+                    ScalarValueSpec::Text { .. } => continue,
+                    ScalarValueSpec::Integer { value } => format!("the number {value}"),
+                    ScalarValueSpec::Decimal { value } => format!("the number {value}"),
+                    ScalarValueSpec::Bool { value } => format!("the boolean {value}"),
+                    ScalarValueSpec::Date { value } => format!("the date {value}"),
+                };
+                return Err(format!(
+                    "rule `{}` is `Text`, but YAML reads its cell {key} as {found}; put the cell in quotes",
+                    bounded_for_error(&self.name)
+                ));
             }
         }
         if !text {
@@ -1630,7 +1625,39 @@ pub struct RuleVersion {
     pub keys: Vec<String>,
 }
 
+impl RuleVersion {
+    fn infer_cells(&mut self, exponents: bool) {
+        for cell in self.values.values_mut() {
+            if let ScalarValueSpec::Text { value } = cell
+                && (exponents || !value.contains(['e', 'E']))
+            {
+                *cell = infer_string_cell(std::mem::take(value));
+            }
+        }
+    }
+}
+
+// A standalone version has no enclosing dtype. Preserve its original inference.
 impl<'de> Deserialize<'de> for RuleVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let PendingVersion(mut version) = PendingVersion::deserialize(deserializer)?;
+        version.infer_cells(false);
+        Ok(version)
+    }
+}
+
+fn deserialize_versions<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<RuleVersion>, D::Error> {
+    Ok(Vec::<PendingVersion>::deserialize(deserializer)?
+        .into_iter()
+        .map(|v| v.0)
+        .collect())
+}
+
+struct PendingVersion(RuleVersion);
+
+impl<'de> Deserialize<'de> for PendingVersion {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -1652,14 +1679,14 @@ impl<'de> Deserialize<'de> for RuleVersion {
             inner: deserializer,
             keys: &mut keys,
         })?;
-        Ok(Self {
+        Ok(Self(RuleVersion {
             effective_from: fields.effective_from,
             effective_to: fields.effective_to,
             formula: fields.formula,
             values: fields.values.map,
             rows: fields.values.rows,
             keys,
-        })
+        }))
     }
 }
 
@@ -1835,16 +1862,14 @@ impl<'de, S: serde::de::DeserializeSeed<'de>> serde::de::DeserializeSeed<'de>
 }
 
 pub fn looks_like_rulespec_yaml(source: &str) -> bool {
-    let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(source) else {
-        return false;
-    };
-    let Some(mapping) = value.as_mapping() else {
-        return false;
-    };
-    mapping
-        .get(serde_yaml::Value::String("format".to_string()))
-        .and_then(serde_yaml::Value::as_str)
-        == Some("rulespec/v1")
+    // The artifact compiler uses this as a routing hint. Let the loader
+    // report unreadable YAML instead of diagnosing a missing format.
+    has_rulespec_format(source).unwrap_or(true)
+}
+
+fn has_rulespec_format(source: &str) -> Result<bool, serde_yaml::Error> {
+    let value: serde_yaml::Value = serde_yaml::from_str(source)?;
+    Ok(value.get("format").and_then(serde_yaml::Value::as_str) == Some("rulespec/v1"))
 }
 
 pub fn has_top_level_rules_key(source: &str) -> bool {
@@ -2235,6 +2260,28 @@ impl RulesDocument {
         }
     }
 
+    /// Compare every module with its source, then patch only changed numbers
+    /// on the typed rules. Rebuilding from YAML values would reinterpret names
+    /// such as NULL and TRUE.
+    fn read_written_numbers(
+        &mut self,
+        source: &str,
+        raw: &serde_yaml::Value,
+    ) -> Result<(), RuleSpecError> {
+        use serde::de::DeserializeSeed;
+        let mut changes = Vec::new();
+        WrittenNumbers {
+            node: raw,
+            place: WrittenPlace::Module,
+            changes: &mut changes,
+        }
+        .deserialize(serde_yaml::Deserializer::from_str(source))?;
+        for (place, digits) in changes {
+            place.apply(&mut self.rules, digits);
+        }
+        Ok(())
+    }
+
     fn check_keys(&mut self, raw: &serde_yaml::Value, path: &str) -> Result<(), RuleSpecError> {
         self.check_module_keys(raw, path);
         let Some(rules) = raw.get("rules").and_then(serde_yaml::Value::as_sequence) else {
@@ -2331,6 +2378,199 @@ fn validate_recursive_corpus_contract(
     })?;
     validate_recursive_corpus_value(&value, path)?;
     Ok(value)
+}
+
+/// Read the source alongside YAML's ordered maps and sequences. Only the
+/// corrections leave this pass. In particular a tag cannot supply one.
+struct WrittenNumbers<'a, 't> {
+    node: &'t serde_yaml::Value,
+    place: WrittenPlace<'t>,
+    changes: &'a mut Vec<(WrittenPlace<'t>, String)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum WrittenPlace<'t> {
+    Module,
+    Rules,
+    Rule(usize),
+    Versions(usize),
+    Version(usize, usize),
+    Values(usize, usize),
+    Row(usize, usize, usize),
+    Columns(usize, usize, usize),
+    Formula(usize, Option<usize>),
+    Parameter(usize, usize, i64),
+    RowValue(usize, usize, usize, RowField<'t>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RowField<'t> {
+    Lower,
+    Upper,
+    Column(&'t str),
+}
+
+impl<'t> WrittenPlace<'t> {
+    fn under(self, key: &'t serde_yaml::Value) -> Option<Self> {
+        use WrittenPlace::*;
+        Some(match (self, key.as_str()) {
+            (Module, Some("rules")) => Rules,
+            (Rule(r), Some("versions")) => Versions(r),
+            (Rule(r), Some("formula")) => Formula(r, None),
+            (Version(r, v), Some("formula")) => Formula(r, Some(v)),
+            (Version(r, v), Some("values")) => Values(r, v),
+            (Values(r, v), _) => Parameter(r, v, key.as_i64()?),
+            (Row(r, v, i), Some("lower")) => RowValue(r, v, i, RowField::Lower),
+            (Row(r, v, i), Some("upper")) => RowValue(r, v, i, RowField::Upper),
+            (Row(r, v, i), Some("values")) => Columns(r, v, i),
+            (Columns(r, v, i), Some(column)) => RowValue(r, v, i, RowField::Column(column)),
+            _ => return None,
+        })
+    }
+
+    fn element(self, i: usize) -> Option<Self> {
+        use WrittenPlace::*;
+        match self {
+            Rules => Some(Rule(i)),
+            Versions(r) => Some(Version(r, i)),
+            Values(r, v) => Some(Row(r, v, i)),
+            _ => None,
+        }
+    }
+
+    fn apply(self, rules: &mut [RuleDefinition], digits: String) {
+        use WrittenPlace::*;
+        // Both readers see the same sequence order. Parameter maps, on
+        // the other hand, have already been sorted by their integer keys.
+        match self {
+            Formula(r, None) => rules[r].formula = Some(digits),
+            Formula(r, Some(v)) => rules[r].versions[v].formula = Some(digits),
+            Parameter(r, v, key) => {
+                rules[r].versions[v]
+                    .values
+                    .insert(key, ScalarValueSpec::Decimal { value: digits });
+            }
+            RowValue(r, v, i, field) => {
+                let table = rules[r]
+                    .interval_table
+                    .as_mut()
+                    .expect("only interval tables have rows");
+                let row = &mut table.versions[v].values[i];
+                match field {
+                    RowField::Lower => row.lower = Some(digits),
+                    RowField::Upper => row.upper = Some(digits),
+                    RowField::Column(name) => {
+                        let dtype = table.columns.get(name).map(|column| &column.dtype);
+                        row.values.insert(
+                            name.to_owned(),
+                            crate::interval_table::number_cell(dtype, digits),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for WrittenNumbers<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, text: D) -> Result<(), D::Error> {
+        // The container accessors unwrap tags just as the typed reader does.
+        if self.node.is_mapping() {
+            text.deserialize_map(self)
+        } else if self.node.is_sequence() {
+            text.deserialize_seq(self)
+        } else if matches!(self.node, serde_yaml::Value::Number(n) if n.is_f64()) {
+            text.deserialize_str(self)
+        } else {
+            serde::de::IgnoredAny::deserialize(text).map(drop)
+        }
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for WrittenNumbers<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("the module YAML read before")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut text: A) -> Result<(), A::Error> {
+        for (key, node) in self.node.as_mapping().into_iter().flatten() {
+            text.next_key::<serde::de::IgnoredAny>()?;
+            if let Some(place) = self.place.under(key) {
+                // `rate` and `!tag rate` are one key to the typed reader, which
+                // keeps the later value.
+                self.changes.retain(|(earlier, _)| *earlier != place);
+                text.next_value_seed(WrittenNumbers {
+                    node,
+                    place,
+                    changes: self.changes,
+                })?;
+            } else {
+                text.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut text: A) -> Result<(), A::Error> {
+        for (i, node) in self.node.as_sequence().into_iter().flatten().enumerate() {
+            if let Some(place) = self.place.element(i) {
+                text.next_element_seed(WrittenNumbers {
+                    node,
+                    place,
+                    changes: self.changes,
+                })?;
+            } else {
+                text.next_element::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<(), E> {
+        // YAML also takes `.5e3` and `1.e3`, which `read_decimal` does not, so
+        // the point gets a digit on each side.
+        let (mantissa, exponent) = text.split_at(text.find(['e', 'E']).unwrap_or(text.len()));
+        let digits = mantissa.trim_start_matches(['+', '-']);
+        let sign = &mantissa[..mantissa.len() - digits.len()];
+        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+        let fraction = if fraction.is_empty() { "0" } else { fraction };
+        let Some(written) = read_decimal(&format!("{sign}0{whole}.{fraction}{exponent}")) else {
+            return Ok(());
+        };
+        // Compare decimals using YAML's spelling, which can differ from Rust's.
+        if let serde_yaml::Value::Number(number) = self.node
+            && read_decimal(&number.to_string()) != Some(written)
+        {
+            self.changes.push((self.place, written.to_string()));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn written_numbers_skip_labels_and_integer_nodes() {
+    use serde::de::DeserializeSeed;
+    use serde_yaml::Value;
+    assert!(WrittenPlace::Rule(0).under(&Value::from("label")).is_none());
+    // An integer deserializer cannot supply the source string requested
+    // for floats. Skipping it must work without that conversion.
+    let integer = Value::from(9007199254740993_i64);
+    let mut changes = Vec::new();
+    WrittenNumbers {
+        node: &integer,
+        place: WrittenPlace::Parameter(0, 0, 1),
+        changes: &mut changes,
+    }
+    .deserialize(
+        serde::de::value::I64Deserializer::<serde::de::value::Error>::new(9007199254740993),
+    )
+    .unwrap();
+    assert!(changes.is_empty());
 }
 
 fn validate_recursive_corpus_value(
@@ -2502,7 +2742,16 @@ pub(crate) fn is_relation_entity_kind_label(value: &str) -> bool {
 }
 
 pub fn lower_rulespec_str(source: &str) -> Result<ProgramSpec, RuleSpecError> {
-    let outcome = lower_rulespec_str_with_options(source, RuleSpecLoweringOptions::default())?;
+    // This convenience API historically treats an unreadable discriminator
+    // as missing. Keep that contract here while the compiler and the options
+    // API retain the original YAML diagnostic.
+    let outcome = match lower_rulespec_str_with_options(source, RuleSpecLoweringOptions::default())
+    {
+        Err(RuleSpecError::Yaml(_)) if has_rulespec_format(source).is_err() => {
+            return Err(RuleSpecError::MissingDiscriminator);
+        }
+        result => result?,
+    };
     emit_rule_spec_diagnostics(&outcome.diagnostics);
     Ok(outcome.program)
 }
@@ -2511,7 +2760,7 @@ pub fn lower_rulespec_str_with_options(
     source: &str,
     options: RuleSpecLoweringOptions,
 ) -> Result<RuleSpecLoweringOutcome, RuleSpecError> {
-    if !looks_like_rulespec_yaml(source) {
+    if !has_rulespec_format(source)? {
         return Err(RuleSpecError::MissingDiscriminator);
     }
     reject_removed_extends(source, "<memory>")?;
@@ -2519,6 +2768,7 @@ pub fn lower_rulespec_str_with_options(
     reject_atomic_metadata_declarations(source, "<memory>")?;
     let raw = validate_recursive_corpus_contract(source, "<memory>")?;
     let mut document: RulesDocument = serde_yaml::from_str(source)?;
+    document.read_written_numbers(source, &raw)?;
     document.check_keys(&raw, "<memory>")?;
     drop(raw);
     document.validate_atomic_module_metadata("<memory>")?;
@@ -2592,6 +2842,7 @@ pub fn load_composed_rulespec_file_with_options(
     let raw = validate_recursive_corpus_contract(&source, &path.display().to_string())?;
 
     let mut document: RulesDocument = serde_yaml::from_str(&source)?;
+    document.read_written_numbers(&source, &raw)?;
     document.check_keys(&raw, &path.display().to_string())?;
     drop(raw);
     document.validate_module_metadata(&path.display().to_string())?;
@@ -2746,6 +2997,7 @@ fn load_rulespec_document_from_source(
             target: target.to_string(),
             error,
         })?;
+    document.read_written_numbers(&text, &raw)?;
     document.check_keys(&raw, target)?;
     drop(raw);
     match surface {
@@ -6453,11 +6705,12 @@ where
 {
     let raw = BTreeMap::<i64, serde_yaml::Value>::deserialize(deserializer)?;
     raw.into_iter()
-        .map(|(key, value)| Ok((key, scalar_value_from_yaml(value)?)))
+        .map(|(key, value)| Ok((key, scalar_value_from_yaml(key, value)?)))
         .collect()
 }
 
 fn scalar_value_from_yaml<E: serde::de::Error>(
+    key: i64,
     value: serde_yaml::Value,
 ) -> Result<ScalarValueSpec, E> {
     match value {
@@ -6471,30 +6724,45 @@ fn scalar_value_from_yaml<E: serde::de::Error>(
                 })
             }
         }
-        serde_yaml::Value::String(value) => {
-            if let Ok(parsed) = value.parse::<i64>() {
-                Ok(ScalarValueSpec::Integer { value: parsed })
-            } else if !value.contains(['e', 'E']) && read_decimal(&value).is_some() {
-                // One with an exponent stays text until the rule's `dtype` is
-                // known (`RuleDefinition::read_exponents`).
-                Ok(ScalarValueSpec::Decimal { value })
-            } else if let Ok(parsed) = NaiveDate::parse_from_str(&value, "%Y-%m-%d") {
-                Ok(ScalarValueSpec::Date { value: parsed })
-            } else {
-                Ok(ScalarValueSpec::Text { value })
-            }
-        }
+        serde_yaml::Value::String(value) => Ok(ScalarValueSpec::Text { value }),
         other => Err(serde::de::Error::custom(format!(
-            "expected scalar parameter value, got {other:?}"
+            "expected scalar parameter value in cell {key}, got {other:?}; put text in quotes"
         ))),
+    }
+}
+
+fn infer_string_cell(value: String) -> ScalarValueSpec {
+    if let Ok(parsed) = value.parse::<i64>() {
+        ScalarValueSpec::Integer { value: parsed }
+    } else if read_decimal(&value).is_some() {
+        ScalarValueSpec::Decimal { value }
+    } else if let Ok(parsed) = NaiveDate::parse_from_str(&value, "%Y-%m-%d") {
+        ScalarValueSpec::Date { value: parsed }
+    } else {
+        ScalarValueSpec::Text { value }
     }
 }
 
 #[cfg(test)]
 mod set_tests {
     use super::*;
-    use crate::spec::{ComparisonOpSpec, DerivedVersionSpec, MAX_EXPRESSION_BYTES, SpecError};
+    use crate::interval_table::IntervalTableOp;
+    use crate::spec::{
+        ComparisonOpSpec, DerivedVersionSpec, ExtremeSpec, MAX_EXPRESSION_BYTES,
+        OverPeriodsKindSpec, RelatedValueRefSpec, SpecError, TermSpec,
+    };
     use proptest::prelude::*;
+
+    /// One value of each variant of an enum. The patterns and the values come
+    /// from one list, so a list without some variant or field fails to compile.
+    macro_rules! every_variant {
+        ($kind:ident: $($variant:ident $fields:tt),* $(,)?) => {{
+            let _ = |value: &$kind| match value {
+                $($kind::$variant { .. } => (),)*
+            };
+            vec![$($kind::$variant $fields),*]
+        }};
+    }
 
     // The lowered form of four nested ten-arm matches over len(r), with
     // the resolved relation id in each of the 10,000 subject reads.
@@ -6606,7 +6874,7 @@ mod set_tests {
             relation: "s".into(),
             current_slot: 1,
             related_slot: 0,
-            value: crate::spec::RelatedValueRefSpec::Input { name: "x".into() },
+            value: RelatedValueRefSpec::Input { name: "x".into() },
             where_clause: Some(Box::new(predicate)),
         }
     }
@@ -6908,6 +7176,205 @@ mod set_tests {
         }
     }
 
+    fn json(value: &impl Serialize) -> serde_json::Value {
+        serde_json::to_value(value).unwrap()
+    }
+
+    /// `value` as JSON after each relation name in it changes from `read` to
+    /// `id`, and how many there are. It finds them by their field's name, not
+    /// by the lists that the binder and the size count keep.
+    fn with_ids(value: &impl Serialize, read: &str, id: &str) -> (serde_json::Value, i64) {
+        fn rename(value: &mut serde_json::Value, read: &str, id: &str) -> i64 {
+            match value {
+                serde_json::Value::Array(items) => {
+                    items.iter_mut().map(|item| rename(item, read, id)).sum()
+                }
+                serde_json::Value::Object(fields) => fields
+                    .iter_mut()
+                    .map(|(key, field)| {
+                        if key.ends_with("relation") {
+                            assert_eq!(*field, read, "`{key}` must hold the read under test");
+                            *field = id.into();
+                            1
+                        } else {
+                            rename(field, read, id)
+                        }
+                    })
+                    .sum(),
+                _ => 0,
+            }
+        }
+        let mut value = json(value);
+        let count = rename(&mut value, read, id);
+        (value, count)
+    }
+
+    /// Each expression variant, by name, as a judgment. Every relation field
+    /// holds `read`, and every operand reads it too. Lists of expressions hold
+    /// `reads` items; the lists of terms always hold two.
+    fn every_expression(
+        read: &str,
+        reads: usize,
+        value: &RelatedValueRefSpec,
+    ) -> Vec<(String, JudgmentExprSpec)> {
+        let relation = || read.to_string();
+        let name = || "x".to_string();
+        let operand = || {
+            Box::new(ScalarExprSpec::CountRelated {
+                relation: relation(),
+                current_slot: 1,
+                related_slot: 0,
+                where_clause: None,
+            })
+        };
+        let clause = || Box::new(member(read));
+        let terms = || vec![TermSpec::Anchor, TermSpec::Candidate];
+        let scalars = every_variant!(ScalarExprSpec:
+            Literal { value: ScalarValueSpec::Bool { value: true } },
+            Input { name: name() },
+            // Binding leaves a full input id as it is.
+            InputForYear { input: "us:policies/a#input.x".into(), year: 2025 },
+            InputOrElse { name: name(), default: ScalarValueSpec::Bool { value: true } },
+            Derived { name: name() },
+            ParameterLookup { parameter: name(), index: operand() },
+            IntervalTable { table: name(), op: IntervalTableOp::Lower {}, input: operand() },
+            Add { items: vec![*operand(); reads] },
+            Sub { left: operand(), right: operand() },
+            Mul { left: operand(), right: operand() },
+            Div { left: operand(), right: operand() },
+            Max { items: vec![*operand(); reads] },
+            Min { items: vec![*operand(); reads] },
+            Ceil { value: operand() },
+            Floor { value: operand() },
+            CalendarYearsToMonths { years: operand() },
+            PeriodStart {},
+            PeriodEnd {},
+            DateAddDays { date: operand(), days: operand() },
+            DateAddMonths { date: operand(), months: operand() },
+            DateAddYears { date: operand(), years: operand() },
+            DaysBetween { from: operand(), to: operand() },
+            OnlyRelated {
+                relation: relation(), current_slot: 1, related_slot: 0, value: value.clone(),
+            },
+            CountRelated {
+                relation: relation(), current_slot: 1, related_slot: 0,
+                where_clause: Some(clause()),
+            },
+            SumRelated {
+                relation: relation(), current_slot: 1, related_slot: 0, value: value.clone(),
+                where_clause: Some(clause()),
+            },
+            ExtremeRelated {
+                extreme: ExtremeSpec::Min,
+                relation: relation(), current_slot: 1, related_slot: 0, value: value.clone(),
+                where_clause: Some(clause()),
+            },
+            SingleRelated {
+                relation: relation(), current_slot: 1, related_slot: 0, value: value.clone(),
+                where_clause: Some(clause()),
+            },
+            If { condition: clause(), then_expr: operand(), else_expr: operand() },
+            NoMatch { subject: operand(), patterns: vec![*operand(); reads] },
+            OverPeriods {
+                over: OverPeriodsKindSpec::SumTopN, value: operand(), n: Some(operand()),
+            },
+            RoleInput { term: TermSpec::Candidate, name: name() },
+            RoleDerived { term: TermSpec::Candidate, name: name() },
+        );
+        let judgments = every_variant!(JudgmentExprSpec:
+            Comparison { left: operand(), op: ComparisonOpSpec::Eq, right: operand() },
+            Derived { name: name() },
+            RelationMember { relation: relation(), current_slot: 1, related_slot: 0 },
+            RelationAtom { relation: relation(), terms: terms() },
+            Exists { relation: relation(), terms: terms(), variable_slot: 0, body: clause() },
+            SameEntity { left: TermSpec::Anchor, right: TermSpec::Candidate, negated: false },
+            And { items: vec![member(read); reads] },
+            Or { items: vec![member(read); reads] },
+            Not { item: clause() },
+            ExactlyOne { items: vec![member(read); reads] },
+            RoleDerived { term: TermSpec::Candidate, name: name() },
+        );
+        let scalars = scalars.into_iter().map(|expr| {
+            let kind = json(&expr)["kind"].to_string();
+            let equal = JudgmentExprSpec::Comparison {
+                left: Box::new(expr),
+                op: ComparisonOpSpec::Eq,
+                right: operand(),
+            };
+            (format!("scalar {kind}"), equal)
+        });
+        let judgments = judgments.into_iter().map(|expr| {
+            let kind = json(&expr)["kind"].to_string();
+            (format!("judgment {kind}"), expr)
+        });
+        scalars.chain(judgments).collect()
+    }
+
+    /// A rule with the payload bytes of `condition`. It has three nodes more.
+    fn when(condition: JudgmentExprSpec) -> DerivedSemanticsSpec {
+        DerivedSemanticsSpec::Scalar {
+            expr: ScalarExprSpec::If {
+                condition: Box::new(condition),
+                then_expr: Box::new(ScalarExprSpec::PeriodStart),
+                else_expr: Box::new(ScalarExprSpec::PeriodEnd),
+            },
+        }
+    }
+
+    /// `expr` beside a name one byte longer than the payload limit.
+    fn over_limit(expr: JudgmentExprSpec) -> JudgmentExprSpec {
+        let bytes = usize::try_from(MAX_EXPRESSION_BYTES).unwrap() + 1;
+        let long = JudgmentExprSpec::Derived {
+            name: "x".repeat(bytes),
+        };
+        JudgmentExprSpec::And {
+            items: vec![expr, long],
+        }
+    }
+
+    /// The bytes that the size error reports for the expression in
+    /// [`over_limit`], without the long name.
+    fn refused_charge(
+        program: &mut ProgramSpec,
+        scope: &RelationScope<'_>,
+        declarations: &mut [(&RuleDefinition, RelationSpec)],
+    ) -> i64 {
+        let error = rewrite_relation_references(program, scope, declarations).unwrap_err();
+        let RuleSpecError::Spec(SpecError::ExpressionPayloadTooLarge { measured, .. }) = error
+        else {
+            panic!("expected size error")
+        };
+        i64::try_from(measured - MAX_EXPRESSION_BYTES - 1).unwrap()
+    }
+
+    /// An `exists` and its body can read two relations. The size error charges
+    /// each name once, at its own id, whichever of the two is outside.
+    #[test]
+    fn exists_and_its_body_are_charged_their_own_relations() {
+        let root = "us:policies/root";
+        let rules = ["r", "longer"].map(|name| RuleDefinition {
+            name: name.into(),
+            origin_target: Some(root.into()),
+            kind: Some(RuleKind::DataRelation),
+            ..Default::default()
+        });
+        let mut declarations = [declaration(&rules[0]), declaration(&rules[1])];
+        let doc = RulesDocument::default();
+        let scope = RelationScope::new(&doc, &declarations);
+        let mut program = set_program(root, 0);
+        for (outer, inner) in [("r", "longer"), ("longer", "r")] {
+            program.derived[2].semantics = when(over_limit(JudgmentExprSpec::Exists {
+                relation: outer.into(),
+                terms: vec![TermSpec::Anchor, TermSpec::Candidate],
+                variable_slot: 0,
+                body: Box::new(member(inner)),
+            }));
+            let charge = refused_charge(&mut program, &scope, &mut declarations);
+            // The ids have 27 and 32 bytes, and each of the two terms counts 16.
+            assert_eq!(charge, 27 + 32 + 2 * 16, "`{outer}` is outside");
+        }
+    }
+
     #[cfg(feature = "fs")]
     #[test]
     fn composed_dependency_errors_quote_a_bounded_target() {
@@ -6954,16 +7421,21 @@ mod set_tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 64, failure_persistence: None, ..Default::default() })]
+        #![proptest_config(ProptestConfig { cases: 16, failure_persistence: None, ..Default::default() })]
 
-        /// Pad a second copy to force a size diagnostic even for small
-        /// expressions. Compare its charge with the actual bound tree.
+        /// Put each expression variant in a rule and in a derived relation's
+        /// predicate, and bind both. Every relation name in them must become
+        /// its id, and so must the derived relation's source and path steps.
+        /// Then add a name that alone breaks the limit, and compare the charge
+        /// in the size error with the bound tree and with the names counted.
         #[test]
         fn relation_charges_match_the_bound_expression(
             root_len in 1usize..48, import_len in 1usize..100,
             alias_len in 1usize..128, filter_len in 1usize..48,
             local in any::<bool>(), transitive in any::<bool>(),
             person in any::<bool>(), alias_person in any::<bool>(), reads in 2usize..12,
+            value in prop::sample::select(every_variant!(RelatedValueRefSpec:
+                Input { name: "x".into() }, Derived { name: "x".into() })),
         ) {
             let root = format!("us:policies/{}", "a".repeat(root_len));
             let module = format!("us:policies/{}", "b".repeat(import_len));
@@ -6989,24 +7461,72 @@ mod set_tests {
             let mut declarations = [declaration(&alias), declaration(&direct)];
             let scope = RelationScope::new(&doc, &declarations);
             let mut program = set_program(&root, 0);
-            let predicate = JudgmentExprSpec::ExactlyOne { items: vec![member(&read); reads] };
             program.derived[2].entity = entity(person).into();
-            program.derived[2].semantics = DerivedSemanticsSpec::Scalar {
-                expr: sum_where(predicate.clone()),
+            // A rule on the alias's entity reads the filter through it. A
+            // derived relation's body skips the alias.
+            let target = if person == alias_person { &alias } else { &direct };
+            let ids = [target.canonical_relation_id(), direct.canonical_relation_id()];
+
+            // Programs give a source or a path, never both. Binding takes both.
+            let relation = RelationDerivationSpec {
+                source_relation: Some(read.clone()),
+                source_path: Some(vec![
+                    RelationPathStepSpec { relation: read.clone(), from_slot: 0, to_slot: 1 };
+                    reads
+                ]),
+                current_slot: 1,
+                related_slot: 0,
+                entity: None,
+                member_relation: None,
+                slot_entities: vec![],
+                predicate: member(&read),
             };
+            declarations[0].1.derivation = Some(relation.clone());
             rewrite_relation_references(&mut program, &scope, &mut declarations).unwrap();
-            let DerivedSemanticsSpec::Scalar { expr: bound } = &program.derived[2].semantics else {
-                panic!("expected sum")
-            };
-            let expected = bound.runtime_size().bytes;
-            program.derived[2].semantics = DerivedSemanticsSpec::Scalar {
-                expr: sum_where(JudgmentExprSpec::And { items: vec![predicate, full_payload()] }),
-            };
-            let error = rewrite_relation_references(&mut program, &scope, &mut declarations).unwrap_err();
-            let RuleSpecError::Spec(SpecError::ExpressionPayloadTooLarge { measured, .. }) = error else {
-                panic!("expected size error")
-            };
-            prop_assert_eq!(measured, MAX_EXPRESSION_BYTES + expected);
+            let mut wrong = Vec::new();
+            if json(&declarations[0].1.derivation) != with_ids(&relation, &read, &ids[1]).0 {
+                wrong.push("a source or path step is not bound".to_string());
+            }
+
+            for (name, expr) in every_expression(&read, reads, &value) {
+                program.derived[2].semantics = when(expr.clone());
+                declarations[0].1.derivation.as_mut().unwrap().predicate = expr.clone();
+                rewrite_relation_references(&mut program, &scope, &mut declarations).unwrap();
+                let DerivedSemanticsSpec::Scalar { expr: ScalarExprSpec::If { condition, .. } } =
+                    &program.derived[2].semantics
+                else {
+                    panic!("expected the rule's condition")
+                };
+                let bound = [
+                    (**condition).clone(),
+                    declarations[0].1.derivation.as_ref().unwrap().predicate.clone(),
+                ];
+
+                program.derived[2].semantics = when(over_limit(expr.clone()));
+                let in_rule = refused_charge(&mut program, &scope, &mut declarations);
+                program.derived[2].semantics = when(expr.clone());
+                declarations[0].1.derivation.as_mut().unwrap().predicate = over_limit(expr.clone());
+                let in_body = refused_charge(&mut program, &scope, &mut declarations);
+
+                let bytes = |expr: &JudgmentExprSpec| expr.runtime_size().bytes as i64;
+                for (place, id, bound, charge) in [
+                    ("rule", &ids[0], &bound[0], in_rule),
+                    ("predicate", &ids[1], &bound[1], in_body),
+                ] {
+                    let (renamed, count) = with_ids(&expr, &read, id);
+                    let counted = bytes(&expr) + count * (id.len() as i64 - read.len() as i64);
+                    if json(bound) != renamed {
+                        wrong.push(format!("{name} in the {place} is not bound"));
+                    }
+                    if [bytes(bound), counted] != [charge; 2] {
+                        wrong.push(format!(
+                            "{name} in the {place} is charged {charge}, holds {}, counted {counted}",
+                            bytes(bound)
+                        ));
+                    }
+                }
+            }
+            prop_assert!(wrong.is_empty(), "{wrong:?}");
         }
     }
 }

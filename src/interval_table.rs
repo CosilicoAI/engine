@@ -2072,18 +2072,12 @@ impl At<'_> {
         dtype: Option<&DTypeSpec>,
         value: &Value,
     ) -> Result<ScalarValueSpec, IntervalTableError> {
-        let number = |text: String| match text.parse::<i64>() {
-            Ok(value) if !matches!(dtype, Some(DTypeSpec::Decimal)) => {
-                ScalarValueSpec::Integer { value }
-            }
-            _ => ScalarValueSpec::Decimal { value: text },
-        };
         Ok(match value {
             Value::Bool(value) => ScalarValueSpec::Bool { value: *value },
-            Value::Number(value) => number(value.to_string()),
+            Value::Number(value) => number_cell(dtype, value.to_string()),
             Value::String(text) => match dtype {
                 Some(DTypeSpec::Integer | DTypeSpec::Decimal) if read_decimal(text).is_some() => {
-                    number(text.clone())
+                    number_cell(dtype, text.clone())
                 }
                 Some(DTypeSpec::Date) => match NaiveDate::parse_from_str(text, "%Y-%m-%d") {
                     Ok(value) => ScalarValueSpec::Date { value },
@@ -2102,5 +2096,14 @@ impl At<'_> {
                 ));
             }
         })
+    }
+}
+
+pub(crate) fn number_cell(dtype: Option<&DTypeSpec>, text: String) -> ScalarValueSpec {
+    match text.parse::<i64>() {
+        Ok(value) if !matches!(dtype, Some(DTypeSpec::Decimal)) => {
+            ScalarValueSpec::Integer { value }
+        }
+        _ => ScalarValueSpec::Decimal { value: text },
     }
 }
