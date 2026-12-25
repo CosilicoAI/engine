@@ -383,3 +383,28 @@ fn later_row_values_win_over_a_tagged_key() {
 fn later_lower_bound_wins_over_a_tagged_key() {
     check_later_row_key("lower: 7.5", "!t lower: 1234567890123456.75, lower: 7.5");
 }
+
+#[test]
+fn a_decimal_column_keeps_a_whole_exponent_as_a_decimal() {
+    use axiom_rules_engine::spec::ScalarValueSpec;
+
+    let artifact = Artifact::from_rulespec_str(&module("9.007199254740993e15")).unwrap();
+    let row = &artifact.program.interval_tables[0].versions[0].values[0];
+    assert_eq!(
+        row.values["rate"],
+        ScalarValueSpec::Decimal {
+            value: "9007199254740993".to_owned()
+        }
+    );
+}
+
+#[test]
+fn lowering_reports_a_missing_discriminator_for_a_repeated_key() {
+    use axiom_rules_engine::rulespec::{RuleSpecError, lower_rulespec_str};
+
+    let text = module("7.5").replace("2: *cell", "1: *cell");
+    assert!(matches!(
+        lower_rulespec_str(&text),
+        Err(RuleSpecError::MissingDiscriminator)
+    ));
+}
