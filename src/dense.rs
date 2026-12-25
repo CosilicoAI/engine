@@ -1232,6 +1232,12 @@ struct CompiledDerived {
     effective_from: Option<NaiveDate>,
 }
 
+/// A single-period replacement for a scalar parameter or an entire indexed table.
+pub enum DenseParameterPin {
+    Scalar(ScalarValue),
+    Table(BTreeMap<i64, ScalarValue>),
+}
+
 #[derive(Clone, Debug)]
 struct CompiledParameter {
     parameter: IndexedParameter,
@@ -1737,7 +1743,7 @@ impl DenseCompiledProgram {
         batch: DenseBatchSpec,
         outputs: &[String],
     ) -> Result<DenseExecutionResult, EvalError> {
-        self.execute_with::<Number>(period, batch, outputs)
+        self.execute_with::<Number>(period, batch, outputs, HashMap::new())
     }
 
     /// Execute in `f64` arithmetic. Numeric outputs come back as
@@ -1750,7 +1756,50 @@ impl DenseCompiledProgram {
         batch: DenseBatchSpec,
         outputs: &[String],
     ) -> Result<DenseExecutionResult, EvalError> {
-        self.execute_with::<f64>(period, batch, outputs)
+        self.execute_with::<f64>(period, batch, outputs, HashMap::new())
+    }
+
+    /// Execute with call-local replacements for parameter cells. Each replacement
+    /// covers the original windows only. Scalars occupy key zero.
+    pub fn execute_with_pins(
+        &self,
+        period: &Period,
+        batch: DenseBatchSpec,
+        outputs: &[String],
+        mut pins: BTreeMap<String, DenseParameterPin>,
+        use_f64: bool,
+    ) -> Result<DenseExecutionResult, EvalError> {
+        let mut replacements = HashMap::new();
+        for (index, compiled) in self.parameters.iter().enumerate() {
+            let parameter = &compiled.parameter;
+            let id = parameter.id.as_ref().unwrap_or(&parameter.name);
+            let Some(pin) = pins.remove(id) else {
+                continue;
+            };
+            let values = match (parameter.indexed_by.is_some(), pin) {
+                (false, DenseParameterPin::Scalar(value)) => BTreeMap::from([(0, value)]),
+                (true, DenseParameterPin::Table(values)) => values,
+                _ => {
+                    return Err(EvalError::TypeMismatch(format!(
+                        "pin for `{id}` must be {}",
+                        if parameter.indexed_by.is_some() {
+                            "a table"
+                        } else {
+                            "a scalar"
+                        }
+                    )));
+                }
+            };
+            replacements.insert(index, values);
+        }
+        if let Some((id, _)) = pins.pop_first() {
+            return Err(EvalError::UnknownParameter(id));
+        }
+        if use_f64 {
+            self.execute_with::<f64>(period, batch, outputs, replacements)
+        } else {
+            self.execute_with::<Number>(period, batch, outputs, replacements)
+        }
     }
 
     /// Evaluate `outputs` for every row, lazily per row: each node only for the
@@ -1764,11 +1813,13 @@ impl DenseCompiledProgram {
         period: &Period,
         batch: DenseBatchSpec,
         outputs: &[String],
+        pins: HashMap<usize, BTreeMap<i64, ScalarValue>>,
     ) -> Result<DenseExecutionResult, EvalError> {
         let requested = self.resolve_outputs(outputs)?;
         let batch = self.bind_batch(batch)?;
         let row_count = batch.row_count;
         let mut executor: DenseExecutor<'_, N> = DenseExecutor::new(self, period, batch);
+        executor.pins = pins;
         let all = RowMask::all(row_count);
         let mut evaluated = Vec::with_capacity(requested.len());
         for (output, derived_index) in requested {
@@ -5313,6 +5364,7 @@ fn negate(mut values: Vec<JudgmentOutcome>) -> Vec<JudgmentOutcome> {
 
 struct DenseExecutor<'a, N: DenseNum> {
     program: &'a DenseCompiledProgram,
+    pins: HashMap<usize, BTreeMap<i64, ScalarValue>>,
     period: &'a Period,
     batch: DenseBoundBatch,
     scalar_cache: Vec<Option<DerivedColumn<DenseColumn>>>,
@@ -5404,6 +5456,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
     fn new(program: &'a DenseCompiledProgram, period: &'a Period, batch: DenseBoundBatch) -> Self {
         Self {
             program,
+            pins: HashMap::new(),
             period,
             scalar_cache: (0..program.derived.len()).map(|_| None).collect(),
             judgment_cache: (0..program.derived.len()).map(|_| None).collect(),
@@ -5740,6 +5793,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
                 let live = mask.without(&errors)?;
                 let column = lookup_parameter_dense::<N>(
                     &self.program.parameters[*parameter],
+                    self.pins.get(parameter),
                     &keys,
                     &live,
                     self.program.law_period(self.period),
@@ -6504,6 +6558,7 @@ impl<'a, N: DenseNum> DenseExecutor<'a, N> {
                 let live = mask.without(&errors)?;
                 let column = lookup_parameter_dense::<N>(
                     &self.program.parameters[*parameter],
+                    self.pins.get(parameter),
                     &keys,
                     &live,
                     self.program.law_period(self.period),
@@ -7117,6 +7172,7 @@ impl<'a, N: DenseNum> LifetimeExecutor<'a, N> {
                 if !self.invariant_count_context {
                     let column = lookup_parameter_dense::<N>(
                         parameter,
+                        None,
                         &keys,
                         &live,
                         self.program
@@ -7132,6 +7188,7 @@ impl<'a, N: DenseNum> LifetimeExecutor<'a, N> {
                     let mut lookup = RowErrors::new();
                     per_period.push(lookup_parameter_dense::<N>(
                         parameter,
+                        None,
                         &keys,
                         &live,
                         self.program.law_period(executor.period),
@@ -8175,6 +8232,7 @@ fn table_kind(values: &std::collections::BTreeMap<i64, ScalarValue>) -> TableKin
 /// key and a missing cell fail their row, as on the explain path.
 fn lookup_parameter_dense<N: DenseNum>(
     compiled: &CompiledParameter,
+    pin: Option<&BTreeMap<i64, ScalarValue>>,
     keys: &DenseColumn,
     live: &RowMask,
     period: &Period,
@@ -8183,7 +8241,8 @@ fn lookup_parameter_dense<N: DenseNum>(
     let parameter = &compiled.parameter;
     let len = keys.len();
     let selected = parameter.version_at(period.start);
-    let version = selected.map(|(_, version)| version);
+    // A pin changes cells only where a version already exists.
+    let cells = selected.map(|(_, version)| pin.unwrap_or(&version.values));
     let texts = selected.map(|(index, _)| &compiled.texts[index]);
     let lookup = |row: usize| -> Result<&ScalarValue, EvalError> {
         let Some(key) = index_at(keys, row) else {
@@ -8192,18 +8251,17 @@ fn lookup_parameter_dense<N: DenseNum>(
                 parameter.name
             )));
         };
-        version
-            .and_then(|version| version.values.get(&key))
+        cells
+            .and_then(|cells| cells.get(&key))
             .ok_or_else(|| EvalError::MissingParameterValue {
                 parameter: parameter.name.clone(),
                 key,
                 at: period.start,
             })
     };
-    // Each row records its own failure: a lookup's, or a value of the wrong
-    // kind for the table.
     Ok(
-        match version.map_or(TableKind::Numeric, |version| table_kind(&version.values)) {
+        // Each row records its own failure: a lookup or a value of the wrong kind.
+        match cells.map_or(TableKind::Numeric, table_kind) {
             TableKind::Integer => {
                 let mut values = filled_rows(len, 0)?;
                 for row in live.rows() {
@@ -8230,6 +8288,9 @@ fn lookup_parameter_dense<N: DenseNum>(
                 let mut values = filled_rows(len, empty_text())?;
                 for row in live.rows() {
                     match lookup(row) {
+                        Ok(ScalarValue::Text(text)) if pin.is_some() => {
+                            values[row] = Arc::from(text.as_str());
+                        }
                         // The compiled table's shared text for the same key.
                         Ok(ScalarValue::Text(_)) => {
                             if let Some(text) = index_at(keys, row)
