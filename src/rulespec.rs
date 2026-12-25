@@ -2712,7 +2712,16 @@ pub(crate) fn is_relation_entity_kind_label(value: &str) -> bool {
 }
 
 pub fn lower_rulespec_str(source: &str) -> Result<ProgramSpec, RuleSpecError> {
-    let outcome = lower_rulespec_str_with_options(source, RuleSpecLoweringOptions::default())?;
+    // This convenience API historically treats an unreadable discriminator
+    // as missing. Keep that contract here while the compiler and the options
+    // API retain the original YAML diagnostic.
+    let outcome = match lower_rulespec_str_with_options(source, RuleSpecLoweringOptions::default())
+    {
+        Err(RuleSpecError::Yaml(_)) if has_rulespec_format(source).is_err() => {
+            return Err(RuleSpecError::MissingDiscriminator);
+        }
+        result => result?,
+    };
     emit_rule_spec_diagnostics(&outcome.diagnostics);
     Ok(outcome.program)
 }
