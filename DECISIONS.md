@@ -4,27 +4,25 @@ Short decision log for architecture choices. Publicly and internally, this is
 the Axiom Rules Engine; the Rust crate and executable are `axiom-rules-engine`. One
 entry per decision, most recent first.
 
-## 2026-12-24 — A record under the wrong relation name is refused, and an unread one is reported
+## 2026-12-24 — Read bare numbers within decimal precision
 
-**Decision.** Under strict binding, check an empty read after combining direct
-and derived tuples where direct records are legal. Any record under the
-requested name exempts it, even for another household in another year.
-Otherwise look for records matching every
-bound ID and the period under another name with the same short name and arity.
-Match slot kinds in occurrence order, or positions when kinds are undeclared.
+**Decision.** Reread every module alongside YAML's tree. For bare floats in
+parameter cells, interval bounds and cells, and single-number formulas,
+compare the decimal parsed from the source with the decimal parsed from
+YAML's printed number. When the source parses and the results differ, apply
+the correction to that location in the typed rules. Equal values retain
+their artifact spelling. No YAML tag identifies a correction.
 
-**Why.** A wrong name can turn a count into a silent zero (#118). Refuse a
-match under a name that no formula reachable from the requested outputs reads.
-If both relations are reachable, keep their separate answers and report the
-empty read and its matching namesakes. Reachability includes untaken branches
-and all versions. Only a valid RuleSpec module target qualifies a short name.
+**Why.** YAML reads a number with a point or an exponent as an `f64`, so
+`1234567890123456.75` compiled to `1234567890123456.8` without a word (#80), where
+a program supplied directly refuses such a number. Refusing would stop modules
+whose numbers are exact, and storing every number as written would change
+artifacts for spelling alone (`0.10` for `0.1`).
 
-**Consequences.** `EvalError` gains `MisnamedRelation`. `ExecutionMetadata`
-gains `empty_relation_matches` and `unread_relations`. The latter reports
-formula reachability only, since records can still identify member instances.
-Lenient binding skips the name check and can run in fast mode. Atoms, `exists`
-and path sources require strict binding. Dense still refuses a batch missing a
-relation its plan reads.
+**Consequences.** As with quoted decimals, the coefficient fits in 96 bits
+(up to `79228162514264337593543950335`) and the scale is at most 28.
+Excess digits can round even before the 28th fractional place. A Rust caller
+that deserializes a `RulesDocument` directly still gets YAML's number.
 
 ## 2026-12-24 — A compile lists the inputs nothing declares
 
@@ -1672,3 +1670,25 @@ accept and preserve the typed optional record. Unknown or malformed nested
 fields remain errors. The additive inert metadata does not require an artifact
 version bump; axiom-encode continues to own allowed statuses, path authority,
 and rationale-quality policy.
+
+## 2026-12-24 — A record under the wrong relation name is refused, and an unread one is reported
+
+**Decision.** Under strict binding, check an empty read after combining direct
+and derived tuples where direct records are legal. Any record under the
+requested name exempts it, even for another household in another year.
+Otherwise look for records matching every
+bound ID and the period under another name with the same short name and arity.
+Match slot kinds in occurrence order, or positions when kinds are undeclared.
+
+**Why.** A wrong name can turn a count into a silent zero (#118). Refuse a
+match under a name that no formula reachable from the requested outputs reads.
+If both relations are reachable, keep their separate answers and report the
+empty read and its matching namesakes. Reachability includes untaken branches
+and all versions. Only a valid RuleSpec module target qualifies a short name.
+
+**Consequences.** `EvalError` gains `MisnamedRelation`. `ExecutionMetadata`
+gains `empty_relation_matches` and `unread_relations`. The latter reports
+formula reachability only, since records can still identify member instances.
+Lenient binding skips the name check and can run in fast mode. Atoms, `exists`
+and path sources require strict binding. Dense still refuses a batch missing a
+relation its plan reads.

@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 import yaml
 
@@ -61,6 +61,11 @@ FORMULA_KEYWORDS = {
     "to",
     "true",
 }
+# The bare words `serde_yaml` reads as booleans. PyYAML reads others too.
+YAML_BOOLEANS = {"FALSE", "False", "TRUE", "True", "false", "true"}
+# `MAX_FORMULA_DEPTH` in src/formula.rs. A literal is one level, so the engine
+# reads at most one pair of parentheses fewer around it.
+MAX_FORMULA_DEPTH = 128
 BOOLEAN_KEYWORDS = {"False", "True", "false", "true"}
 COMPARISONS = ("<", ">", "<=", ">=", "==", "!=")
 PREDICATE_TERMS = {"anchor", "candidate"}
@@ -173,6 +178,35 @@ class _FormulaScope:
     terms: set[str]
 
 
+@dataclass
+class _DeclaredNames:
+    """The names rules declare, by how a formula reads them
+    (`parameter_classes` in src/rulespec.rs)."""
+
+    parameters: set[str] = field(default_factory=set)
+    derived: set[str] = field(default_factory=set)
+    relations: set[str] = field(default_factory=set)
+    tables: set[str] = field(default_factory=set)
+
+    def add(self, other: _DeclaredNames) -> None:
+        self.parameters |= other.parameters
+        self.derived |= other.derived
+        self.relations |= other.relations
+        self.tables |= other.tables
+
+
+@dataclass(frozen=True)
+class _Module:
+    """What discovery keeps of a RuleSpec file. ``concepts`` starts with the
+    module's own record and leaves out its inputs, which depend on what the
+    module imports."""
+
+    concepts: list[ConceptRecord]
+    imports: tuple[str, ...]
+    formulas: list[tuple[dict[str, Any], list[_ParsedFormula]]]
+    names: _DeclaredNames
+
+
 @dataclass(frozen=True)
 class ConceptRecord:
     """One public concept ID discovered from a RuleSpec repo."""
@@ -225,11 +259,14 @@ def discover_concepts(
     roots: Iterable[str | Path],
 ) -> list[ConceptRecord]:
     """Discover concepts under explicit canonical country checkouts."""
-    concepts: dict[str, ConceptRecord] = {}
+    modules: dict[str, _Module] = {}
     for root_path, country in _canonical_country_roots(roots):
         for path in _discover_rulespec_files(root_path, country):
-            for concept in _concepts_from_rulespec_file(root_path, path):
-                concepts.setdefault(concept.concept_id, concept)
+            modules[_base_concept_id(root_path, path)] = _read_module(root_path, path)
+    concepts: dict[str, ConceptRecord] = {}
+    for base_id, module in modules.items():
+        for concept in [*module.concepts, *_input_concepts(base_id, modules)]:
+            concepts.setdefault(concept.concept_id, concept)
     return sorted(concepts.values(), key=lambda concept: concept.concept_id)
 
 
@@ -427,10 +464,13 @@ def _require_exact_component_spelling(path: Path) -> None:
 
 
 def _discover_rulespec_files(root: Path, country: str) -> list[Path]:
-    for content_root in FILESYSTEM_ROOTS:
+    # `validate_country_root` in src/rulespec.rs allows a root-level `programs/`,
+    # which holds the program specs `axiom-compose` reads, and no other content.
+    for content_root in ATOMIC_ROOTS:
         root_level = root / content_root
         if root_level.exists() or root_level.is_symlink():
             raise ValueError(f"root-level content is forbidden: {root_level}")
+    _validate_root_programs(root / "programs")
 
     files: list[Path] = []
     jurisdiction_count = 0
@@ -468,9 +508,7 @@ def _discover_rulespec_files(root: Path, country: str) -> list[Path]:
                 raise ValueError(f"content root must be a directory: {base}")
             _require_exact_component_spelling(base)
             content_root_count += 1
-            for path in base.rglob("*"):
-                if path.is_symlink():
-                    raise ValueError(f"symlink is forbidden: {path}")
+            for path, is_dir in _content_tree(base):
                 for component in path.relative_to(base).parts:
                     if any(character.isspace() for character in component) or any(
                         character in "#:\"'\\" for character in component
@@ -478,10 +516,8 @@ def _discover_rulespec_files(root: Path, country: str) -> list[Path]:
                         raise ValueError(
                             f"non-canonical RuleSpec path component {component!r}: {path}"
                         )
-                if path.is_dir():
+                if is_dir:
                     continue
-                if not path.is_file():
-                    raise ValueError(f"special path is forbidden: {path}")
                 if path.suffix.lower() in {".yaml", ".yml"} and path.suffix != ".yaml":
                     raise ValueError(f"YAML files must use exact .yaml: {path}")
                 if path.suffix == ".yaml" and Path(path.stem).suffix.lower() in {
@@ -503,11 +539,55 @@ def _discover_rulespec_files(root: Path, country: str) -> list[Path]:
     return sorted(files)
 
 
+def _validate_root_programs(programs: Path) -> None:
+    """Check a root-level `programs/` as the engine does: a real directory with
+    only real directories and regular files in it, all with UTF-8 names.
+    Discovery reads none of it."""
+    if programs.is_symlink():
+        raise ValueError(f"symlink is forbidden: {programs}")
+    if not programs.exists():
+        return
+    if not programs.is_dir():
+        raise ValueError(f"program root must be a directory: {programs}")
+    for path, _ in _content_tree(programs):
+        if any("\ud800" <= character <= "\udfff" for character in path.name):
+            raise ValueError(f"non-UTF-8 path is forbidden: {path!r}")
+
+
+def _content_tree(base: Path) -> Iterator[tuple[Path, bool]]:
+    """Every path below ``base``, and whether it is a directory. A symlink, a
+    special file or a directory that cannot be read is an error, as in
+    `validate_content_tree` in src/rulespec.rs (``Path.rglob`` skips the last)."""
+    pending = [base]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                found = [
+                    (
+                        directory / entry.name,
+                        entry.is_symlink(),
+                        entry.is_dir(follow_symlinks=False),
+                        entry.is_file(follow_symlinks=False),
+                    )
+                    for entry in entries
+                ]
+        except OSError as error:
+            raise ValueError(f"cannot read {directory}: {error}") from error
+        for path, is_symlink, is_dir, is_file in found:
+            if not is_dir and not is_file:
+                kind = "symlink" if is_symlink else "special path"
+                raise ValueError(f"{kind} is forbidden: {path}")
+            if is_dir:
+                pending.append(path)
+            yield path, is_dir
+
+
 def _is_rulespec_file(path: Path) -> bool:
     return path.is_file() and not path.name.endswith(".test.yaml")
 
 
-def _concepts_from_rulespec_file(root: Path, path: Path) -> list[ConceptRecord]:
+def _read_module(root: Path, path: Path) -> _Module:
     document = _load_yaml_mapping(path)
     base_id = _base_concept_id(root, path)
     _validate_atomic_document(document, base_id, path)
@@ -533,20 +613,66 @@ def _concepts_from_rulespec_file(root: Path, path: Path) -> list[ConceptRecord]:
                 continue
             concepts.append(_rule_concept(base_id, source_file, module_concept.citation, rule))
 
-    for input_name in sorted(_infer_input_names(rules)):
-        concepts.append(
-            ConceptRecord(
-                concept_id=f"{base_id}#input.{input_name}",
-                label=_humanize(input_name),
-                kind="input",
-                status="inferred",
-                source_file=source_file,
-                citation=module_concept.citation,
-                aliases=(input_name,),
-            )
-        )
+    formulas = _parse_rules(rules)
+    return _Module(
+        concepts=concepts,
+        # An import may name one rule, but the engine loads the whole module.
+        imports=tuple(
+            target.partition("#")[0] for target in document.get("imports") or ()
+        ),
+        formulas=formulas,
+        names=_declared_names(formulas),
+    )
 
-    return concepts
+
+def _input_concepts(base_id: str, modules: dict[str, _Module]) -> list[ConceptRecord]:
+    module = modules[base_id]
+    module_concept = module.concepts[0]
+    inputs = _formula_input_names(module.formulas, _names_in_scope(base_id, modules))
+    # The `indexed_by` label of a parameter, with or without table values, stays
+    # a request name of its own module even
+    # when an import declares the name (`input_catalog` in src/model.rs), so a
+    # read of it counts as it would without the import.
+    labels = {
+        rule.get("indexed_by")
+        for rule, _ in module.formulas
+        if rule.get("indexed_by") and rule.get("name") in module.names.parameters
+    }
+    if labels:
+        inputs |= labels & _formula_input_names(module.formulas, module.names)
+    return [
+        ConceptRecord(
+            concept_id=f"{base_id}#input.{input_name}",
+            label=_humanize(input_name),
+            kind="input",
+            status="inferred",
+            source_file=module_concept.source_file,
+            citation=module_concept.citation,
+            aliases=(input_name,),
+        )
+        for input_name in sorted(inputs)
+    ]
+
+
+def _names_in_scope(base_id: str, modules: dict[str, _Module]) -> _DeclaredNames:
+    """The names a module and everything it imports declare. The engine merges
+    a module's imports, and theirs, before it lowers any formula
+    (`load_rulespec_document_from_source` in src/rulespec.rs).
+
+    An import that no root holds adds no name, so what a formula reads from it
+    still counts as an input. The engine refuses such a module.
+    """
+    names = _DeclaredNames()
+    seen: set[str] = set()
+    pending = [base_id]
+    while pending:
+        target = pending.pop()
+        if target in seen or target not in modules:
+            continue
+        seen.add(target)
+        names.add(modules[target].names)
+        pending.extend(modules[target].imports)
+    return names
 
 
 def _rule_concept(
@@ -584,42 +710,59 @@ def _rule_concept(
     )
 
 
-def _infer_input_names(rules: Any) -> set[str]:
-    """The inputs a module's formulas read, by the names the lowering gives
-    them (`lower_module` and `lower_judgment_formula` in src/formula.rs).
-
-    This module's own rules are all it knows, so a name only an imported module
-    declares counts as an input. A formula the parser refuses has no reads to
-    follow, so every undeclared name it does not call counts.
-    """
+def _parse_rules(rules: Any) -> list[tuple[dict[str, Any], list[_ParsedFormula]]]:
+    """Each rule of a module, with its formulas parsed."""
     if not isinstance(rules, list):
-        return set()
-    formulas = [
+        return []
+    return [
         (rule, [_parse_formula(formula) for formula in _version_formulas(rule)])
         for rule in rules
         if isinstance(rule, dict)
     ]
-    # The classes `parameter_classes` in src/rulespec.rs gives names. A source
-    # relation is a record no formula reads by name, so its name reads an input.
-    parameters: set[str] = set()
-    derived: set[str] = set()
-    relations: set[str] = set()
-    tables: set[str] = set()
+
+
+def _declared_names(
+    formulas: list[tuple[dict[str, Any], list[_ParsedFormula]]],
+) -> _DeclaredNames:
+    """The classes `parameter_classes` in src/rulespec.rs gives names. A source
+    relation is a record no formula reads by name, so its name reads an input."""
+    names = _DeclaredNames()
     for rule, parsed in formulas:
         match rule.get("kind"):
             case "interval_table":
-                tables.add(rule.get("name"))
+                names.tables.add(rule.get("name"))
             case "data_relation" | "derived_relation":
-                relations.add(rule.get("name"))
+                names.relations.add(rule.get("name"))
             case "parameter" | "derived":
                 if _is_parameter_table(rule) or (
                     not rule.get("entity")
                     and all(isinstance(formula.expr, _Lit) for formula in parsed)
                 ):
-                    parameters.add(rule.get("name"))
+                    names.parameters.add(rule.get("name"))
                 else:
-                    derived.add(rule.get("name"))
-    declared = parameters | derived | relations | tables
+                    names.derived.add(rule.get("name"))
+    return names
+
+
+def _infer_input_names(rules: Any) -> set[str]:
+    """The inputs of a module that imports nothing."""
+    formulas = _parse_rules(rules)
+    return _formula_input_names(formulas, _declared_names(formulas))
+
+
+def _formula_input_names(
+    formulas: list[tuple[dict[str, Any], list[_ParsedFormula]]],
+    names: _DeclaredNames,
+) -> set[str]:
+    """The inputs a module's formulas read, by the names the lowering gives
+    them (`lower_module` and `lower_judgment_formula` in src/formula.rs).
+
+    ``names`` are the ones the module and its imports declare. A formula the
+    parser refuses has no reads to follow, so every undeclared name it does not
+    call counts.
+    """
+    parameters, derived, relations = names.parameters, names.derived, names.relations
+    declared = parameters | derived | relations | names.tables
 
     # Formulas lower only from these rules: a table lowers to its values, and
     # only a derived relation has a predicate.
@@ -670,12 +813,44 @@ def _parse_formula(formula: Any) -> _ParsedFormula:
     elif isinstance(formula, (bool, int)):
         formula = str(formula)
     tokens = _formula_tokens(formula) if isinstance(formula, str) else []
-    parser = _FormulaParser(tokens)
+    parser = _FormulaParser(_without_outer_parentheses(tokens))
     try:
         expr = parser.parse_formula()
     except (_FormulaRefused, RecursionError):
         expr = None
     return _ParsedFormula(tokens, expr, parser.variables)
+
+
+def _without_outer_parentheses(tokens: list[str]) -> list[str]:
+    """Strip outer pairs and collapse repeated grouping inside arguments.
+    Recursing into each pair would exhaust Python's stack before the engine's
+    depth limit. Leave over-limit outer groups for the existing fallback.
+    """
+    opened: list[int] = []
+    closes: dict[int, int] = {}
+    for position, token in enumerate(tokens):
+        if token == "(":
+            opened.append(position)
+        elif token == ")" and opened:
+            closes[opened.pop()] = position
+    pairs = 0
+    while closes.get(pairs) == len(tokens) - 1 - pairs:
+        pairs += 1
+    if pairs >= MAX_FORMULA_DEPTH:
+        return tokens
+    # Inside an argument leave one grouping pair, so (a + b) * c and
+    # (a, b) keep their meaning. Never start at a call's own opening.
+    redundant: set[int] = set()
+    for start, end in closes.items():
+        if (
+            start > 0
+            and tokens[start - 1] in ("(", ",")
+            and closes.get(start + 1) == end - 1
+        ):
+            redundant.update((start, end))
+    if not redundant:
+        return tokens[pairs : len(tokens) - pairs]
+    return [tokens[i] for i in range(pairs, len(tokens) - pairs) if i not in redundant]
 
 
 def _formula_inputs(
@@ -903,9 +1078,12 @@ class _FormulaParser:
     def parse_call(self, function: str) -> _Call:
         arguments: list[_Expr] = []
         if not self.take(")"):
-            arguments.append(self.parse_expr())
-            while self.take(","):
+            try:
                 arguments.append(self.parse_expr())
+                while self.take(","):
+                    arguments.append(self.parse_expr())
+            except RecursionError as error:
+                raise ValueError("Formula argument exceeds parser depth") from error
             self.expect(")")
         if function == "exists" and arguments and isinstance(arguments[0], _Call):
             self.variables.update(
@@ -960,12 +1138,16 @@ def _read_inputs(
         case _Op(operands, is_judgment):
             for operand in operands:
                 _read_inputs(operand, scope, inputs, is_judgment)
-        case _Call(function, arguments):
-            _read_call(function, arguments, scope, inputs)
-        case _MethodCall(arguments):
-            # The value looked up, then column names as literals.
-            for argument in arguments:
-                _read_inputs(argument, scope, inputs)
+        case _Call() | _MethodCall():
+            try:
+                if isinstance(expr, _Call):
+                    _read_call(expr.function, expr.arguments, scope, inputs)
+                else:
+                    # The value looked up, then column names as literals.
+                    for argument in expr.arguments:
+                        _read_inputs(argument, scope, inputs)
+            except RecursionError as error:
+                raise ValueError("Formula argument exceeds input discovery depth") from error
         case _Cond(branches, else_expr):
             for condition, then_expr in branches:
                 _read_inputs(condition, scope, inputs, True)
@@ -1009,9 +1191,28 @@ def _read_by_name(name: str, scope: _FormulaScope, inputs: set[str]) -> None:
         inputs.add(name)
 
 
+class _RuleSpecLoader(yaml.SafeLoader):
+    """`yaml.SafeLoader`, but it reads an `indexed_by` label as the engine does
+    (`deserialize_optional_string_like` in src/rulespec.rs): a null is no label,
+    `TRUE` is the text `true`, and a bare `on`, `off`, `yes` or `no` is a word.
+    Any other label keeps its spelling."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        mapping = super().construct_mapping(node, deep=deep)
+        for key, value in node.value:
+            if key.value == "indexed_by":
+                label = value.value
+                if value.tag == "tag:yaml.org,2002:null":
+                    label = None
+                elif value.tag == "tag:yaml.org,2002:bool" and label in YAML_BOOLEANS:
+                    label = label.lower()
+                mapping["indexed_by"] = label
+        return mapping
+
+
 def _load_yaml_mapping(path: Path) -> dict[str, Any]:
     try:
-        payload = yaml.safe_load(path.read_text())
+        payload = yaml.load(path.read_text(), Loader=_RuleSpecLoader)
     except (OSError, yaml.YAMLError) as error:
         raise ValueError(f"invalid RuleSpec YAML {path}: {error}") from error
     if not isinstance(payload, dict):
@@ -1124,6 +1325,11 @@ def _validate_rule_shapes(rules: Any, path: Path) -> None:
             raise ValueError(f"rules[{index}] must be a mapping: {path}")
         if not isinstance(rule.get("name"), str) or not rule["name"]:
             raise ValueError(f"rules[{index}] requires a nonempty name: {path}")
+        if isinstance(rule.get("indexed_by"), list):
+            raise ValueError(
+                f"rule {rule['name']!r} must have one name as its indexed_by, "
+                f"not a list or mapping: {path}"
+            )
         kind = rule.get("kind")
         if kind not in supported:
             raise ValueError(f"rules[{index}] has missing or unsupported kind: {path}")
