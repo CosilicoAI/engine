@@ -53,7 +53,10 @@ processes queries and their outputs in request order.
 - **Member outputs are evaluated per instance.** When input records give the
   query id a single kind and a requested rule belongs to another entity kind,
   Explain tries each other id identified with the rule's kind by an input
-  record or relation slot covering the entire query period.
+  record or relation slot for any part of the query period, so a person who
+  moves in on January 15 is tried for January. A record of an input that a rule
+  reads with `input_for_year` identifies its id in every period. An id whose
+  other records all lie outside the period is not tried, and is in neither list.
   Entity-free rules are exempt. An id used for two kinds is a member of each.
   Both kinds read inputs by slot name and id. If only TaxUnit `p2` supplies
   `pay = 999`, a Person rule reading `pay` at `p2` also sees 999. Use distinct

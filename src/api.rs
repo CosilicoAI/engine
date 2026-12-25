@@ -100,14 +100,14 @@ pub struct ExecutionQuery {
     /// Rules and parameters to answer at `entity_id`. A member output is a
     /// rule whose entity differs from the one kind the input records give
     /// `entity_id` (a `Person` rule asked at a `Household` id with household
-    /// records). Explain evaluates it at every other id of the rule's kind
-    /// identified by inputs or relations covering the query period. Member
-    /// values are in `instance_trace`,
-    /// not in `outputs`. A member missing an input is in
-    /// `undetermined_instances`, and any other error fails the request. When
-    /// no member answers, the output keeps its ordinary meaning and is
-    /// evaluated at `entity_id`. A successful ordinary answer retains the
-    /// missing facts for those members.
+    /// records). Explain evaluates it at every other id that an input record
+    /// or relation of any part of the query period gives the rule's kind. A
+    /// record of an input that a rule reads by a named year counts in every
+    /// period. Member values are in `instance_trace`, not in `outputs`. A
+    /// member missing an input is in `undetermined_instances`, and any other
+    /// error fails the request. When no member answers, the output keeps its
+    /// ordinary meaning and is evaluated at `entity_id`. A successful ordinary
+    /// answer retains the missing facts for those members.
     pub outputs: Vec<String>,
     /// Decision/assessment time: the date the determination is made, as
     /// opposed to `period`, which is valid time — the benefit period the law
@@ -594,9 +594,12 @@ fn query_entity_kinds(
 /// the query's id.
 ///
 /// A member output is evaluated at every other id of its kind, from the input
-/// records and relation slots covering the query period. A member with no facts
-/// is still found (and undetermined when its rule needs one). An id used for
-/// two kinds is a member of each. When no member answers, `execute_explain`
+/// records and relation slots that overlap the query period, so a member who
+/// joins or leaves during it is found, and one of another year is not. A rule
+/// reads an annual fact by the year it names (`input_for_year`), so a record
+/// of one is evidence in every period. A member with no facts is still found
+/// (and undetermined when its rule needs one). An id used for two kinds is a
+/// member of each. When no member answers, `execute_explain`
 /// evaluates the output at the query's id after all, so a request that fails
 /// without member outputs still fails.
 struct MemberOutputs {
@@ -640,12 +643,14 @@ impl MemberOutputs {
         for input in &dataset.inputs {
             let kind = canonical(&input.entity);
             let ids = ids_by_kind.entry(kind.clone()).or_default();
+            let (start, end) = if program.selected_year_inputs.contains_key(&input.name) {
+                (NaiveDate::MIN, NaiveDate::MAX)
+            } else {
+                (input.interval.start, input.interval.end)
+            };
             ids.entry(input.entity_id.clone())
                 .or_default()
-                .push(Interval {
-                    start: input.interval.start,
-                    end: input.interval.end,
-                });
+                .push(Interval { start, end });
             note_kind(&mut input_kinds, &input.entity_id, kind);
         }
         for record in &dataset.relations {
@@ -712,7 +717,7 @@ impl MemberOutputs {
     ) -> impl Iterator<Item = &'a String> {
         let ids = self.ids_by_kind.get(kind).into_iter().flatten();
         ids.filter(move |(id, intervals)| {
-            *id != query_id && intervals.iter().any(|i| i.contains_period(period))
+            *id != query_id && intervals.iter().any(|i| i.overlaps_period(period))
         })
         .map(|(id, _)| id)
     }

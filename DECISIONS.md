@@ -29,8 +29,9 @@ that deserializes a `RulesDocument` directly still gets YAML's number.
 **Decision.** When a member output reaches an input the dataset does not give,
 `undetermined_instances` names the member and the input. A judgment also lists
 the member in `instance_trace` with the outcome `undetermined`. An id that the
-dataset uses for two kinds is a member of each for which an input record or
-relation covers the query period. If no member answers, the rule runs at the
+dataset uses for two kinds is a member of each. An input record or relation makes
+its id a member when it overlaps the query period, and in every period when a rule
+reads the input by a named year. If no member answers, the rule runs at the
 query id. A successful ordinary answer keeps the members' missing facts and
 any undetermined judgment nodes. The two kinds share inputs because lookup
 uses the slot name and id regardless of the record's entity label.

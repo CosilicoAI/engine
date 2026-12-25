@@ -71,6 +71,11 @@ impl Interval {
     pub fn contains_period(&self, period: &Period) -> bool {
         self.start <= period.start && self.end >= period.end
     }
+
+    /// Whether some day is in both. Each includes its end.
+    pub fn overlaps_period(&self, period: &Period) -> bool {
+        self.start <= period.end && self.end >= period.start
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -226,6 +226,44 @@ fn historical_records_and_relations_do_not_add_members() {
     );
 }
 
+/// `p2` moves in on January 15, so no record of `p2` covers the month. The
+/// records of `gone` end before it, and those of `later` start after it.
+#[test]
+fn a_member_who_moves_in_during_the_period_is_shown() {
+    let from = |mut record: Value, start: &str, end: &str| {
+        record["interval"] = json!({"start": start, "end": end});
+        record
+    };
+    let mut facts = vec![answer("p1", true)];
+    let mut relations = vec![decision("p1", "h1")];
+    for (person, start, end) in [
+        ("p2", "2026-01-15", "2026-02-01"),
+        ("gone", "2025-01-01", "2025-12-31"),
+        ("later", "2026-02-02", "2026-12-31"),
+    ] {
+        facts.push(from(answer(person, true), start, end));
+        relations.push(from(decision(person, "h1"), start, end));
+    }
+    let result = run(&facts, &relations, &["in_unit", "total"]).unwrap();
+    let rule = |field: &str, name: &str| result[field][format!("{MODULE}#{name}")].clone();
+    let members = rule("instance_trace", "in_unit");
+    assert_eq!(members["p1"]["outcome"], "holds");
+    assert_eq!(members["p2"]["outcome"], "undetermined");
+    assert_eq!(members.as_object().unwrap().len(), 2, "{members}");
+    assert_eq!(
+        rule("undetermined_instances", "in_unit"),
+        json!({"p2": {"input": format!("{MODULE}#input.prepares_meals_with_household"),
+            "entity_id": "p2", "start": "2026-01-01", "end": "2026-02-01"}})
+    );
+    // A rule that needs no fact of `p2` answers there, and `p1` lacks one.
+    let totals = rule("instance_trace", "total");
+    assert_eq!(totals["p2"]["value"]["value"], "0", "{totals}");
+    assert_eq!(totals.as_object().unwrap().len(), 1, "{totals}");
+    let lacks = rule("undetermined_instances", "total");
+    assert_eq!(lacks["p1"]["entity_id"], "h1", "{lacks}");
+    assert_eq!(lacks.as_object().unwrap().len(), 1, "{lacks}");
+}
+
 #[test]
 fn ordinary_amount_keeps_the_missing_household_fact() {
     let result = run(&[], &[decision("p2", "k")], &["total"]).unwrap();
