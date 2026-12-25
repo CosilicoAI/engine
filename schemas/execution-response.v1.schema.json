@@ -446,19 +446,29 @@
       "type": "string"
     },
     "MissingFact": {
-      "description": "The first input an evaluation reached that no record gives. Others can be\nmissing too.",
+      "description": "The first fact an evaluation reached that no record gives: an `input`, or\nthe related entity through `relation` that `only`, a minimum or a maximum\nneeds. The evaluation stops there, so others can be missing too.",
       "properties": {
         "end": {
           "format": "date",
           "type": "string"
         },
         "entity_id": {
-          "description": "The entity the input is about, which can be another than the member.",
+          "description": "The entity the fact is about, which can be another than the member.",
           "type": "string"
         },
         "input": {
           "description": "The name a dataset gives the input.",
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relation": {
+          "description": "The relation in which the entity has no related entity in the period.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "start": {
           "format": "date",
@@ -466,7 +476,6 @@
         }
       },
       "required": [
-        "input",
         "entity_id",
         "start",
         "end"
@@ -684,7 +693,7 @@
             },
             "type": "object"
           },
-          "description": "The members a member output cannot be decided for, because its\nevaluation there reached an input the dataset does not give: public rule\nkey -> entity id -> that input. Such a member is neither in nor out. A\njudgment lists it in `instance_trace` too, as `undetermined`. These facts\nremain when no member answers and the ordinary output succeeds.\nOmitted when empty.",
+          "description": "The members a member output cannot be decided for, because its\nevaluation there reached a fact the dataset does not give: public rule\nkey -> entity id -> that fact. A judgment lists such a member in\n`instance_trace` too, as `undetermined`. These facts remain when no\nmember answers and the ordinary output succeeds. Omitted when empty.",
           "type": "object"
         }
       },

@@ -103,14 +103,15 @@ pub struct ExecutionQuery {
     /// Rules and parameters to answer at `entity_id`. A member output is a
     /// rule whose entity differs from the one kind the input records give
     /// `entity_id` (a `Person` rule asked at a `Household` id with household
-    /// records). Explain evaluates it at every other id that an input record
-    /// or relation of any part of the query period gives the rule's kind. A
-    /// record of an input that a rule reads by a named year counts in every
-    /// period. Member values are in `instance_trace`, not in `outputs`. A
-    /// member missing an input is in `undetermined_instances`, and any other
-    /// error fails the request. When no member answers, the output keeps its
-    /// ordinary meaning and is evaluated at `entity_id`. A successful ordinary
-    /// answer retains the missing facts for those members.
+    /// records). Explain evaluates it at every id in the dataset that an input
+    /// record or relation of any part of the query period gives the rule's
+    /// kind. A record of an input that a rule reads by a named year counts in
+    /// every period. Member values are in `instance_trace`, not in `outputs`.
+    /// A member missing an input or a related entity is in
+    /// `undetermined_instances`, and any other error fails the request. When
+    /// no id of the kind answers, in the period or outside it, the output
+    /// keeps its ordinary meaning and is evaluated at `entity_id`, beside
+    /// what the members lack.
     pub outputs: Vec<String>,
     /// Decision/assessment time: the date the determination is made, as
     /// opposed to `period`, which is valid time — the benefit period the law
@@ -172,23 +173,27 @@ pub struct QueryResult {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub instance_trace: BTreeMap<String, BTreeMap<String, DerivedTraceNode>>,
     /// The members a member output cannot be decided for, because its
-    /// evaluation there reached an input the dataset does not give: public rule
-    /// key -> entity id -> that input. Such a member is neither in nor out. A
-    /// judgment lists it in `instance_trace` too, as `undetermined`. These facts
-    /// remain when no member answers and the ordinary output succeeds.
-    /// Omitted when empty.
+    /// evaluation there reached a fact the dataset does not give: public rule
+    /// key -> entity id -> that fact. A judgment lists such a member in
+    /// `instance_trace` too, as `undetermined`. These facts remain when no
+    /// member answers and the ordinary output succeeds. Omitted when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub undetermined_instances: BTreeMap<String, BTreeMap<String, MissingFact>>,
 }
 
-/// The first input an evaluation reached that no record gives. Others can be
-/// missing too.
+/// The first fact an evaluation reached that no record gives: an `input`, or
+/// the related entity through `relation` that `only`, a minimum or a maximum
+/// needs. The evaluation stops there, so others can be missing too.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MissingFact {
     /// The name a dataset gives the input.
-    pub input: String,
-    /// The entity the input is about, which can be another than the member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// The relation in which the entity has no related entity in the period.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<String>,
+    /// The entity the fact is about, which can be another than the member.
     pub entity_id: String,
     pub start: NaiveDate,
     pub end: NaiveDate,
@@ -603,6 +608,45 @@ fn request_input_name(slot: String, catalog: &BTreeMap<String, Vec<String>>) -> 
     }
 }
 
+/// What `error` says the dataset lacks, or none for an error of another sort.
+fn missing_fact(error: &EvalError, catalog: &BTreeMap<String, Vec<String>>) -> Option<MissingFact> {
+    let (input, relation, entity_id, start, end) = match error {
+        EvalError::MissingInput {
+            name,
+            entity_id,
+            period_start,
+            period_end,
+        } => {
+            let input = request_input_name(name.clone(), catalog);
+            (Some(input), None, entity_id, period_start, period_end)
+        }
+        EvalError::MissingRelation {
+            relation,
+            entity_id,
+            period_start,
+            period_end,
+        }
+        | EvalError::EmptyRelatedAggregate {
+            relation,
+            entity_id,
+            period_start,
+            period_end,
+            ..
+        } => {
+            let relation = Some(relation.clone());
+            (None, relation, entity_id, period_start, period_end)
+        }
+        _ => return None,
+    };
+    Some(MissingFact {
+        input,
+        relation,
+        entity_id: entity_id.clone(),
+        start: *start,
+        end: *end,
+    })
+}
+
 /// Each query evaluates its output rules on its `entity_id`, so that id has
 /// each rule's entity kind. Entity-free (`Scalar`) rules and parameters say
 /// nothing about the id, and neither does a member output, which is
@@ -647,13 +691,13 @@ fn query_entity_kinds(
 /// ambiguous id all keep the ordinary meaning, so the rule is evaluated at
 /// the query's id.
 ///
-/// A member output is evaluated at every other id of its kind, from the input
+/// A member output is evaluated at every id of its kind, from the input
 /// records and relation slots that overlap the query period, so a member who
 /// joins or leaves during it is found, and one of another year is not. A rule
 /// reads an annual fact by the year it names (`input_for_year`), so a record
 /// of one is evidence in every period. A member with no facts is still found
 /// (and undetermined when its rule needs one). An id used for two kinds is a
-/// member of each. When no member answers, `execute_explain`
+/// member of each. When no id of the kind answers, `execute_explain`
 /// evaluates the output at the query's id after all, so a request that fails
 /// without member outputs still fails.
 struct MemberOutputs {
@@ -715,7 +759,13 @@ impl MemberOutputs {
                 continue;
             };
             for (entity_id, entity) in record.tuple.iter().zip(slots) {
-                let ids = ids_by_kind.entry(canonical(entity)).or_default();
+                let kind = canonical(entity);
+                // Lenient binding keeps a tuple that contradicts an id's
+                // inputs. It gives the id no second kind.
+                if matches!(input_kinds.get(entity_id), Some(Some(known)) if *known != kind) {
+                    continue;
+                }
+                let ids = ids_by_kind.entry(kind).or_default();
                 ids.entry(entity_id.clone()).or_default().push(Interval {
                     start: record.interval.start,
                     end: record.interval.end,
@@ -761,17 +811,31 @@ impl MemberOutputs {
             .map(String::as_str)
     }
 
-    /// The ids a member output of `kind` is evaluated at for a query at
-    /// `query_id`.
+    /// The ids a member output of `kind` is evaluated at in `period`. The query
+    /// id is none of them: its inputs give it another kind.
     fn ids_of<'a>(
         &'a self,
         kind: &str,
-        query_id: &'a str,
         period: &'a crate::model::Period,
     ) -> impl Iterator<Item = &'a String> {
         let ids = self.ids_by_kind.get(kind).into_iter().flatten();
+        ids.filter(|(_, intervals)| intervals.iter().any(|i| i.overlaps_period(period)))
+            .map(|(id, _)| id)
+    }
+
+    /// The ids that `kind` alone has and that no record gives it in `period`.
+    fn ids_outside<'a>(
+        &'a self,
+        kind: &'a str,
+        period: &'a crate::model::Period,
+    ) -> impl Iterator<Item = &'a String> {
+        let ids = self.ids_by_kind.get(kind).into_iter().flatten();
+        let others = move |id| {
+            let mut kinds = self.ids_by_kind.iter();
+            kinds.any(|(other, ids)| other != kind && ids.contains_key(id))
+        };
         ids.filter(move |(id, intervals)| {
-            *id != query_id && intervals.iter().any(|i| i.overlaps_period(period))
+            !intervals.iter().any(|i| i.overlaps_period(period)) && !others(*id)
         })
         .map(|(id, _)| id)
     }
@@ -981,6 +1045,7 @@ fn execute_explain(
         let period = query.period.to_model()?;
         let mut outputs = BTreeMap::new();
         let mut undetermined = BTreeMap::new();
+        let mut without_members = Vec::new();
         let mut trace_roots = Vec::new();
         let mut member_instances = Vec::new();
 
@@ -1037,47 +1102,59 @@ fn execute_explain(
                 period: period.clone(),
             };
             if let Some(kind) = members.entity_of(position, output_reference) {
+                let mut evaluate = |entity_id: &str| match semantics {
+                    DerivedSemantics::Scalar(_) => engine
+                        .evaluate_scalar(&output_name, entity_id, &period)
+                        .map(|_| ()),
+                    DerivedSemantics::Judgment(_) => engine
+                        .evaluate_judgment(&output_name, entity_id, &period)
+                        .map(|_| ()),
+                };
                 let mut answered = false;
                 let mut missing = BTreeMap::new();
-                for entity_id in members.ids_of(kind, &query.entity_id, &period) {
+                let mut unrelated = None;
+                for entity_id in members.ids_of(kind, &period) {
                     // Even an attempt that lacks an input can finish a rule
                     // at the query id before it fails.
                     member_instances.push(key(entity_id));
-                    let evaluated = match semantics {
-                        DerivedSemantics::Scalar(_) => engine
-                            .evaluate_scalar(&output_name, entity_id, &period)
-                            .map(|_| ()),
-                        DerivedSemantics::Judgment(_) => engine
-                            .evaluate_judgment(&output_name, entity_id, &period)
-                            .map(|_| ()),
+                    let Err(error) = evaluate(entity_id) else {
+                        answered = true;
+                        continue;
                     };
-                    match evaluated {
-                        Ok(()) => answered = true,
-                        // A member without the facts its rule reads has no
-                        // value, and the response says so; the other members
-                        // still answer.
-                        Err(EvalError::MissingInput {
-                            name,
-                            entity_id: subject,
-                            period_start,
-                            period_end,
-                        }) => {
-                            let fact = MissingFact {
-                                input: request_input_name(name, &input_catalog),
-                                entity_id: subject,
-                                start: period_start,
-                                end: period_end,
-                            };
-                            missing.insert(entity_id.clone(), fact);
-                        }
-                        Err(error) => return Err(error.into()),
+                    // A member without the facts its rule reads has no
+                    // value, and the response says so; the other members
+                    // still answer.
+                    let Some(fact) = missing_fact(&error, &input_catalog) else {
+                        return Err(error.into());
+                    };
+                    if fact.relation.is_some() {
+                        unrelated.get_or_insert(error);
                     }
+                    missing.insert(entity_id.clone(), fact);
                 }
                 if !missing.is_empty() {
                     undetermined.insert(output_key.clone(), (derived, semantics, missing));
                 }
+                // The query's id takes a member's place only when nobody has
+                // an answer, not when all who have one lie outside the period.
+                for entity_id in members.ids_outside(kind, &period) {
+                    if answered {
+                        break;
+                    }
+                    match evaluate(entity_id) {
+                        Ok(()) => {
+                            answered = true;
+                            without_members.push(output_key.clone());
+                        }
+                        Err(EvalError::MissingInput { .. }) => {}
+                        Err(error) => _ = unrelated.get_or_insert(error),
+                    }
+                }
                 if answered {
                     continue;
+                }
+                if let Some(error) = unrelated {
+                    return Err(error.into());
                 }
                 // No member answered, so the output keeps its ordinary
                 // meaning below: a request that member reading cannot answer
@@ -1127,6 +1204,9 @@ fn execute_explain(
             trace_roots,
             &member_instances,
         );
+        for rule in without_members {
+            instance_trace.entry(rule).or_default();
+        }
         let mut undetermined_instances = BTreeMap::new();
         for (rule, (derived, semantics, missing)) in undetermined {
             if matches!(semantics, DerivedSemantics::Judgment(_)) {
@@ -1153,7 +1233,7 @@ fn execute_explain(
     Ok(ExecutionResponse { metadata, results })
 }
 
-/// A judgment that a missing input left without an outcome. Its evaluation did
+/// A judgment that a missing fact left without an outcome. Its evaluation did
 /// not finish, so the node holds nothing it read.
 fn undetermined_node(derived: &crate::model::Derived, entity_id: &str) -> DerivedTraceNode {
     DerivedTraceNode::Judgment {

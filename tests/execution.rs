@@ -5985,7 +5985,8 @@ fn member_output_names_a_member_without_facts() {
     assert_eq!(instance_value(result, "person_income", "person-1"), "100");
     assert!(!result.instance_trace["person_income"].contains_key("person-2"));
     let lacks = &result.undetermined_instances["person_income"]["person-2"];
-    assert_eq!((&*lacks.input, &*lacks.entity_id), ("income", "person-2"));
+    assert_eq!(lacks.input.as_deref(), Some("income"));
+    assert_eq!(lacks.entity_id, "person-2");
 }
 
 /// An id the dataset never names has no known kind, so a rule asked at it

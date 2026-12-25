@@ -40,7 +40,7 @@
           "type": "string"
         },
         "outputs": {
-          "description": "Rules and parameters to answer at `entity_id`. A member output is a\nrule whose entity differs from the one kind the input records give\n`entity_id` (a `Person` rule asked at a `Household` id with household\nrecords). Explain evaluates it at every other id that an input record\nor relation of any part of the query period gives the rule's kind. A\nrecord of an input that a rule reads by a named year counts in every\nperiod. Member values are in `instance_trace`, not in `outputs`. A\nmember missing an input is in `undetermined_instances`, and any other\nerror fails the request. When no member answers, the output keeps its\nordinary meaning and is evaluated at `entity_id`. A successful ordinary\nanswer retains the missing facts for those members.",
+          "description": "Rules and parameters to answer at `entity_id`. A member output is a\nrule whose entity differs from the one kind the input records give\n`entity_id` (a `Person` rule asked at a `Household` id with household\nrecords). Explain evaluates it at every id in the dataset that an input\nrecord or relation of any part of the query period gives the rule's\nkind. A record of an input that a rule reads by a named year counts in\nevery period. Member values are in `instance_trace`, not in `outputs`.\nA member missing an input or a related entity is in\n`undetermined_instances`, and any other error fails the request. When\nno id of the kind answers, in the period or outside it, the output\nkeeps its ordinary meaning and is evaluated at `entity_id`, beside\nwhat the members lack.",
           "items": {
             "type": "string"
           },

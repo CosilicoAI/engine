@@ -23,6 +23,8 @@ rules:
      data_relation: {arity: 2, arguments: [Person, Household]}}
   - {name: projected, kind: derived, entity: Person, dtype: Boolean, period: Month,
      effective_from: 2026-01-01, formula: 'only_related(decision, refused)'}
+  - {name: most, kind: derived, entity: Person, dtype: Integer, period: Month,
+     effective_from: 2026-01-01, formula: max(decision.base)}
   - {name: member_of_household, kind: data_relation,
      data_relation: {arity: 2, arguments: [Person, Household]}}
   - {name: in_unit, kind: derived, entity: Person, dtype: Judgment, period: Month,
@@ -224,10 +226,14 @@ fn historical_records_and_relations_do_not_add_members() {
         projected["instance_trace"][format!("{MODULE}#projected")]["p"]["value"]["value"],
         true
     );
+    // Without `p`, the rule is answered at the household, as for no person.
+    let alone = run(&facts[1..], &relations[1..], &["total"]).unwrap();
+    let id = format!("{MODULE}#total");
+    assert_eq!(alone["outputs"][&id]["value"]["value"], "0");
 }
 
 /// `p2` moves in on January 15, so no record of `p2` covers the month. The
-/// records of `gone` end before it, and those of `later` start after it.
+/// records of `gone` end with December, and those of `later` start in February.
 #[test]
 fn a_member_who_moves_in_during_the_period_is_shown() {
     let from = |mut record: Value, start: &str, end: &str| {
@@ -238,8 +244,8 @@ fn a_member_who_moves_in_during_the_period_is_shown() {
     let mut relations = vec![decision("p1", "h1")];
     for (person, start, end) in [
         ("p2", "2026-01-15", "2026-02-01"),
-        ("gone", "2025-01-01", "2025-12-31"),
-        ("later", "2026-02-02", "2026-12-31"),
+        ("gone", "2025-01-01", "2026-01-01"),
+        ("later", "2026-02-01", "2026-12-31"),
     ] {
         facts.push(from(answer(person, true), start, end));
         relations.push(from(decision(person, "h1"), start, end));
@@ -318,40 +324,86 @@ fn a_missing_fact_names_the_related_household() {
     );
 }
 
+/// Lenient binding keeps tuples that name the household first.
 #[test]
-fn a_lenient_relation_does_not_make_the_query_id_a_member() {
+fn a_tuple_in_the_wrong_order_makes_no_household_a_person() {
+    let bedrooms = json!({"kind":"integer","value":1});
     let result = run_with_binding(
-        &[answer("p", true)],
-        &[decision("h1", "k")],
+        &[
+            answer("p", true),
+            fact("bedrooms", "Household", "h2", bedrooms),
+        ],
+        &[decision("h1", "k"), decision("h2", "p")],
         &["in_unit"],
         "lenient",
     )
     .unwrap();
-    assert!(result.get("undetermined_instances").is_none());
+    assert!(result.get("undetermined_instances").is_none(), "{result}");
     assert_eq!(
         result["instance_trace"][format!("{MODULE}#in_unit")]["p"]["outcome"],
         "holds"
     );
 }
 
+/// `p2` has no household, which these rules need, and is a tax unit's id too.
 #[test]
-fn a_missing_relation_still_fails_the_request() {
-    let refused = fact(
-        "refused",
-        "Household",
-        "h1",
-        json!({"kind":"bool","value":true}),
-    );
-    let error = run(
-        &[refused, answer("p2", true)],
-        &[decision("p1", "h1")],
-        &["projected"],
-    )
-    .unwrap_err();
-    assert!(
-        error.contains("missing related entity") && error.contains("p2"),
-        "{error}"
-    );
+fn a_member_without_the_related_entity_is_listed() {
+    let facts = [
+        fact(
+            "refused",
+            "Household",
+            "h1",
+            json!({"kind":"bool","value":true}),
+        ),
+        fact(
+            "base",
+            "Household",
+            "h1",
+            json!({"kind":"integer","value":8}),
+        ),
+        answer("p2", true),
+        fact(
+            "filer_count",
+            "TaxUnit",
+            "p2",
+            json!({"kind":"integer","value":1}),
+        ),
+    ];
+    for (rule, value) in [("projected", json!(true)), ("most", json!("8"))] {
+        let id = format!("{MODULE}#{rule}");
+        let result = run(&facts, &[decision("p1", "h1")], &[rule]).unwrap();
+        assert_eq!(result["instance_trace"][&id]["p1"]["value"]["value"], value);
+        assert_eq!(
+            result["undetermined_instances"][&id],
+            json!({"p2": {"relation": format!("{MODULE}#relation.decision"),
+                "entity_id": "p2", "start": "2026-01-01", "end": "2026-02-01"}})
+        );
+        // Nobody answers, so the request fails as before.
+        let error = run(&facts, &[], &[rule]).unwrap_err();
+        assert!(error.contains("`p2`"), "{error}");
+    }
+    // Another error still fails the request.
+    let homes = [("p1", "h1"), ("p2", "h1"), ("p2", "k")].map(|(p, h)| decision(p, h));
+    let error = run(&facts, &homes, &["projected"]).unwrap_err();
+    assert!(error.contains("ambiguous relation"), "{error}");
+}
+
+/// Only `p0`, who left with 2025, has an answer. It is no longer shown, and the
+/// household does not answer in its place.
+#[test]
+fn an_answer_outside_the_period_is_not_replaced_by_the_households() {
+    let mut left = decision("p0", "h1");
+    left["interval"] = json!({"start":"2025-01-01","end":"2026-01-01"});
+    let id = format!("{MODULE}#total");
+    let result = run(&[], &[left.clone()], &["total"]).unwrap();
+    assert_eq!(result["outputs"], json!({}));
+    assert_eq!(result["instance_trace"], json!({&id: {}}));
+    let error = run(&[], &[left.clone()], &["projected"]).unwrap_err();
+    assert!(error.contains("from `p0`"), "{error}");
+    let result = run(&[], &[left, decision("p1", "h1")], &["total"]).unwrap();
+    assert_eq!(result["outputs"], json!({}));
+    let lacks = &result["undetermined_instances"][&id];
+    assert_eq!(lacks["p1"]["input"], format!("{MODULE}#input.base"));
 }
 
 #[test]

@@ -1,13 +1,21 @@
 """A result keeps the members that a member output could not decide."""
 from __future__ import annotations
 
+import pytest
+
 from axiom_rules_engine.models import QueryResult
 
+MODULE = "us:policies/example/unit"
 
-def test_a_result_names_the_fact_a_member_lacks() -> None:
-    rule = "us:policies/example/unit#in_unit"
+
+@pytest.mark.parametrize(
+    "lacking",
+    [{"input": f"{MODULE}#input.prepares_meals"}, {"relation": f"{MODULE}#relation.lives_in"}],
+)
+def test_a_result_names_the_fact_a_member_lacks(lacking: dict[str, str]) -> None:
+    rule = f"{MODULE}#in_unit"
     fact = {
-        "input": "us:policies/example/unit#input.prepares_meals_with_household",
+        **lacking,
         "entity_id": "p3",
         "start": "2026-01-01",
         "end": "2026-02-01",
@@ -24,4 +32,4 @@ def test_a_result_names_the_fact_a_member_lacks() -> None:
     read = QueryResult.model_validate(result)
     assert read.instance_trace[rule]["p3"].outcome == "undetermined"
     lacks = read.undetermined_instances[rule]["p3"]
-    assert lacks.model_dump(mode="json") == fact
+    assert lacks.model_dump(mode="json", exclude_none=True) == fact

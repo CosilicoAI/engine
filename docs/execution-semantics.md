@@ -52,24 +52,31 @@ processes queries and their outputs in request order.
   table, the version and the two bounds. Decimal arithmetic reads the version.
 - **Member outputs are evaluated per instance.** When input records give the
   query id a single kind and a requested rule belongs to another entity kind,
-  Explain tries each other id identified with the rule's kind by an input
-  record or relation slot for any part of the query period, so a person who
-  moves in on January 15 is tried for January. A record of an input that a rule
-  reads with `input_for_year` identifies its id in every period. An id whose
-  other records all lie outside the period is not tried, and is in neither list.
-  Entity-free rules are exempt. An id used for two kinds is a member of each.
-  Both kinds read inputs by slot name and id. If only TaxUnit `p2` supplies
-  `pay = 999`, a Person rule reading `pay` at `p2` also sees 999. Use distinct
-  ids for instances that need separate input values.
-  Answers go in `instance_trace` under the rule's public key and member id. When
-  a member's evaluation reaches an input the dataset does not give,
-  `undetermined_instances` names the member and that input, and a judgment's
-  node says `undetermined`: the member is neither in nor out. Other errors fail
-  the request.
-  If no member answers, Explain evaluates the rule at the query id as an
-  ordinary output. If that succeeds, the answer in `outputs` accompanies the
-  missing facts and any undetermined judgment nodes. If it fails, the request
-  still fails.
+  Explain tries each id of the rule's kind in the whole dataset, not only those
+  related to the query id. Entity-free rules are exempt.
+  - An input record gives its id its `entity`, and a tuple gives an id the kind
+    its relation declares for the slot. A relation that declares no kinds
+    identifies nobody. An id used for two kinds is a member of each.
+  - The record or tuple must overlap the query period: a person who moves in on
+    January 15 is tried for January. In a period that ends on the day of the
+    month it starts on, such as `2026-01-01..2026-02-01`, the end belongs to the
+    next period. A record of an input that a rule reads with `input_for_year`
+    counts in every period. An id with no such record is in neither list.
+  - Two kinds with one id share its inputs. If only TaxUnit `p2` supplies
+    `pay = 999`, a Person rule reading `pay` at `p2` also sees 999. Use distinct
+    ids for instances that need separate values. `input_for_year` is stricter:
+    a record labelled with another kind than the input declares is an error.
+  - Answers go in `instance_trace` under the rule's public key and member id.
+    When an evaluation reaches an input the dataset does not give, or needs a
+    related entity where there is none, `undetermined_instances` names the
+    member and that input or relation, and a judgment's node says
+    `undetermined`. The evaluation stops there, so a later condition that would
+    settle a judgment is not looked at. Other errors fail the request.
+  - If no id of the kind has an answer, in the period or outside it, Explain
+    evaluates the rule at the query id as an ordinary output, and the missing
+    facts stand beside it. If that fails, or a member lacked a related entity,
+    the request fails. If only ids outside the period have one, `outputs` has no
+    answer, and the rule's entry in `instance_trace` holds no answer either.
 - **Each Explain result matches the query run alone.** Queries share a cache.
   The roots of `trace` are the completed rules at the query id reached by
   this query's evaluations. This includes a household rule a member reads,

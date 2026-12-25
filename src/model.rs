@@ -52,6 +52,16 @@ impl Period {
             end: start + Duration::days(6),
         }
     }
+
+    /// Whether `end` is the first day after the period. A dataset can write
+    /// January as `2026-01-01..2026-01-31` or, as the README does,
+    /// `2026-01-01..2026-02-01`, which ends on the day of the month it starts on.
+    fn end_is_the_next_start(&self) -> bool {
+        match self.kind {
+            PeriodKind::BenefitWeek => self.end - self.start == Duration::days(7),
+            _ => self.end > self.start && self.end.day() == self.start.day(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -72,9 +82,14 @@ impl Interval {
         self.start <= period.start && self.end >= period.end
     }
 
-    /// Whether some day is in both. Each includes its end.
+    /// Whether some day is in both, reading both ends the way `period` is
+    /// written.
     pub fn overlaps_period(&self, period: &Period) -> bool {
-        self.start <= period.end && self.end >= period.start
+        if period.end_is_the_next_start() {
+            self.start < period.end && self.end > period.start
+        } else {
+            self.start <= period.end && self.end >= period.start
+        }
     }
 }
 
@@ -1518,6 +1533,38 @@ pub fn year_start(year: i32) -> NaiveDate {
 
 pub fn year_of(period: &Period) -> i32 {
     period.start.year()
+}
+
+#[cfg(test)]
+#[test]
+fn an_overlap_reads_the_end_the_way_the_period_writes_it() {
+    let date = |text: &str| text.parse::<NaiveDate>().expect("a date");
+    let (month, week) = (PeriodKind::Month, PeriodKind::BenefitWeek);
+    for (kind, start, end, records) in [
+        // The last day is in January, or it is the first of February.
+        (&month, "2026-01-01", "2026-01-31", [true, true, true]),
+        (&month, "2026-01-01", "2026-02-01", [false, true, false]),
+        (&week, "2026-01-05", "2026-01-11", [true, true, true]),
+        (&week, "2026-01-05", "2026-01-12", [false, true, false]),
+    ] {
+        let period = Period {
+            kind: kind.clone(),
+            start: date(start),
+            end: date(end),
+        };
+        for (record, expected) in [
+            ("2025-12-01", start),
+            ("2026-01-08", "2026-01-08"),
+            (end, "2026-12-31"),
+        ]
+        .into_iter()
+        .zip(records)
+        {
+            let (start, end) = (date(record.0), date(record.1));
+            let overlaps = Interval { start, end }.overlaps_period(&period);
+            assert_eq!(overlaps, expected, "{record:?} {period:?}");
+        }
+    }
 }
 
 #[cfg(test)]
