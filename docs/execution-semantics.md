@@ -52,7 +52,8 @@ processes queries and their outputs in request order.
   table, the version and the two bounds. Decimal arithmetic reads the version.
 - **Member outputs are evaluated per instance.** When input records give the
   query id a single kind and a requested rule belongs to another entity kind,
-  Explain tries each id the dataset identifies with the rule's kind.
+  Explain tries each other id identified with the rule's kind by an input
+  record or relation slot covering the entire query period.
   Entity-free rules are exempt. An id used for two kinds is a member of each.
   Answers go in `instance_trace` under the rule's public key and member id. When
   a member's evaluation reaches an input the dataset does not give,

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use crate::engine::{CacheKey, Engine, EvalError};
 use crate::interval_table::{
     IntervalRowSpec, IntervalTableOp, IntervalTableOverride, apply_overrides,
 };
-use crate::model::{DerivedSemantics, JudgmentOutcome};
+use crate::model::{DerivedSemantics, Interval, JudgmentOutcome};
 use crate::spec::{
     ComparisonOpSpec, DTypeSpec, DatasetBindingOptions, DatasetSpec, DerivedSemanticsSpec,
     JudgmentExprSpec, JudgmentOutcomeSpec, PeriodSpec, ProgramSpec, RoundingModeSpec,
@@ -591,7 +591,7 @@ fn query_entity_kinds(
 /// the query's id.
 ///
 /// A member output is evaluated at every other id of its kind, from the input
-/// records and the relation slots both, so a member with no facts of its own
+/// records and relation slots covering the query period. A member with no facts
 /// is still found (and undetermined when its rule needs one). An id used for
 /// two kinds is a member of each. When no member answers, `execute_explain`
 /// evaluates the output at the query's id after all, so a request that fails
@@ -599,8 +599,8 @@ fn query_entity_kinds(
 struct MemberOutputs {
     /// Per query position: output reference -> the rule's canonical kind.
     by_query: Vec<BTreeMap<String, String>>,
-    /// Canonical kind -> the ids the dataset gives that kind.
-    ids_by_kind: BTreeMap<String, BTreeSet<String>>,
+    /// Canonical kind -> id -> intervals that establish membership.
+    ids_by_kind: BTreeMap<String, BTreeMap<String, Vec<Interval>>>,
 }
 
 /// Record that the dataset gives `entity_id` the kind `entity`; an id given
@@ -633,11 +633,16 @@ impl MemberOutputs {
         };
 
         let mut input_kinds = BTreeMap::<String, Option<String>>::new();
-        let mut ids_by_kind = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut ids_by_kind = BTreeMap::<String, BTreeMap<String, Vec<Interval>>>::new();
         for input in &dataset.inputs {
             let kind = canonical(&input.entity);
             let ids = ids_by_kind.entry(kind.clone()).or_default();
-            ids.insert(input.entity_id.clone());
+            ids.entry(input.entity_id.clone())
+                .or_default()
+                .push(Interval {
+                    start: input.interval.start,
+                    end: input.interval.end,
+                });
             note_kind(&mut input_kinds, &input.entity_id, kind);
         }
         for record in &dataset.relations {
@@ -649,7 +654,10 @@ impl MemberOutputs {
             };
             for (entity_id, entity) in record.tuple.iter().zip(slots) {
                 let ids = ids_by_kind.entry(canonical(entity)).or_default();
-                ids.insert(entity_id.clone());
+                ids.entry(entity_id.clone()).or_default().push(Interval {
+                    start: record.interval.start,
+                    end: record.interval.end,
+                });
             }
         }
 
@@ -693,9 +701,17 @@ impl MemberOutputs {
 
     /// The ids a member output of `kind` is evaluated at for a query at
     /// `query_id`.
-    fn ids_of<'a>(&'a self, kind: &str, query_id: &'a str) -> impl Iterator<Item = &'a String> {
+    fn ids_of<'a>(
+        &'a self,
+        kind: &str,
+        query_id: &'a str,
+        period: &'a crate::model::Period,
+    ) -> impl Iterator<Item = &'a String> {
         let ids = self.ids_by_kind.get(kind).into_iter().flatten();
-        ids.filter(move |id| *id != query_id)
+        ids.filter(move |(id, intervals)| {
+            *id != query_id && intervals.iter().any(|i| i.contains_period(period))
+        })
+        .map(|(id, _)| id)
     }
 
     fn first_member_output(&self) -> Option<&str> {
@@ -958,7 +974,7 @@ fn execute_explain(
             if let Some(kind) = members.entity_of(position, output_reference) {
                 let mut answered = false;
                 let mut missing = BTreeMap::new();
-                for entity_id in members.ids_of(kind, &query.entity_id) {
+                for entity_id in members.ids_of(kind, &query.entity_id, &period) {
                     // Even an attempt that lacks an input can finish a rule
                     // at the query id before it fails.
                     member_instances.push(key(entity_id));

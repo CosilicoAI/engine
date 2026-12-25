@@ -10,7 +10,13 @@ use serde_json::{Value, json};
 const MODULE: &str = "us:policies/example/unit";
 const TEXT: &str = "
 format: rulespec/v1
+inputs:
+  - {name: refused, entity: Household, dtype: Boolean}
 rules:
+  - {name: decision, kind: data_relation,
+     data_relation: {arity: 2, arguments: [Person, Household]}}
+  - {name: projected, kind: derived, entity: Person, dtype: Boolean, period: Month,
+     effective_from: 2026-01-01, formula: 'only_related(decision, refused)'}
   - {name: member_of_household, kind: data_relation,
      data_relation: {arity: 2, arguments: [Person, Household]}}
   - {name: in_unit, kind: derived, entity: Person, dtype: Judgment, period: Month,
@@ -50,6 +56,17 @@ fn answer(person: &str, yes: bool) -> Value {
 /// `p3`. Fast must give the same one.
 fn ask(facts: &[Value], outputs: &[&str]) -> Result<Value, String> {
     let interval = json!({"start": "2026-01-01", "end": "2026-02-01"});
+    let relations = ["p1", "p2", "p3"]
+        .map(|person| json!({"name": format!("{MODULE}#relation.member_of_household"), "tuple": [person, "h1"], "interval": interval}));
+    run(facts, &relations, outputs)
+}
+
+fn decision(person: &str, household: &str) -> Value {
+    json!({"name": format!("{MODULE}#relation.decision"), "tuple": [person, household],
+        "interval": {"start": "2026-01-01", "end": "2026-02-01"}})
+}
+
+fn run(facts: &[Value], relations: &[Value], outputs: &[&str]) -> Result<Value, String> {
     let mut inputs = vec![fact(
         "bedrooms",
         "Household",
@@ -57,9 +74,6 @@ fn ask(facts: &[Value], outputs: &[&str]) -> Result<Value, String> {
         json!({"kind": "integer", "value": 2}),
     )];
     inputs.extend(facts.iter().cloned());
-    let relation = format!("{MODULE}#relation.member_of_household");
-    let relations = ["p1", "p2", "p3"]
-        .map(|person| json!({"name": relation, "tuple": [person, "h1"], "interval": interval}));
     let outputs = outputs
         .iter()
         .map(|name| format!("{MODULE}#{name}"))
@@ -161,4 +175,38 @@ fn an_id_used_for_two_kinds_is_a_member_of_each() {
     assert_eq!(members("in_unit"), ["p1", "p2", "p3"]);
     assert_eq!(members("filers"), ["p3"]);
     assert!(result.get("undetermined_instances").is_none());
+}
+
+#[test]
+fn historical_records_and_relations_do_not_add_members() {
+    let mut person = answer("x", true);
+    let mut unit = fact(
+        "filer_count",
+        "TaxUnit",
+        "x",
+        json!({"kind":"integer","value":1}),
+    );
+    let mut relation = decision("x", "h1");
+    for record in [&mut person, &mut unit, &mut relation] {
+        record["interval"] = json!({"start":"2025-01-01","end":"2025-02-01"});
+    }
+    let facts = [
+        answer("p", true),
+        person,
+        unit,
+        fact(
+            "refused",
+            "Household",
+            "h1",
+            json!({"kind":"bool","value":true}),
+        ),
+    ];
+    let relations = [decision("p", "h1"), relation];
+    let direct = run(&facts, &relations, &["in_unit"]).unwrap();
+    assert!(direct.get("undetermined_instances").is_none(), "{direct}");
+    let projected = run(&facts, &relations, &["projected"]).unwrap();
+    assert_eq!(
+        projected["instance_trace"][format!("{MODULE}#projected")]["p"]["value"]["value"],
+        true
+    );
 }
