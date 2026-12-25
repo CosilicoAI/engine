@@ -495,7 +495,10 @@ fn derived_membership_requires_both_ids() {
     );
     records[1] = record(OTHER, ["p1", "h1"]);
     records.push(record("roster", ["p2", "h1"]));
-    assert_refused(&spec, &records, [READ, OTHER]);
+    assert_eq!(
+        run(&spec, &records, "strict"),
+        Ok((json!(0), json!([OTHER])))
+    );
 }
 
 #[test]
@@ -530,5 +533,34 @@ fn public_output_and_relation_ids_resolve_before_reporting_unread_names() {
     assert_eq!(
         response["metadata"]["unread_relations"],
         json!(["roster", OTHER])
+    );
+}
+
+/// The source is supplied under its right name and the filter rejects the one
+/// candidate, so zero is the rule's own answer, whatever a namesake holds.
+#[test]
+fn a_filter_that_rejects_everyone_is_not_a_wrong_name() {
+    let mut spec = derive_first(program(vec![], count(READ)));
+    spec["relations"][0]["derivation"]["predicate"] =
+        json!({"kind": "comparison", "left": integer(1), "op": "eq", "right": integer(2)});
+    let records = [record("roster", ["p1", "h1"]), record(OTHER, ["p1", "h1"])];
+    assert_eq!(
+        run(&spec, &records, "strict"),
+        Ok((json!(0), json!([OTHER])))
+    );
+}
+
+#[test]
+fn a_supplied_source_two_derivations_back_explains_an_empty_read() {
+    let mut spec = derive_first(program(vec![filter("roster", always())], count(READ)));
+    spec["relations"][1]["derivation"]["source_relation"] = json!("selected");
+    let mut records = vec![record(OTHER, ["p1", "h1"])];
+    assert_refused(&spec, &records, [READ, OTHER]);
+
+    // Any supplied source counts, even for another household.
+    records.push(record("roster", ["p2", "h2"]));
+    assert_eq!(
+        run(&spec, &records, "strict"),
+        Ok((json!(0), json!([OTHER])))
     );
 }

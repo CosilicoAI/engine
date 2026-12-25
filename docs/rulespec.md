@@ -264,7 +264,11 @@ Two modules can each declare a separate `member_of_household`. Strict binding
 checks an empty read wherever the program accepts direct records, after
 combining direct and derived tuples. **Any record under the name being read
 exempts that relation**, even a record for another
-household in another year. Otherwise the engine looks for a record covering
+household in another year. A derived relation is also exempt if any record
+names a source at any depth, since a filter can reject every candidate.
+Each source read still has its own name check.
+
+For a nonexempt read the engine looks for a record covering
 the period and matching every bound ID under another relation with the same
 short name and arity. It pairs slots by entity kind in occurrence order, or
 by position when kinds are undeclared. It strips `<target>#relation.` only

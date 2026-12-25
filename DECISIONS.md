@@ -1676,6 +1676,8 @@ and rationale-quality policy.
 **Decision.** Under strict binding, check an empty read after combining direct
 and derived tuples where direct records are legal. Any record under the
 requested name exempts it, even for another household in another year.
+For a derived relation, a record under any source in its chain also exempts
+it because the predicate can legitimately reject every candidate.
 Otherwise look for records matching every
 bound ID and the period under another name with the same short name and arity.
 Match slot kinds in occurrence order, or positions when kinds are undeclared.

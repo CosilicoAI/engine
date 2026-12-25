@@ -871,6 +871,7 @@ pub struct Engine<'a> {
     /// The relations some record names. Empty under lenient relation binding,
     /// which turns [`Engine::check_name`] off.
     supplied_relations: BTreeSet<&'a str>,
+    unsupplied_chains: Option<BTreeMap<&'a str, bool>>,
     uses_relation_roles: bool,
     namesakes: HashMap<String, Vec<(&'a str, Vec<usize>)>>,
     pub(crate) reached_relations: Option<&'a HashSet<String>>,
@@ -1260,6 +1261,7 @@ impl<'a> Engine<'a> {
             relation_index,
             relation_records,
             uses_relation_roles,
+            unsupplied_chains: None,
             namesakes: HashMap::new(),
             reached_relations: None,
             empty_relation_matches: BTreeMap::new(),
@@ -3449,9 +3451,34 @@ impl<'a> Engine<'a> {
         if self.supplied_relations.is_empty() || self.supplied_relations.contains(relation) {
             return Ok(());
         }
-        // A role program forbids direct records on every derived relation.
-        if self.uses_relation_roles && self.program.relations[relation].derivation.is_some() {
-            return Ok(());
+        if self.program.relations[relation].derivation.is_some() {
+            // A role program forbids direct records on every derived relation.
+            if self.uses_relation_roles {
+                return Ok(());
+            }
+            // A supplied source can legitimately filter down to no members.
+            // Resolve shared chains and paths once, on the first empty read.
+            let unsupplied = self.unsupplied_chains.get_or_insert_with(|| {
+                let relations = &self.program.relations;
+                crate::relation_typing::all_source_edges(
+                    relations.keys().map(String::as_str),
+                    |name| {
+                        if self.supplied_relations.contains(name) {
+                            return None;
+                        }
+                        let derivation = relations.get(name)?.derivation.as_ref();
+                        Some(
+                            derivation
+                                .into_iter()
+                                .flat_map(|d| d.source_relations())
+                                .collect(),
+                        )
+                    },
+                )
+            });
+            if !unsupplied[relation] {
+                return Ok(());
+            }
         }
         let namesakes = self
             .namesakes
