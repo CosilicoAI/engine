@@ -1,14 +1,15 @@
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 
 use axiom_rules_engine::compile::{CompileError, CompiledProgramArtifact, EngineBuild};
 use axiom_rules_engine::dense::{
-    DenseBatchSpec, DenseColumn, DenseCompiledProgram, DenseRelationBatchSpec, DenseRelationKey,
-    DenseRelationSchema,
+    DenseBatchSpec, DenseColumn, DenseCompiledProgram, DenseParameterPin, DenseRelationBatchSpec,
+    DenseRelationKey, DenseRelationSchema,
 };
 use axiom_rules_engine::interval_table::overrides_from_json;
+use axiom_rules_engine::model::ScalarValue;
 use axiom_rules_engine::model::{JudgmentOutcome, Period, PeriodKind};
-use axiom_rules_engine::spec::DTypeSpec;
+use axiom_rules_engine::spec::{DTypeSpec, ScalarValueSpec};
 use chrono::NaiveDate;
 use numpy::{
     Element, PyArray1, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods,
@@ -210,7 +211,7 @@ impl CompiledDenseProgramHandle {
     /// the first supplied root input column gives the count, else the first
     /// relation's offsets; when neither does, the call raises.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (period_kind, start, end, inputs, relations=None, outputs=None, *, row_count=None))]
+    #[pyo3(signature = (period_kind, start, end, inputs, relations=None, outputs=None, *, row_count=None, pins=None))]
     fn execute<'py>(
         &self,
         py: Python<'py>,
@@ -221,6 +222,7 @@ impl CompiledDenseProgramHandle {
         relations: Option<Bound<'py, PyDict>>,
         outputs: Option<Vec<String>>,
         row_count: Option<Bound<'py, PyAny>>,
+        pins: Option<Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         self.run(
             py,
@@ -231,6 +233,7 @@ impl CompiledDenseProgramHandle {
             relations,
             outputs,
             row_count,
+            pins,
             false,
         )
     }
@@ -240,7 +243,7 @@ impl CompiledDenseProgramHandle {
     /// workloads; exact legal determinations should use `execute`. `row_count`
     /// is as for `execute`.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (period_kind, start, end, inputs, relations=None, outputs=None, *, row_count=None))]
+    #[pyo3(signature = (period_kind, start, end, inputs, relations=None, outputs=None, *, row_count=None, pins=None))]
     fn execute_f64<'py>(
         &self,
         py: Python<'py>,
@@ -251,6 +254,7 @@ impl CompiledDenseProgramHandle {
         relations: Option<Bound<'py, PyDict>>,
         outputs: Option<Vec<String>>,
         row_count: Option<Bound<'py, PyAny>>,
+        pins: Option<Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         self.run(
             py,
@@ -261,6 +265,7 @@ impl CompiledDenseProgramHandle {
             relations,
             outputs,
             row_count,
+            pins,
             true,
         )
     }
@@ -326,6 +331,46 @@ impl CompiledDenseProgramHandle {
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         execution_to_pydict(py, execution)
     }
+}
+
+fn parse_pins(pins: &Bound<'_, PyDict>) -> PyResult<BTreeMap<String, DenseParameterPin>> {
+    let decimal = pins.py().import("decimal")?.getattr("Decimal")?;
+    let number = |value: &Bound<'_, PyAny>| {
+        if value.is_instance_of::<PyBool>() {
+            return Err(PyTypeError::new_err("expected a numeric parameter pin"));
+        }
+        if let Ok(integer) = value.extract::<i64>() {
+            return Ok(ScalarValue::Integer(integer));
+        }
+        let value = if value.is_instance(&decimal)? {
+            value.str()?.to_string()
+        } else {
+            value.extract::<String>()?
+        };
+        ScalarValueSpec::Decimal { value }
+            .to_model()
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    };
+    pins.iter()
+        .map(|(id, value)| {
+            let values = if let Ok(table) = value.cast::<PyDict>() {
+                DenseParameterPin::Table(
+                    table
+                        .iter()
+                        .map(|(key, cell)| {
+                            if key.is_instance_of::<PyBool>() {
+                                return Err(PyTypeError::new_err("expected an integer table key"));
+                            }
+                            Ok((key.extract()?, number(&cell)?))
+                        })
+                        .collect::<PyResult<_>>()?,
+                )
+            } else {
+                DenseParameterPin::Scalar(number(&value)?)
+            };
+            Ok((id.extract()?, values))
+        })
+        .collect()
 }
 
 /// `artifact` with a JSON list of `IntervalTableOverride` made to it.
@@ -409,6 +454,7 @@ impl CompiledDenseProgramHandle {
         relations: Option<Bound<'py, PyDict>>,
         outputs: Option<Vec<String>>,
         row_count: Option<Bound<'py, PyAny>>,
+        pins: Option<Bound<'py, PyDict>>,
         use_f64: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         let period = Period {
@@ -424,12 +470,30 @@ impl CompiledDenseProgramHandle {
             BatchSite::Period,
         )?;
         let output_names = outputs.unwrap_or_else(|| self.compiled.output_names());
-        let execution = if use_f64 {
+        let pins = pins.filter(|pins| !pins.is_empty());
+        let has_pins = pins.is_some();
+        let execution = if let Some(pins) = pins {
+            self.compiled.execute_with_pins(
+                &period,
+                batch,
+                &output_names,
+                parse_pins(&pins)?,
+                use_f64,
+            )
+        } else if use_f64 {
             self.compiled.execute_f64(&period, batch, &output_names)
         } else {
             self.compiled.execute(&period, batch, &output_names)
         }
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        .map_err(|error| {
+            use axiom_rules_engine::engine::EvalError;
+            match error {
+                EvalError::UnknownParameter(_) | EvalError::TypeMismatch(_) if has_pins => {
+                    PyValueError::new_err(error.to_string())
+                }
+                _ => PyRuntimeError::new_err(error.to_string()),
+            }
+        })?;
 
         execution_to_pydict(py, execution)
     }

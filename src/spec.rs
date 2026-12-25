@@ -1864,7 +1864,7 @@ impl ScalarValueSpec {
         }
     }
 
-    fn to_model(&self) -> Result<ScalarValue, SpecError> {
+    pub fn to_model(&self) -> Result<ScalarValue, SpecError> {
         match self {
             Self::Bool { value } => Ok(ScalarValue::Bool(*value)),
             Self::Integer { value } => Ok(ScalarValue::Integer(*value)),
