@@ -12,8 +12,10 @@ import yaml
 from axiom_rules_engine import AxiomRulesEngine, CompiledDenseProgram
 from axiom_rules_engine.cli import main
 from axiom_rules_engine.concepts import (
+    _formula_tokens,
     _infer_input_names,
     _parse_formula,
+    _without_outer_parentheses,
     discover_concepts,
     search_concepts,
     show_concept,
@@ -1461,6 +1463,462 @@ def test_an_import_may_name_one_rule_of_its_module(tmp_path: Path) -> None:
         discover_concepts([root])
 
 
+def write_module(
+    root: Path,
+    name: str,
+    formulas: dict[str, str],
+    *,
+    imports: list[str] | None = None,
+    rules: list[dict[str, object]] | None = None,
+) -> Path:
+    document = {
+        "format": "rulespec/v1",
+        "imports": imports or [],
+        "rules": [
+            *(rules or []),
+            *(
+                {
+                    "name": rule,
+                    "kind": "derived",
+                    "entity": "Household",
+                    "dtype": "Money",
+                    "period": "Month",
+                    "versions": [{"effective_from": "2026-01-01", "formula": formula}],
+                }
+                for rule, formula in formulas.items()
+            ),
+        ],
+    }
+    return write_rulespec(
+        root, f"us/policies/{name}.yaml", yaml.safe_dump(document, sort_keys=False)
+    )
+
+
+def module_inputs(root: Path, name: str) -> set[str]:
+    prefix = f"us:policies/{name}#input."
+    return {
+        concept.concept_id.removeprefix(prefix)
+        for concept in discover_concepts([root])
+        if concept.concept_id.startswith(prefix)
+    }
+
+
+def requested_inputs(root: Path, path: Path, name: str, output: Path) -> set[str]:
+    """The inputs the compiled artifact takes under the module's own ID."""
+    compiled = AxiomRulesEngine(binary_path=BINARY).compile(
+        program_path=path, rulespec_roots=(root,), output_path=output
+    )
+    prefix = f"us:policies/{name}#input."
+    return {
+        request.removeprefix(prefix)
+        for entry in compiled.metadata.input_catalog
+        for request in entry.request_names
+        if request.startswith(prefix)
+    }
+
+
+# One rule of each kind a formula can read from another module.
+IMPORTED_RULES: list[dict[str, object]] = [
+    {
+        "name": "members",
+        "kind": "data_relation",
+        "data_relation": {"arity": 2, "arguments": ["Person", "Household"]},
+    },
+    {
+        "name": "rate",
+        "kind": "parameter",
+        "dtype": "Rate",
+        "versions": [{"effective_from": "2026-01-01", "formula": "0.5"}],
+    },
+    {
+        "name": "amounts",
+        "kind": "parameter",
+        "dtype": "Money",
+        "indexed_by": "size",
+        "versions": [{"effective_from": "2026-01-01", "values": {1: 10, 2: 20}}],
+    },
+    {
+        "name": "bands",
+        "kind": "interval_table",
+        "input": "income",
+        "boundary_dtype": "Money",
+        "columns": {"share": {"dtype": "Rate"}},
+        "versions": [
+            {
+                "effective_from": "2026-01-01",
+                "values": [
+                    {"key": 1, "lower": 0, "upper": None, "values": {"share": 0.1}}
+                ],
+            }
+        ],
+    },
+    {
+        "name": "cites",
+        "kind": "source_relation",
+        "source_relation": {"type": "cites", "target": "us:policies/leaf"},
+    },
+]
+
+
+@needs_binary
+@pytest.mark.parametrize(
+    ("imports", "formula", "inputs"),
+    [
+        (["us:policies/leaf"], "base + wages", {"wages"}),
+        # Naming one rule still loads the module's others.
+        (["us:policies/leaf#base"], "base * rate + wages", {"wages"}),
+        (["us:policies/leaf"], "amounts[household_size]", {"household_size"}),
+        (["us:policies/leaf"], "len(members) * wages", {"wages"}),
+        (["us:policies/leaf"], 'bands.marginal(pay, "share") + wages', {"pay", "wages"}),
+        # An import brings what it imports.
+        (["us:policies/middle"], "half + base + wages", {"wages"}),
+        # The imported module's inputs aren't declared names: this module reads
+        # its own.
+        (["us:policies/leaf"], "base + earnings", {"earnings"}),
+        # A source relation is a record that no formula reads.
+        (["us:policies/leaf"], "base + cites", {"cites"}),
+        # A module nobody imports declares nothing here.
+        (["us:policies/leaf"], "half + unrelated", {"half", "unrelated"}),
+        ([], "base + wages", {"base", "wages"}),
+    ],
+)
+def test_a_name_an_import_declares_is_not_an_input(
+    tmp_path: Path, imports: list[str], formula: str, inputs: set[str]
+) -> None:
+    root = canonical_root(tmp_path)
+    write_module(root, "leaf", {"base": "earnings * rate"}, rules=IMPORTED_RULES)
+    write_module(root, "middle", {"half": "base * 0.5"}, imports=["us:policies/leaf"])
+    write_module(root, "other", {"unrelated": "1 + wages"})
+    path = write_module(root, "top", {"total": formula}, imports=imports)
+
+    assert module_inputs(root, "top") == inputs
+    assert module_inputs(root, "middle") == set()
+    assert module_inputs(root, "leaf") == {"earnings"}
+    # `size` is the table's `indexed_by` label, which the engine also accepts.
+    assert requested_inputs(root, path, "top", tmp_path / "artifact.json") == inputs
+
+
+def test_a_refused_formula_does_not_count_an_imported_name(tmp_path: Path) -> None:
+    root = canonical_root(tmp_path)
+    write_module(root, "leaf", {"base": "1 + earnings"}, rules=IMPORTED_RULES)
+    write_module(
+        root,
+        "top",
+        {"total": "base rate amounts members bands wages"},
+        imports=["us:policies/leaf"],
+    )
+
+    assert module_inputs(root, "top") == {"wages"}
+
+
+def test_an_import_from_another_country_root_resolves(tmp_path: Path) -> None:
+    root = canonical_root(tmp_path)
+    other = (tmp_path / "rulespec-uk").resolve()
+    rule = "- {name: base, kind: parameter, versions: [{effective_from: 2026-01-01, formula: '1'}]}"
+    write_rulespec(other, "uk/policies/leaf.yaml", f"format: rulespec/v1\nrules:\n  {rule}")
+    write_module(root, "top", {"total": "base + wages"}, imports=["uk:policies/leaf"])
+
+    # Without the root that holds it, the import names nothing.
+    assert module_inputs(root, "top") == {"base", "wages"}
+    ids = {concept.concept_id for concept in discover_concepts([root, other])}
+    assert "us:policies/top#input.wages" in ids
+    assert "us:policies/top#input.base" not in ids
+
+
+@needs_binary
+def test_a_missing_or_circular_import_does_not_stop_discovery(tmp_path: Path) -> None:
+    # The engine refuses both modules. Discovery lists what it can read.
+    root = canonical_root(tmp_path)
+    paths = [
+        write_module(root, "gone", {"a": "base + wages"}, imports=["us:policies/none"]),
+        write_module(root, "one", {"b": "c + wages"}, imports=["us:policies/two"]),
+        write_module(root, "two", {"c": "b + wages"}, imports=["us:policies/one"]),
+    ]
+
+    assert module_inputs(root, "gone") == {"base", "wages"}
+    assert module_inputs(root, "one") == module_inputs(root, "two") == {"wages"}
+    for path in paths:
+        with pytest.raises(RuntimeError, match="none|cycl"):
+            requested_inputs(root, path, path.stem, tmp_path / "artifact.json")
+
+
+@needs_binary
+@pytest.mark.parametrize("seed", range(20))
+def test_random_import_graphs_infer_the_compiled_artifact_inputs(
+    tmp_path: Path, seed: int
+) -> None:
+    rng = random.Random(seed)
+    root = canonical_root(tmp_path)
+    paths = {}
+    for index in range(6):
+        # A module imports some earlier ones and its rule reads any earlier
+        # rules, so some reads name a rule out of reach and no rules form a cycle.
+        imports = [f"us:policies/m{other}" for other in range(index) if rng.random() < 0.4]
+        names = [f"r{other}" for other in range(index)] + ["wages", "size", "rent"]
+        formula = " + ".join(rng.sample(names, 3))
+        paths[f"m{index}"] = write_module(
+            root, f"m{index}", {f"r{index}": formula}, imports=imports
+        )
+
+    for name, path in paths.items():
+        requested = requested_inputs(root, path, name, tmp_path / f"{name}.json")
+        assert module_inputs(root, name) == requested, name
+
+
+@needs_binary
+@needs_dense
+@pytest.mark.parametrize(
+    "formula", ["size + wages", "amounts[size] * wages", "size + base + wages"]
+)
+def test_a_tables_label_stays_an_input_when_an_import_declares_it(
+    tmp_path: Path, formula: str
+) -> None:
+    root = canonical_root(tmp_path)
+    write_module(root, "leaf", {"size": "earnings + 0", "base": "earnings * 2"})
+    table = {
+        "name": "amounts",
+        "kind": "parameter",
+        "dtype": "Money",
+        "indexed_by": "size",
+        "versions": [{"effective_from": "2026-01-01", "values": {1: 10, 2: 20}}],
+    }
+    path = write_module(
+        root, "top", {"total": formula}, imports=["us:policies/leaf"], rules=[table]
+    )
+
+    assert module_inputs(root, "top") == {"size", "wages"}
+    assert validate_concept_id([root], "us:policies/top#input.size").valid
+    assert requested_inputs(root, path, "top", tmp_path / "artifact.json") == {
+        "size",
+        "wages",
+    }
+    program = CompiledDenseProgram.from_file(path, rulespec_roots=[root], entity="Household")
+    assert "us:policies/top#input.size" in program.input_request_names["size"]
+
+
+@needs_binary
+@pytest.mark.parametrize("label", ["on", "off", "yes", "no", "Yes", "NO", "'on'", "size"])
+def test_a_label_keeps_the_spelling_the_engine_reads(tmp_path: Path, label: str) -> None:
+    # PyYAML reads the bare words as booleans, and the engine doesn't.
+    root = canonical_root(tmp_path)
+    word = label.strip("'")
+    write_module(root, "leaf", {word: "earnings + 0"})
+    path = write_rulespec(
+        root,
+        "us/policies/top.yaml",
+        f"""
+format: rulespec/v1
+imports: ['us:policies/leaf']
+rules:
+  - name: amounts
+    kind: parameter
+    dtype: Money
+    indexed_by: {label}
+    versions:
+      - effective_from: '2026-01-01'
+        values: {{1: 10}}
+  - name: total
+    kind: derived
+    entity: Household
+    dtype: Money
+    period: Month
+    versions:
+      - effective_from: '2026-01-01'
+        formula: {word} + wages
+""",
+    )
+
+    assert module_inputs(root, "top") == {word, "wages"}
+    requested = requested_inputs(root, path, "top", tmp_path / "artifact.json")
+    assert requested == {word, "wages"}
+
+
+@needs_binary
+@pytest.mark.parametrize(
+    ("label", "word", "kept"),
+    [
+        (spelling, word, kept)
+        for word in ("TRUE", "FALSE", "null", "Null", "NULL")
+        for spelling, kept in [
+            (word, False),
+            (f"'{word}'", True),
+            (f'"{word}"', True),
+            (f"!!str {word}", True),
+        ]
+    ]
+    + [("on", "on", True), ("tRUE", "tRUE", True), ("", "null", False)],
+)
+def test_a_bare_boolean_or_null_label_is_read_as_the_engine_reads_it(
+    tmp_path: Path, label: str, word: str, kept: bool
+) -> None:
+    # `TRUE` is the label `true` and `null` is none, so the import's rule is read.
+    root = canonical_root(tmp_path)
+    write_module(root, "leaf", {word: "earnings + 0"})
+    path = write_rulespec(
+        root,
+        "us/policies/top.yaml",
+        f"""
+format: rulespec/v1
+imports: ['us:policies/leaf']
+rules:
+  - name: amount
+    kind: parameter
+    dtype: Money
+    indexed_by: {label}
+    versions:
+      - effective_from: '2026-01-01'
+        formula: '3'
+  - name: total
+    kind: derived
+    entity: Household
+    dtype: Money
+    period: Month
+    versions:
+      - effective_from: '2026-01-01'
+        formula: {word} + wages
+""",
+    )
+
+    inputs = {word, "wages"} if kept else {"wages"}
+    assert module_inputs(root, "top") == inputs
+    # The label `true` is a request name that no formula reads.
+    requested = requested_inputs(root, path, "top", tmp_path / "artifact.json")
+    assert requested - {"true", "false"} == inputs
+
+
+@needs_binary
+@pytest.mark.parametrize("literal", ["35", '"a"', "true"])
+@pytest.mark.parametrize("pairs", [0, 1, 115, 127, 128])
+def test_an_imported_literal_is_a_parameter_however_deep_its_parentheses(
+    tmp_path: Path, literal: str, pairs: int
+) -> None:
+    root = canonical_root(tmp_path)
+    members, rate = IMPORTED_RULES[0], dict(IMPORTED_RULES[1])
+    formula = "(" * pairs + literal + ")" * pairs
+    rate["versions"] = [{"effective_from": "2026-01-01", "formula": formula}]
+    write_module(root, "leaf", {}, rules=[rate])
+    path = write_module(
+        root,
+        "top",
+        {"total": "sum(members.rate)"},
+        imports=["us:policies/leaf"],
+        rules=[members],
+    )
+
+    # A related field reads an input of its name unless a derived rule has it.
+    if pairs < 128:
+        assert module_inputs(root, "top") == {"rate"}
+        requested = requested_inputs(root, path, "top", tmp_path / "artifact.json")
+        assert requested == {"rate"}
+    else:
+        with pytest.raises(RuntimeError, match="nests more than 128 levels deep"):
+            requested_inputs(root, path, "top", tmp_path / "artifact.json")
+
+
+@pytest.mark.parametrize(
+    ("formula", "stripped"),
+    [
+        ("((a))", "a"),
+        ("(a) + (b)", "(a) + (b)"),
+        ("((a) + (b))", "(a) + (b)"),
+        ("(a", "(a"),
+        ("a)", "a)"),
+        ("(a))", "(a))"),
+        ("()", ""),
+        ("", ""),
+        ("(" * 127 + "a" + ")" * 127, "a"),
+        ("(" * 128 + "a" + ")" * 128, "(" * 128 + "a" + ")" * 128),
+    ],
+)
+def test_only_parentheses_around_the_whole_formula_are_stripped(
+    formula: str, stripped: str
+) -> None:
+    assert _without_outer_parentheses(_formula_tokens(formula)) == _formula_tokens(stripped)
+
+
+@needs_binary
+@pytest.mark.parametrize("label", [["size"], {"size": 1}])
+def test_a_label_that_is_not_one_value_is_refused(tmp_path: Path, label: object) -> None:
+    root = canonical_root(tmp_path)
+    table = {
+        "name": "amounts",
+        "kind": "parameter",
+        "indexed_by": label,
+        "versions": [{"effective_from": "2026-01-01", "values": {1: 10}}],
+    }
+    path = write_module(root, "top", {"total": "1 + wages"}, rules=[table])
+
+    with pytest.raises(ValueError, match="'amounts' must have one name as its indexed_by"):
+        discover_concepts([root])
+    with pytest.raises(RuntimeError, match="expected scalar string-like value"):
+        requested_inputs(root, path, "top", tmp_path / "artifact.json")
+
+
+@pytest.mark.parametrize("target", ["folder", "file", "nothing"])
+def test_a_linked_programs_folder_is_refused_unread(
+    tmp_path: Path, target: str, monkeypatch
+) -> None:
+    root = canonical_root(tmp_path)
+    write_rulespec(root, "us/statutes/26/62.yaml", rulespec_body())
+    elsewhere = tmp_path / "elsewhere"
+    if target == "folder":
+        elsewhere.mkdir()
+    elif target == "file":
+        elsewhere.write_text("")
+    programs = root / "programs"
+    programs.symlink_to(elsewhere)
+
+    def unexpected(base: Path) -> None:
+        pytest.fail(f"discovery read {base}")
+
+    monkeypatch.setattr("axiom_rules_engine.concepts._content_tree", unexpected)
+    with pytest.raises(ValueError, match=f"^symlink is forbidden: {re.escape(str(programs))}$"):
+        discover_concepts([root])
+
+
+@needs_binary
+def test_only_a_parameters_label_stays_an_input(tmp_path: Path) -> None:
+    root = canonical_root(tmp_path)
+    write_module(root, "leaf", {"size": "earnings + 0"})
+    path = write_module(
+        root, "top", {"total": "size + wages"}, imports=["us:policies/leaf"]
+    )
+    document = yaml.safe_load(path.read_text())
+    document["rules"][0]["indexed_by"] = "size"
+    path.write_text(yaml.safe_dump(document))
+
+    assert module_inputs(root, "top") == {"wages"}
+    assert requested_inputs(root, path, "top", tmp_path / "artifact.json") == {"wages"}
+
+
+@pytest.mark.parametrize("folder", ["programs", "us/statutes"])
+def test_concepts_refuse_a_folder_they_cannot_read(tmp_path: Path, folder: str) -> None:
+    root = canonical_root(tmp_path)
+    write_rulespec(root, "us/statutes/26/62.yaml", rulespec_body())
+    nested = root / folder / "nested"
+    nested.mkdir(parents=True)
+    nested.chmod(0)
+    try:
+        if os.access(nested, os.R_OK):
+            pytest.skip("this user can read every folder")
+        with pytest.raises(ValueError, match="cannot read .*nested"):
+            discover_concepts([root])
+    finally:
+        nested.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    "body", ["imports: null\nrules: []", "rules: null", "imports: []"]
+)
+def test_discovery_reads_a_module_with_null_or_missing_lists(
+    tmp_path: Path, body: str
+) -> None:
+    root = canonical_root(tmp_path)
+    write_rulespec(root, "us/policies/top.yaml", f"format: rulespec/v1\n{body}")
+
+    assert [concept.concept_id for concept in discover_concepts([root])] == ["us:policies/top"]
+
+
 def test_every_discovered_concept_id_validates(tmp_path: Path) -> None:
     root = canonical_root(tmp_path)
     write_formula_module(root, {"household/rate": "household/size * 2"})
@@ -1589,6 +2047,76 @@ def test_concepts_use_four_atomic_roots_and_exclude_programs(tmp_path: Path) -> 
     ids = {concept.concept_id for concept in discover_concepts([root])}
     assert "us:legislation/act" in ids
     assert all(":programs/" not in concept_id for concept_id in ids)
+
+
+def test_concepts_skip_a_root_level_programs_folder(tmp_path: Path) -> None:
+    root = canonical_root(tmp_path)
+    write_rulespec(root, "us/statutes/26/62.yaml", rulespec_body())
+    without = discover_concepts([root])
+    # The engine's loader doesn't hold them to module names or parse them either.
+    write_rulespec(root, "programs/us/snap/fy-2026.yaml", rulespec_body())
+    write_rulespec(root, "programs/us/not a module.yml", "format: [")
+
+    assert discover_concepts([root]) == without
+
+
+@needs_binary
+@pytest.mark.parametrize("case", ["file", "symlink", "nested symlink", "file symlink", "fifo", "name", "case"])
+def test_concepts_refuse_the_programs_folder_the_engine_refuses(
+    tmp_path: Path, case: str
+) -> None:
+    root = canonical_root(tmp_path)
+    path = write_module(root, "top", {"total": "1 + wages"})
+    programs = root / "programs"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    match case:
+        case "file":
+            programs.write_text("")
+        case "symlink":
+            programs.symlink_to(elsewhere)
+        case "nested symlink":
+            (programs / "us").mkdir(parents=True)
+            (programs / "us/snap").symlink_to(elsewhere)
+        case "file symlink":
+            programs.mkdir()
+            (elsewhere / "spec.yaml").write_text("")
+            (programs / "spec.yaml").symlink_to(elsewhere / "spec.yaml")
+        case "fifo":
+            programs.mkdir()
+            os.mkfifo(programs / "pipe")
+        case "name":
+            programs.mkdir()
+            try:
+                (programs / os.fsdecode(b"x\xff.yaml")).write_text("")
+            except OSError:
+                pytest.skip("this file system holds only UTF-8 names")
+        case "case":
+            (root / "Programs").mkdir()
+
+    refusal = {
+        "file": "must be a directory",
+        "symlink": "symlink is forbidden",
+        "nested symlink": "symlink is forbidden",
+        "file symlink": "symlink is forbidden",
+        "fifo": "special path is forbidden",
+        "name": "non-UTF-8 path is forbidden",
+        "case": "case-aliased reserved path is forbidden",
+    }[case]
+    with pytest.raises(ValueError, match=refusal):
+        discover_concepts([root])
+    with pytest.raises(RuntimeError, match="forbidden|must be a real directory"):
+        requested_inputs(root, path, "top", tmp_path / "artifact.json")
+
+
+@pytest.mark.parametrize("folder", ["legislation", "policies", "regulations", "statutes"])
+def test_concepts_reject_other_root_level_content(tmp_path: Path, folder: str) -> None:
+    root = canonical_root(tmp_path)
+    write_rulespec(root, "us/statutes/26/62.yaml", rulespec_body())
+    (root / folder).mkdir()
+
+    with pytest.raises(ValueError, match="root-level content is forbidden"):
+        discover_concepts([root])
 
 
 def test_concepts_reject_yml_wrong_country_and_missing_explicit_root(
