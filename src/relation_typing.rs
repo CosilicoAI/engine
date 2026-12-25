@@ -2050,7 +2050,9 @@ fn namesake_index(program: &Program) -> BTreeMap<&str, Vec<&str>> {
 /// relation nothing reads may declare no kinds; its slots match by place.
 pub(crate) fn namesake_slots(program: &Program, relation: &str, other: &str) -> Option<Vec<usize>> {
     fn short(name: &str) -> &str {
-        name.rsplit("#relation.").next().unwrap_or(name)
+        name.split_once("#relation.")
+            .filter(|(target, _)| crate::rulespec::validate_module_target(target).is_ok())
+            .map_or(name, |(_, short)| short)
     }
     let arity = |name: &str| program.relations.get(name).map(|schema| schema.arity);
     if relation == other || short(relation) != short(other) || arity(relation) != arity(other) {
