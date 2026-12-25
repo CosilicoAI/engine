@@ -2064,12 +2064,14 @@ pub(crate) fn namesake_slots(program: &Program, relation: &str, other: &str) -> 
     ) else {
         return Some((0..arity(relation)?).collect());
     };
-    let mut slots = Vec::with_capacity(kinds.len());
-    for kind in &kinds {
-        let mut free = (0..others.len()).filter(|slot| !slots.contains(slot));
-        slots.push(free.find(|slot| others[*slot] == *kind)?);
+    let mut positions = BTreeMap::<_, Vec<usize>>::new();
+    for (slot, kind) in others.iter().enumerate().rev() {
+        positions.entry(kind).or_default().push(slot);
     }
-    Some(slots)
+    kinds
+        .iter()
+        .map(|kind| positions.get_mut(kind)?.pop())
+        .collect()
 }
 
 /// Derived rules a `where` clause reads on the related id: every reference

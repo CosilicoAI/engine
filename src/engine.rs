@@ -870,6 +870,7 @@ pub struct Engine<'a> {
     /// The relations some record names. Empty under lenient relation binding,
     /// which turns [`Engine::check_name`] off.
     supplied_relations: BTreeSet<&'a str>,
+    namesakes: HashMap<String, Vec<(&'a str, Vec<usize>)>>,
     scalar_cache: HashMap<CacheKey, ScalarValue>,
     /// Pre-rounding value of a currency rule whose declared rounding changed it,
     /// keyed like `scalar_cache`. Only populated when rounding actually moved
@@ -1254,6 +1255,7 @@ impl<'a> Engine<'a> {
             input_index,
             relation_index,
             relation_records,
+            namesakes: HashMap::new(),
             supplied_relations: data.relations.iter().map(|r| r.name.as_str()).collect(),
             scalar_cache: HashMap::new(),
             pre_rounding_cache: HashMap::new(),
@@ -3430,22 +3432,32 @@ impl<'a> Engine<'a> {
             .collect()
     }
 
-    /// Refuse an empty read of the data relation `relation` that would not be
-    /// empty under the name the dataset uses: no record names `relation`, and
-    /// one of a namesake holds the ids in `bound`, each at its slot.
+    /// Check an empty read against matching records under other names.
+    /// Cache the compatible pairs once per missing relation in this dataset.
     fn check_name(
-        &self,
+        &mut self,
         relation: &str,
         entity_id: &str,
         bound: &[(usize, &str)],
         period: &Period,
     ) -> Result<(), EvalError> {
-        if self.supplied_relations.contains(relation) {
+        if self.supplied_relations.is_empty() || self.supplied_relations.contains(relation) {
             return Ok(());
         }
-        for supplied in &self.supplied_relations {
-            let slots = crate::relation_typing::namesake_slots(self.program, relation, supplied);
-            let Some(slots) = slots else { continue };
+        let namesakes = self
+            .namesakes
+            .entry(relation.to_owned())
+            .or_insert_with(|| {
+                self.supplied_relations
+                    .iter()
+                    .filter_map(|&other| {
+                        let slots =
+                            crate::relation_typing::namesake_slots(self.program, relation, other)?;
+                        Some((other, slots))
+                    })
+                    .collect()
+            });
+        for (supplied, slots) in namesakes.iter() {
             let records = match bound.first() {
                 Some((slot, id)) => {
                     let key = (supplied.to_string(), slots[*slot], id.to_string());
@@ -4981,6 +4993,32 @@ mod relation_resolution_tests {
                 derivation,
             },
         );
+    }
+
+    #[test]
+    fn namesake_slots_are_cached_across_empty_reads() {
+        let mut program = Program::default();
+        let supplied = "us:policies/b#relation.member";
+        typed_relation(&mut program, "member", 300, None);
+        typed_relation(&mut program, supplied, 300, None);
+        let period = Period::month(2026, 1);
+        let mut data = DataSet::default();
+        data.relations.push(crate::model::RelationRecord {
+            name: supplied.into(),
+            tuple: vec!["other".into(); 300],
+            interval: Interval::covering(&period),
+        });
+        let mut engine = Engine::new(&program, &data);
+        for id in ["a", "b"] {
+            engine
+                .check_name("member", id, &[(299, id)], &period)
+                .unwrap();
+        }
+        assert_eq!(
+            engine.namesakes["member"],
+            vec![(supplied, (0..300).collect())]
+        );
+        assert!(crate::relation_typing::namesake_slots(&program, supplied, supplied).is_none());
     }
 
     fn derivation(source: &str, predicate: JudgmentExpr) -> RelationDerivation {

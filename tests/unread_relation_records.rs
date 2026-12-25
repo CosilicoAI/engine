@@ -197,6 +197,27 @@ fn every_read_of_a_relation_is_checked() {
 }
 
 #[test]
+fn repeated_kinds_consume_distinct_positions() {
+    let mut spec = program(vec![], count(READ));
+    for i in [0, 1] {
+        spec["relations"][i]["slot_entities"] = json!(["Household", "Household"]);
+    }
+    assert_refused(&spec, &[record(OTHER, ["h2", "h1"])], [READ, OTHER]);
+}
+
+#[test]
+fn undeclared_kinds_still_require_equal_arity() {
+    let mut spec = program(vec![], count(READ));
+    spec["relations"][1] = json!({"name":OTHER,"arity":3});
+    let mut tuple = record(OTHER, ["p1", "h1"]);
+    tuple["tuple"] = json!(["p1", "h1", "p2"]);
+    assert_eq!(
+        run(&spec, &[tuple], "strict"),
+        Ok((json!(0), json!([OTHER])))
+    );
+}
+
+#[test]
 fn raw_names_are_whole_unless_the_module_target_is_legal() {
     let raw = "nonsense#relation.member";
     let spec = program(vec![relation(raw, &["Person", "Household"])], count(READ));
